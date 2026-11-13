@@ -1,0 +1,29 @@
+# Instrucciones del asistente: conservar solo en cada equipo
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+
+# Variables de entorno locales (las plantillas sí se versionan)
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+
+# Archivos del sistema y temporales del editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+~$*
+.~lock.*#
+
+# Registros y directorios temporales locales
+*.log
+/tmp/
+/temp/
+/.cache/
+
+# La tecnología de la API está pendiente.
+# Añadir aquí sus artefactos generados cuando se elija el entorno.
