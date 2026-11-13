@@ -23,7 +23,7 @@ Estas responsabilidades orientan el diseño; la lista final de funciones del pro
 
 [OviMobile](https://github.com/OviApp-UAG/OviMobile) y [OviWeb](https://github.com/OviApp-UAG/OviWeb) consumirán esta API mediante HTTPS. Las reglas y los permisos comunes deben aplicarse aquí, además de las validaciones de cada interfaz.
 
-La arquitectura separa los datos relacionales de **PostgreSQL** de las fotos y evidencias en **Amazon S3**. Sigue pendiente elegir RDS o EC2 para PostgreSQL, el alojamiento de la API y la configuración de los servicios de AWS.
+La API y **PostgreSQL** se alojarán en una misma **Amazon EC2 con Linux**, en contenedores separados gestionados mediante **Docker Compose**. La API utilizará **Gunicorn**; PostgreSQL tendrá conexión interna privada, sin acceso público, y un volumen persistente. Las fotos y evidencias se conservarán en **Amazon S3**, separado de EC2. El dimensionamiento, la configuración HTTPS/TLS, los respaldos y la operación siguen pendientes; no hay un despliegue realizado.
 
 ## Antes de implementar
 
