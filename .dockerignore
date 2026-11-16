@@ -1,0 +1,11 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+.env
+.env.*
+!.env.example
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+staticfiles
+media
+*.log

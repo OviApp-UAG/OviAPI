@@ -1,53 +1,99 @@
 # OviAPI
 
-API compartida de **OviApp**, proyecto académico de la UAG para gestionar ranchos ovinos. Este componente concentrará las reglas de negocio y el acceso a los datos utilizados por la aplicación móvil y la web.
+API REST compartida de OviApp para el móvil y el portal de asociación. Base inicial con **Python 3.12, Django 5.2 LTS, Django REST Framework y PostgreSQL 17**.
 
-## Estado actual
+## Qué incluye
 
-Repositorio en preparación. Actualmente contiene documentación inicial; todavía no incluye una API ejecutable, contratos de endpoints, dependencias ni pruebas automatizadas.
+- Proyecto Django en config y aplicación core con GET /api/health/.
+- Modelo de usuario extensible en accounts y su migración inicial; administrador de Django.
+- Configuración mediante .env, zona America/Mexico_City y español de México.
+- CORS limitado a los orígenes locales del portal. Los endpoints futuros requieren autenticación por defecto.
+- Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
 
-El backend está definido con **Python + Django REST Framework**. La API REST se comunica sobre **HTTPS**, centraliza la autenticación y aplica **RBAC + permisos por rancho**. Utilizará **PostgreSQL** y **Amazon S3** en AWS.
+Es una base de desarrollo. El teléfono, la autenticación del producto, el RBAC, los módulos del rancho, S3 y la sincronización se implementarán según el SRS. La sesión del administrador no representa el flujo de acceso definitivo del móvil.
 
-## Responsabilidades previstas
+## Arranque con Docker Desktop
 
-- Aplicar permisos por usuario, rancho y afiliación de la asociación.
-- Gestionar la información de animales, parentesco, nacimientos y eventos incluidos en el alcance.
-- Aplicar los bloqueos y solicitudes de corrección definidos para nacimientos.
-- Atender la sincronización de capturas móviles, evitando duplicaciones por reintentos.
-- Proporcionar los datos necesarios para dietas e indicadores conforme a las reglas documentadas.
-- Coordinar el acceso a la base de datos y al almacenamiento de imágenes.
+Desde la raíz del repositorio, con Docker Desktop iniciado y contenedores Linux habilitados:
 
-Estas responsabilidades orientan el diseño; la lista final de funciones del prototipo sigue pendiente de aprobación.
+```powershell
+Copy-Item .env.example .env
+docker compose up --build
+```
 
-## Relación con los demás componentes
+Si ya tienes .env, consérvalo en vez de sobrescribirlo. Los valores de la plantilla son exclusivamente de desarrollo local.
 
-[OviMobile](https://github.com/OviApp-UAG/OviMobile) y [OviWeb](https://github.com/OviApp-UAG/OviWeb) consumirán esta API mediante HTTPS. Las reglas y los permisos comunes deben aplicarse aquí, además de las validaciones de cada interfaz.
+Compose ejecuta las migraciones y arranca el servidor de desarrollo con recarga automática. API y PostgreSQL están en **contenedores separados**; la DB no publica puertos y conserva datos en un volumen. Solo la API se publica en 127.0.0.1:8000.
 
-La API y **PostgreSQL** se alojarán en una misma **Amazon EC2 con Linux**, en contenedores separados gestionados mediante **Docker Compose**. La API utilizará **Gunicorn**; PostgreSQL tendrá conexión interna privada, sin acceso público, y un volumen persistente. Las fotos y evidencias se conservarán en **Amazon S3**, separado de EC2. El dimensionamiento, la configuración HTTPS/TLS, los respaldos y la operación siguen pendientes; no hay un despliegue realizado.
+- Estado del proceso: http://127.0.0.1:8000/api/health/
+- Administrador: http://127.0.0.1:8000/admin/
 
-## Antes de implementar
+Crear tu administrador local, sin cuentas ni contraseñas predefinidas:
 
-Consulta la guía y los requerimientos en [OviDocs](https://github.com/OviApp-UAG/OviDocs). Entre las decisiones pendientes están:
+```powershell
+docker compose exec api python manage.py createsuperuser
+```
 
-- Contratos de operaciones, validaciones y respuestas de error.
-- Alta de cuentas, mecanismo de sesión o tokens de la autenticación centralizada y permisos detallados por operación.
-- Orden temporal de conflictos y revocación de acceso sin conexión.
-- Reserva de nacimientos y sincronización al cerrar el mes.
-- Fórmulas de indicadores y referencias nutricionales validadas.
+Detener servicios conservando los datos:
 
-Los requisitos originales y sus identificadores se conservan en OviDocs.
+```powershell
+docker compose down
+```
 
-## Desarrollo y colaboración
+## Arranque con Python en tu equipo
 
-Todavía no hay instrucciones de instalación o ejecución: se incorporarán cuando exista una implementación y se definan sus dependencias.
+Necesitas Python 3.12 y una instancia PostgreSQL accesible con una base y un usuario de desarrollo propios. La DB de Compose es privada; no queda accesible desde el host con esta configuración.
 
-Trabaja en una rama para cada cambio, relaciona el trabajo con sus requisitos y presenta un pull request con el propósito y la validación realizada. Usa datos de prueba y conserva la trazabilidad de las decisiones de negocio.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
 
-## Repositorios del proyecto
+Ajusta DB_HOST, DB_PORT, DB_NAME, DB_USER y DB_PASSWORD en .env a tu PostgreSQL local. Después:
 
-| Repositorio | Responsabilidad | Tecnología indicada |
-| --- | --- | --- |
-| [OviDocs](https://github.com/OviApp-UAG/OviDocs) | Contexto, requisitos, modelos y decisiones del proyecto | Markdown y fuentes documentales |
-| [OviAPI](https://github.com/OviApp-UAG/OviAPI) | Reglas de negocio, permisos y acceso compartido a los datos | Python + Django REST Framework |
-| [OviWeb](https://github.com/OviApp-UAG/OviWeb) | Interfaz web de la asociación ganadera | React + TypeScript + Vite |
-| [OviMobile](https://github.com/OviApp-UAG/OviMobile) | Captura y consulta desde el dispositivo del productor o encargado | Flutter + Dart; SQLite local |
+```powershell
+.\.venv\Scripts\python.exe manage.py migrate
+.\.venv\Scripts\python.exe manage.py createsuperuser
+.\.venv\Scripts\python.exe manage.py runserver
+```
+
+No se utiliza SQLite como base del backend. Gunicorn se incluye para ejecución en Linux; en Windows se utiliza runserver durante desarrollo.
+
+## Comprobaciones
+
+Con las dependencias instaladas y .env configurado:
+
+```powershell
+.\.venv\Scripts\python.exe manage.py check
+.\.venv\Scripts\python.exe manage.py test core
+docker compose config --quiet
+```
+
+Las dos pruebas de core comprueban el endpoint público de estado y el rechazo de escrituras; no necesitan DB. Un resultado ok de /api/health/ indica que el proceso responde, no que PostgreSQL o S3 estén disponibles. Las migraciones y los módulos con datos requieren PostgreSQL en ejecución.
+
+## Estructura
+
+```text
+accounts/          Usuario extensible, administrador y migración inicial
+config/            Configuración, rutas, WSGI y ASGI
+core/              Endpoint de estado y sus pruebas
+.env.example       Plantilla de configuración local
+requirements.in    Dependencias directas y rangos compatibles
+requirements.txt   Versiones resueltas para instalación reproducible
+compose.yaml       API y DB para desarrollo local
+Dockerfile         Imagen Python con Gunicorn disponible
+manage.py          Comandos de Django
+```
+
+El modelo accounts.User se configura desde la primera migración para permitir su evolución sin sustituir después el usuario de Django. Referencia: [usuario propio al iniciar un proyecto](https://docs.djangoproject.com/en/5.2/topics/auth/customizing/#using-a-custom-user-model-when-starting-a-project).
+
+## Integración y límites
+
+[OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
+
+En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.
+
+Antes de compartir un entorno, genera una clave con python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())", guárdala en DJANGO_SECRET_KEY y configura las credenciales y los hosts de ese entorno. .env queda excluido de Git; nunca lo publiques.
+
+Las reglas de producto están en el [SRS de OviDocs](https://github.com/OviApp-UAG/OviDocs/blob/main/requerimientos/REQUERIMIENTOS.md). Trabaja en una rama por cambio y abre un PR hacia testing conforme al flujo del equipo.

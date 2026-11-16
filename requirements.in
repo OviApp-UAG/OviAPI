@@ -1,0 +1,7 @@
+# Dependencias directas. requirements.txt fija el entorno reproducible.
+Django>=5.2,<5.3
+djangorestframework>=3.18,<3.19
+django-cors-headers>=4.9,<5
+python-dotenv>=1.2,<2
+psycopg[binary]>=3.3,<4
+gunicorn>=27,<28
