@@ -70,7 +70,53 @@ Con las dependencias instaladas y .env configurado:
 docker compose config --quiet
 ```
 
-Las dos pruebas de core comprueban el endpoint público de estado y el rechazo de escrituras; no necesitan DB. Un resultado ok de /api/health/ indica que el proceso responde, no que PostgreSQL o S3 estén disponibles. Las migraciones y los módulos con datos requieren PostgreSQL en ejecución.
+Las pruebas de core cubren salud, versionado, paginación y errores sin depender de PostgreSQL. Un resultado ok de /api/health/ indica que el proceso responde, no que PostgreSQL o S3 estén disponibles. Las migraciones y los módulos con datos requieren PostgreSQL en ejecución.
+
+## Contrato de la API
+
+### Versionado
+
+La versión actual se solicita bajo `/api/v1/`. Por ejemplo, `GET /api/v1/health/`
+devuelve `{"status": "ok", "service": "OviAPI"}`. La ruta `GET /api/health/`
+sigue disponible para los clientes existentes.
+
+### Paginación
+
+Los endpoints que usen las vistas genéricas de lista de DRF devuelven 10 registros
+por página. Se solicita la segunda página con `?page=2`. Si se omite el parámetro,
+se devuelve la primera página. Una página inválida o fuera de rango devuelve `404`.
+
+Por ejemplo, si una colección futura llamada `recursos` tiene 21 registros,
+`GET /api/v1/recursos/?page=3` devolvería:
+
+```json
+{
+  "count": 21,
+  "next": null,
+  "previous": "http://127.0.0.1:8000/api/v1/recursos/?page=2",
+  "results": [{"id": 21}]
+}
+```
+
+### Errores
+
+Las respuestas de error incluyen un `code` estable, un `message` legible y
+`details` con los errores de validación por campo cuando corresponda.
+`GET /api/v2/health/`, por ejemplo, devuelve HTTP `404` con este cuerpo:
+
+```json
+{
+  "code": "not_found",
+  "message": "No se encontró el recurso solicitado.",
+  "details": null
+}
+```
+
+El contrato cubre solicitudes inválidas (`400`), autenticación requerida (`401`),
+acceso denegado (`403`), recursos inexistentes (`404`), métodos no permitidos
+(`405`) y fallos internos (`500`). El método de autenticación determina si
+una solicitud sin credenciales recibe `401` con `WWW-Authenticate` o `403`.
+
 
 ## Estructura
 

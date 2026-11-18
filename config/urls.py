@@ -17,7 +17,10 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import include, path
 
+from core.urls import legacy_urlpatterns
+
 urlpatterns = [
     path('admin/', admin.site.urls),
-    path('api/', include('core.urls')),
+    path('api/v1/', include('core.urls', namespace='v1')),
+    path('api/', include((legacy_urlpatterns, 'core'))),
 ]
