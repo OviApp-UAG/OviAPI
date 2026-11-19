@@ -1,5 +1,6 @@
 import re
 import uuid
+from decimal import Decimal
 
 from django.conf import settings
 from django.db import models
@@ -9,6 +10,22 @@ from django.db.models.functions import Trim, Upper
 
 
 FOLIO_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
+
+
+def validate_weight(value):
+    if isinstance(value, bool):
+        raise ValidationError({"value": "El peso debe ser un número decimal finito."})
+    try:
+        decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (ArithmeticError, TypeError, ValueError):
+        raise ValidationError({"value": "El peso debe ser un número decimal finito."})
+    if not decimal_value.is_finite():
+        raise ValidationError({"value": "El peso debe ser finito."})
+    if decimal_value.as_tuple().exponent < -2:
+        raise ValidationError({"value": "El peso admite máximo dos decimales."})
+    if decimal_value < Decimal("0.01") or decimal_value > Decimal("9999.99"):
+        raise ValidationError({"value": "El peso debe estar entre 0.01 y 9999.99 kg."})
+    return decimal_value
 
 
 def normalize_folio(value):
@@ -275,6 +292,7 @@ class IdentificadorAnimal(BaseRegistro):
                 condition=Q(status="ACTIVE", tipo__in=["SINIIGA", "OFFICIAL"]),
                 name="uniq_active_official_identifier",
             ),
+
             models.UniqueConstraint(
                 fields=["ranch", "tipo", "valor", "emisor"],
                 condition=Q(status="ACTIVE", tipo__in=["TAG", "MANAGEMENT", "CHIP"]),
@@ -299,6 +317,11 @@ class Gestacion(BaseRegistro):
     diagnosis_event = models.ForeignKey("EventoReproductivo", on_delete=models.PROTECT, null=True, blank=True, related_name="gestaciones_diagnosticadas")
     father_reference = models.CharField(max_length=120, blank=True, default="")
     ended_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["id", "mother", "ranch"], name="uniq_gestacion_id_mother_ranch"),
+        ]
 
 
 class EventoReproductivo(BaseRegistro):
@@ -362,18 +385,19 @@ class Medicion(BaseRegistro):
     animal = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name="mediciones")
     stay = models.ForeignKey(EstanciaAnimal, on_delete=models.PROTECT, related_name="mediciones")
     type = models.CharField(max_length=40, choices=TYPE_CHOICES)
-    value = models.DecimalField(max_digits=7, decimal_places=2)
+    value = models.DecimalField(max_digits=6, decimal_places=2)
     unit = models.CharField(max_length=10, choices=UNIT_CHOICES)
     effective_date = models.DateField()
     responsible = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="mediciones_responsables")
 
     class Meta:
         constraints = [
-            models.CheckConstraint(condition=Q(value__gt=0), name="measurement_value_positive"),
+            models.CheckConstraint(condition=Q(value__gte=Decimal("0.01")) & Q(value__lte=Decimal("9999.99")), name="measurement_weight_range"),
         ]
 
     def clean(self):
         super().clean()
+        validate_weight(self.value)
         if self.stay_id and self.animal_id and self.stay.animal_id != self.animal_id:
             raise ValidationError({"animal": "El animal debe coincidir con la estancia."})
 

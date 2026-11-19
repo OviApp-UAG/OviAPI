@@ -176,6 +176,43 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(Medicion.objects.count(), 0)
         self.assertEqual(Operacion.objects.count(), 0)
 
+    def test_pregnancy_must_match_mother_and_ranch(self):
+        another_mother = Animal.objects.create(
+            sex="FEMALE", breed_code="PELIBUEY", breed_catalog_version="1.0", color_code="BLANCO", color_catalog_version="1.0",
+            registered_at="2026-11-10T18:00:00Z", created_by=self.worker, updated_by=self.worker,
+        )
+        wrong_pregnancy = Gestacion.objects.create(mother=another_mother, ranch=self.ranch, status="CONFIRMED", created_by=self.worker, updated_by=self.worker)
+        payload = self.payload()
+        payload["pregnancy_id"] = wrong_pregnancy.id
+        with self.assertRaises(ValidationError):
+            create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006014"))
+        self.assertEqual(Parto.objects.count(), 0)
+        self.assertEqual(Animal.objects.count(), 2)
+
+        another_ranch = Ranch.objects.create(name="Rancho QA B", country="México", state="Jalisco", municipality="Municipio QA", locality="Localidad B", descriptive_location="Instalación ficticia B", timezone="America/Mexico_City", official_owner=self.owner, created_by=self.owner, updated_by=self.owner)
+        wrong_ranch_pregnancy = Gestacion.objects.create(mother=self.mother, ranch=another_ranch, status="CONFIRMED", created_by=self.worker, updated_by=self.worker)
+        payload["pregnancy_id"] = wrong_ranch_pregnancy.id
+        with self.assertRaises(ValidationError):
+            create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006015"))
+        self.assertEqual(Parto.objects.count(), 0)
+
+    def test_compatible_pregnancy_is_admitted(self):
+        pregnancy = Gestacion.objects.create(mother=self.mother, ranch=self.ranch, status="CONFIRMED", created_by=self.worker, updated_by=self.worker)
+        payload = self.payload()
+        payload["pregnancy_id"] = pregnancy.id
+        birth_id, _, _ = create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006016"))
+        self.assertEqual(Parto.objects.get(pk=birth_id).pregnancy_id, pregnancy.pk)
+
+    def test_invalid_birth_weights_roll_back_without_partial_writes(self):
+        for index, value in enumerate(("10000", "NaN", "Infinity", "12.345", True), start=20):
+            payload = self.payload()
+            payload["offspring"][1]["birth_weight"] = value
+            with self.assertRaises(ValidationError):
+                create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID(f"00000000-0000-4000-8000-{index:012d}"))
+            self.assertEqual(Parto.objects.count(), 0)
+            self.assertEqual(Animal.objects.count(), 1)
+            self.assertEqual(Medicion.objects.count(), 0)
+
     def test_confirmed_pregnancy_conflict_is_not_reported_as_folio_conflict(self):
         pregnancy = Gestacion.objects.create(
             mother=self.mother,

@@ -4,7 +4,7 @@ import logging
 import uuid
 from copy import deepcopy
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError, models, transaction
 from django.db.models import Q
@@ -17,6 +17,7 @@ from .models import (
     EstanciaAnimal,
     FolioEstancia,
     Medicion,
+    Gestacion,
     Operacion,
     Parto,
     IdentificadorAnimal,
@@ -103,6 +104,22 @@ def _normalized_birth_payload(payload):
     return normalized
 
 
+def validate_weight_value(value):
+    if isinstance(value, bool):
+        raise ValidationError("Peso inválido.", [{"field": "value", "code": "INVALID_FORMAT", "message": "El peso no puede ser booleano."}])
+    try:
+        decimal_value = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError("Peso inválido.", [{"field": "value", "code": "INVALID_FORMAT", "message": "El peso debe ser un decimal finito."}])
+    if not decimal_value.is_finite():
+        raise ValidationError("Peso inválido.", [{"field": "value", "code": "INVALID_FORMAT", "message": "El peso debe ser finito."}])
+    if decimal_value.as_tuple().exponent < -2:
+        raise ValidationError("Peso inválido.", [{"field": "value", "code": "INVALID_PRECISION", "message": "El peso admite máximo dos decimales."}])
+    if decimal_value < Decimal("0.01") or decimal_value > Decimal("9999.99"):
+        raise ValidationError("Peso fuera de rango.", [{"field": "value", "code": "OUT_OF_RANGE", "message": "El peso debe estar entre 0.01 y 9999.99 kg."}])
+    return decimal_value
+
+
 def _validate_birth_payload(payload):
     offspring = payload.get("offspring")
     if not isinstance(offspring, list) or not 1 <= len(offspring) <= 10:
@@ -132,11 +149,10 @@ def _validate_birth_payload(payload):
 
         if child.get("birth_condition") == "LIVE":
             try:
-                weight = Decimal(str(child["birth_weight"]))
-            except (KeyError, TypeError, ValueError):
-                raise ValidationError("Peso al nacimiento inválido.", [{"field": field + ".birth_weight", "code": "INVALID_FORMAT", "message": "Peso inválido."}])
-            if weight <= 0:
-                raise ValidationError("El peso al nacimiento debe ser positivo.", [{"field": field + ".birth_weight", "code": "OUT_OF_RANGE", "message": "El peso debe ser mayor que cero."}])
+                weight_value = child["birth_weight"]
+            except KeyError:
+                raise ValidationError("Peso al nacimiento inválido.", [{"field": field + ".birth_weight", "code": "REQUIRED", "message": "Captura el peso al nacimiento."}])
+            validate_weight_value(weight_value)
 
     return payload
 
@@ -153,12 +169,17 @@ def _raise_integrity_error(exc):
             "El folio ya está registrado en este rancho.",
             [{"field": "folio", "code": "ALREADY_EXISTS", "message": "Elige otro folio."}],
         ) from exc
+    if constraint in {"birth_pregnancy_scope_fk", "gestacion_mismatch"}:
+        raise ValidationError(
+            "La gestación no coincide con la madre o el rancho del parto.",
+            [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "La gestación debe pertenecer a la misma madre y rancho."}],
+        )
     if constraint == "uniq_confirmed_birth_per_pregnancy":
         raise StateConflictError(
             "La gestación ya tiene un parto confirmado.",
             [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "La gestación ya fue cerrada por un parto."}],
         ) from exc
-    if constraint in {"uniq_active_official_identifier", "uniq_active_management_identifier_ranch"}:
+    if constraint in {"uniq_active_official_identifier", "official_identifier_reservation_guard", "uniq_active_management_identifier_ranch"}:
         raise IdentifierConflictError(
             "El identificador ya está asignado.",
             [{"field": "valor", "code": "ALREADY_EXISTS", "message": "Usa un identificador disponible."}],
@@ -211,6 +232,18 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
         if payload.get("ranch_id") not in (None, str(ranch.pk)):
             raise ValidationError("El rancho no coincide con la operación.", [{"field": "ranch_id", "code": "INVALID_VALUE", "message": "Selecciona el rancho indicado."}])
+
+        pregnancy = None
+        pregnancy_id = payload.get("pregnancy_id")
+        if pregnancy_id is not None:
+            pregnancy = Gestacion.objects.select_for_update().filter(pk=pregnancy_id).first()
+            if pregnancy is None:
+                raise ValidationError("La gestación no existe.", [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "Selecciona una gestación existente."}])
+            if pregnancy.mother_id != mother.pk or pregnancy.ranch_id != ranch.pk:
+                raise ValidationError(
+                    "La gestación no coincide con la madre o el rancho del parto.",
+                    [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "La gestación debe pertenecer a la misma madre y rancho."}],
+                )
 
         for child in payload["offspring"]:
             folio = normalize_folio(child["folio"])
@@ -353,6 +386,8 @@ def create_folio_for_stay(*, author, stay, ranch, folio, **kwargs):
 
 def create_measurement(*, author, animal, stay, **kwargs):
     """Crea una medición solo para el animal de la estancia indicada."""
+    if "value" in kwargs:
+        validate_weight_value(kwargs["value"])
     if stay.animal_id != animal.pk:
         raise ValidationError(
             "El animal no coincide con la estancia.",
@@ -376,8 +411,23 @@ def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs
             "El animal no pertenece al rancho indicado.",
             [{"field": "ranch_id", "code": "INVALID_VALUE", "message": "El ámbito no coincide con la estancia vigente."}],
         )
+    if tipo in {"SINIIGA", "OFFICIAL"}:
+        same_animal = IdentificadorAnimal.objects.filter(tipo=tipo, valor=str(valor), emisor=emisor)
+        active_owner = same_animal.filter(status="ACTIVE").values_list("animal_id", flat=True).first()
+        if active_owner is not None and active_owner != animal.pk:
+            raise IdentifierConflictError("El identificador ya está asignado.", [{"field": "valor", "code": "ALREADY_EXISTS", "message": "Usa un identificador disponible."}])
+
     try:
         with transaction.atomic():
+            if tipo in {"SINIIGA", "OFFICIAL"}:
+                IdentificadorAnimal.objects.select_for_update().filter(tipo=tipo, valor=str(valor), emisor=emisor).first()
+                reserved = IdentificadorAnimal.objects.filter(tipo=tipo, valor=str(valor), emisor=emisor).exclude(status="ANNULLED").first()
+                if reserved is not None:
+                    if reserved.status == "ACTIVE" and reserved.animal_id != animal.pk:
+                        raise IdentifierConflictError("El identificador ya está asignado.", [{"field": "valor", "code": "ALREADY_EXISTS", "message": "Usa un identificador disponible."}])
+                    if reserved.status == "RETIRED":
+                        if reserved.animal_id != animal.pk:
+                            raise IdentifierConflictError("El identificador está reservado para otro animal.", [{"field": "valor", "code": "ALREADY_EXISTS", "message": "El identificador retirado no puede asignarse a otra ficha."}])
             return IdentificadorAnimal.objects.create(
                 animal=animal,
                 ranch=ranch,

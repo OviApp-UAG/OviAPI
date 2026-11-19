@@ -199,6 +199,32 @@ class FolioEstanciaTests(TestCase):
                     updated_by=self.owner_a,
                 )
 
+    def test_retired_official_identifier_is_reserved_and_replacement_is_history_preserving(self):
+        animal_a, _ = self._animal_and_stay(self.ranch_a)
+        animal_b, _ = self._animal_and_stay(self.ranch_a)
+        identifier = create_identifier(author=self.owner_a, animal=animal_a, ranch=self.ranch_a, tipo="SINIIGA", valor="000777", emisor="SINIIGA", valid_from=timezone.now())
+        identifier.status = "RETIRED"
+        identifier.retired_at = timezone.now()
+        identifier.save(update_fields=["status", "retired_at"])
+
+        with self.assertRaises(IdentifierConflictError):
+            create_identifier(author=self.owner_a, animal=animal_b, ranch=self.ranch_a, tipo="SINIIGA", valor="000777", emisor="SINIIGA", valid_from=timezone.now())
+
+        replacement = create_identifier(author=self.owner_a, animal=animal_a, ranch=self.ranch_a, tipo="SINIIGA", valor="000777", emisor="SINIIGA", valid_from=timezone.now())
+        self.assertEqual(IdentificadorAnimal.objects.filter(tipo="SINIIGA", valor="000777", emisor="SINIIGA").count(), 2)
+        self.assertEqual(IdentificadorAnimal.objects.filter(animal=animal_a, status="ACTIVE").count(), 1)
+        self.assertEqual(replacement.animal_id, animal_a.pk)
+
+    def test_weight_limits_accept_boundaries_and_reject_invalid_values(self):
+        animal, stay = self._animal_and_stay(self.ranch_a)
+        for value in ("0.01", "9999.99"):
+            Medicion.objects.create(animal=animal, stay=stay, type="WEIGHT", value=value, unit="kg", effective_date="2026-11-10", responsible=self.owner_a)
+
+        for value in ("10000", "NaN", "Infinity", "12.345", True):
+            with self.assertRaises(ValidationError):
+                create_measurement(author=self.owner_a, animal=animal, stay=stay, type="WEIGHT", value=value, unit="kg", effective_date="2026-11-10", responsible=self.owner_a)
+        self.assertEqual(Medicion.objects.filter(type="WEIGHT").count(), 2)
+
     def test_official_identifier_is_unique_and_management_identifier_is_scoped(self):
         animal_a, _ = self._animal_and_stay(self.ranch_a)
         animal_b, _ = self._animal_and_stay(self.ranch_a)
