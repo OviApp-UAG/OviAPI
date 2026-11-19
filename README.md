@@ -70,53 +70,104 @@ Con las dependencias instaladas y .env configurado:
 docker compose config --quiet
 ```
 
-Las pruebas de core cubren salud, versionado, paginación y errores sin depender de PostgreSQL. Un resultado ok de /api/health/ indica que el proceso responde, no que PostgreSQL o S3 estén disponibles. Las migraciones y los módulos con datos requieren PostgreSQL en ejecución.
+Las pruebas de contratos HTTP de core se ejecutan sin PostgreSQL. Las pruebas transaccionales requieren PostgreSQL y se habilitan como se indica abajo. Un resultado ok de /api/health/ indica que el proceso responde, no que PostgreSQL o S3 estén disponibles. Las migraciones y los módulos con datos requieren PostgreSQL en ejecución.
 
 ## Contrato de la API
 
-### Versionado
+El contrato común sigue DOC-002 de OviDocs en el commit `7290cde`.
 
-La versión actual se solicita bajo `/api/v1/`. Por ejemplo, `GET /api/v1/health/`
-devuelve `{"status": "ok", "service": "OviAPI"}`. La ruta `GET /api/health/`
-sigue disponible para los clientes existentes.
+### Rutas y trazabilidad
 
-### Paginación
-
-Los endpoints que usen las vistas genéricas de lista de DRF devuelven 10 registros
-por página. Se solicita la segunda página con `?page=2`. Si se omite el parámetro,
-se devuelve la primera página. Una página inválida o fuera de rango devuelve `404`.
-
-Por ejemplo, si una colección futura llamada `recursos` tiene 21 registros,
-`GET /api/v1/recursos/?page=3` devolvería:
+`GET /api/health/` conserva el cuerpo directo
+`{"status":"ok","service":"OviAPI"}` para clientes existentes.
+`GET /api/v1/health/` lo devuelve en `data`:
 
 ```json
 {
-  "count": 21,
-  "next": null,
-  "previous": "http://127.0.0.1:8000/api/v1/recursos/?page=2",
-  "results": [{"id": 21}]
+  "success": true,
+  "data": {"status": "ok", "service": "OviAPI"},
+  "meta": {"request_id": "id-de-ejemplo"}
+}
+```
+
+El servidor genera el ID de cada solicitud. En las respuestas JSON normalizadas,
+`X-Request-ID` coincide con `meta.request_id`. Las respuestas sin cuerpo
+conservan el encabezado.
+
+### Paginación
+
+Los listados paginados usan `page=1` y `page_size=25` por defecto, con tamaños de
+1 a 100. Cada listado declara los filtros y ordenamientos que admite.
+Una página o tamaño inválido, un parámetro repetido o uno desconocido devuelve
+`400 VALIDATION_ERROR`. Una página positiva fuera de rango devuelve
+`404 NOT_FOUND`.
+
+Una colección vacía, consultada en la primera página, responde así:
+
+```json
+{
+  "success": true,
+  "data": [],
+  "meta": {
+    "request_id": "id-de-ejemplo",
+    "pagination": {
+      "page": 1,
+      "page_size": 25,
+      "total_items": 0,
+      "total_pages": 1,
+      "has_next": false,
+      "has_previous": false
+    }
+  }
 }
 ```
 
 ### Errores
 
-Las respuestas de error incluyen un `code` estable, un `message` legible y
-`details` con los errores de validación por campo cuando corresponda.
-`GET /api/v2/health/`, por ejemplo, devuelve HTTP `404` con este cuerpo:
+Un parámetro como `page_size=101` en un listado devuelve HTTP 400:
 
 ```json
 {
-  "code": "not_found",
-  "message": "No se encontró el recurso solicitado.",
-  "details": null
+  "success": false,
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Corrige los datos indicados.",
+    "details": [
+      {"field": "page_size", "code": "OUT_OF_RANGE", "message": "El dato está fuera de los límites permitidos."}
+    ]
+  },
+  "meta": {"request_id": "id-de-ejemplo"}
 }
 ```
 
-El contrato cubre solicitudes inválidas (`400`), autenticación requerida (`401`),
-acceso denegado (`403`), recursos inexistentes (`404`), métodos no permitidos
-(`405`) y fallos internos (`500`). El método de autenticación determina si
-una solicitud sin credenciales recibe `401` con `WWW-Authenticate` o `403`.
+Las incidencias anidadas usan rutas como `crias[0].peso`. Una incidencia
+general usa `field: null`. Cuando no hay incidencias, `details` es `[]`.
+Un JSON mal formado devuelve `INVALID_REQUEST`. Una edición con una versión
+distinta devuelve `VERSION_CONFLICT`, y una operación impedida por el estado
+actual devuelve `STATE_CONFLICT`. Un fallo inesperado devuelve
+`INTERNAL_ERROR`. Una indisponibilidad temporal controlada devuelve
+`SERVICE_UNAVAILABLE`. Se preservan `Allow`, `WWW-Authenticate` y
+`Retry-After` cuando aplican.
 
+### Versionado de registros
+
+Los recursos editables que adopten el mecanismo común empiezan con `version: 1`.
+Una edición debe incluir un entero JSON positivo en `base_version`. El servidor
+compara la base y guarda los cambios efectivos junto con el incremento de versión
+en una transacción. Una base ausente o inválida devuelve `400 VALIDATION_ERROR`.
+Una base distinta devuelve `409 VERSION_CONFLICT`. Una edición sin cambios
+efectivos conserva la versión.
+
+Para ejecutar las pruebas transaccionales, usa una instancia PostgreSQL de
+desarrollo accesible con un usuario capaz de crear la base desechable de Django:
+
+```powershell
+$env:OVIAPI_RUN_POSTGRES_VERSION_TESTS = '1'
+.\.venv\Scripts\python.exe manage.py test --verbosity 2
+```
+
+El recurso y las rutas de ensayo se usan solo en la suite. La tabla de ensayo se
+crea en la base desechable de Django y no requiere migraciones de la aplicación.
 
 ## Estructura
 
