@@ -149,6 +149,19 @@ actual devuelve `STATE_CONFLICT`. Un fallo inesperado devuelve
 `SERVICE_UNAVAILABLE`. Se preservan `Allow`, `WWW-Authenticate` y
 `Retry-After` cuando aplican.
 
+Un folio ocupado usa `AnimalFolioConflict` (`409 ANIMAL_FOLIO_CONFLICT`).
+Reusar una identidad de operación con contenido distinto usa
+`IdempotencyConflict` (`409 IDEMPOTENCY_CONFLICT`). El manejador construye
+ambos errores con mensajes e incidencias del catálogo, sin copiar datos de
+la excepción original.
+
+Al integrar API-002, la vista que llame al servicio de parto debe capturar
+`FolioConflictError` e `IdempotencyConflictError` fuera de la operación
+atómica y lanzar la excepción HTTP correspondiente con `raise ... from exc`.
+La comparación del contenido y la conservación del primer resultado
+corresponden al servicio de dominio. Esta rama incluye la traducción de los
+tipos HTTP al formato común, y la conexión con la vista queda pendiente.
+
 ### Versionado de registros
 
 Los recursos editables que adopten el mecanismo común empiezan con `version: 1`.

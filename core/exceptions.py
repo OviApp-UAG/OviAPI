@@ -18,6 +18,8 @@ ERRORS = {
     'METHOD_NOT_ALLOWED': (405, 'El método HTTP no está permitido.'),
     'VERSION_CONFLICT': (409, 'El registro cambió. Revisa su versión actual.'),
     'STATE_CONFLICT': (409, 'El estado actual impide la operación.'),
+    'ANIMAL_FOLIO_CONFLICT': (409, 'El folio ya está registrado en este rancho.'),
+    'IDEMPOTENCY_CONFLICT': (409, 'Esta operación ya fue recibida con otro contenido.'),
     'PAYLOAD_TOO_LARGE': (413, 'La carga supera el tamaño permitido.'),
     'UNSUPPORTED_MEDIA_TYPE': (415, 'El formato del contenido no está admitido.'),
     'RATE_LIMITED': (429, 'Se excedió el límite de solicitudes.'),
@@ -60,6 +62,16 @@ class VersionConflict(exceptions.APIException):
 class StateConflict(exceptions.APIException):
     status_code = 409
     default_code = 'STATE_CONFLICT'
+
+
+class AnimalFolioConflict(exceptions.APIException):
+    default_code = 'ANIMAL_FOLIO_CONFLICT'
+    status_code, default_detail = ERRORS[default_code]
+
+
+class IdempotencyConflict(exceptions.APIException):
+    default_code = 'IDEMPOTENCY_CONFLICT'
+    status_code, default_detail = ERRORS[default_code]
 
 
 class ServiceUnavailable(exceptions.APIException):
@@ -109,6 +121,12 @@ def api_exception_handler(exc, context):
     if isinstance(exc, exceptions.ValidationError):
         code = 'VALIDATION_ERROR'
         details = list(validation_issues(exc.detail))
+    elif isinstance(exc, AnimalFolioConflict):
+        code = AnimalFolioConflict.default_code
+        details = [{'field': 'folio', 'code': 'ALREADY_EXISTS', 'message': 'Elige otro folio.'}]
+    elif isinstance(exc, IdempotencyConflict):
+        code = IdempotencyConflict.default_code
+        details = [{'field': None, 'code': 'INVALID_VALUE', 'message': ERRORS[code][1]}]
     elif isinstance(exc, (VersionConflict, StateConflict, ServiceUnavailable)):
         code = exc.default_code
     else:

@@ -3,7 +3,7 @@ from unittest.mock import patch
 from django.test import Client, SimpleTestCase, override_settings
 from django.urls import path, reverse
 from rest_framework.authentication import BasicAuthentication
-from rest_framework.exceptions import ErrorDetail, PermissionDenied, Throttled, ValidationError
+from rest_framework.exceptions import APIException, ErrorDetail, PermissionDenied, Throttled, ValidationError
 from rest_framework.generics import ListAPIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -11,7 +11,9 @@ from rest_framework.serializers import IntegerField, Serializer
 from rest_framework.views import APIView
 
 from config.urls import urlpatterns as production_urlpatterns
-from core.exceptions import ServiceUnavailable, StateConflict
+from core.exceptions import (
+    AnimalFolioConflict, IdempotencyConflict, ServiceUnavailable, StateConflict, VersionConflict,
+)
 from core.views import HealthView
 
 
@@ -40,6 +42,11 @@ class SessionProtectedView(BasicProtectedView):
     authentication_classes = APIView.authentication_classes
 
 
+class UnmappedConflict(APIException):
+    status_code = 409
+    default_code = 'ANIMAL_FOLIO_CONFLICT'
+
+
 class ErrorView(APIView):
     permission_classes = [AllowAny]
 
@@ -60,6 +67,10 @@ class ErrorView(APIView):
         failures = {
             'internal': RuntimeError('Mensaje interno privado'),
             'state': StateConflict(),
+            'version': VersionConflict(),
+            'folio': AnimalFolioConflict({'folio': 'Dato privado'}, code='OVERRIDE'),
+            'idempotency': IdempotencyConflict({'operation_id': 'Dato privado'}, code='OVERRIDE'),
+            'unmapped-conflict': UnmappedConflict('Dato privado'),
             'unavailable': ServiceUnavailable(wait=13),
             'throttled': Throttled(wait=7),
             'forbidden': PermissionDenied(),
@@ -196,6 +207,37 @@ class PaginationTests(APIAssertions, SimpleTestCase):
 
 @override_settings(ROOT_URLCONF=__name__)
 class APIErrorTests(APIAssertions, SimpleTestCase):
+    def test_conflicts_use_distinct_codes_and_safe_catalog_details(self):
+        cases = (
+            ('version', 'VERSION_CONFLICT', 'El registro cambió. Revisa su versión actual.', []),
+            ('state', 'STATE_CONFLICT', 'El estado actual impide la operación.', []),
+            (
+                'folio', 'ANIMAL_FOLIO_CONFLICT', 'El folio ya está registrado en este rancho.',
+                [{'field': 'folio', 'code': 'ALREADY_EXISTS', 'message': 'Elige otro folio.'}],
+            ),
+            (
+                'idempotency', 'IDEMPOTENCY_CONFLICT', 'Esta operación ya fue recibida con otro contenido.',
+                [{
+                    'field': None,
+                    'code': 'INVALID_VALUE',
+                    'message': 'Esta operación ya fue recibida con otro contenido.',
+                }],
+            ),
+        )
+        for kind, code, message, details in cases:
+            with self.subTest(kind=kind):
+                response = self.client.get(f'/api/test/errors/{kind}/', HTTP_X_REQUEST_ID='Dato privado')
+                self.assertEqual(self.assert_api_error(response, 409, code), {
+                    'code': code, 'message': message, 'details': details,
+                })
+                self.assertNotEqual(response.headers['X-Request-ID'], 'Dato privado')
+
+    def test_unmapped_conflict_does_not_infer_a_business_code_or_expose_detail(self):
+        response = self.client.get('/api/test/errors/unmapped-conflict/')
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(response.headers['X-Request-ID'])
+        self.assertEqual(response.json(), {'detail': 'La solicitud no se pudo completar.'})
+
     def test_nested_validation_preserves_paths_and_replaces_raw_messages(self):
         response = self.client.post('/api/test/errors/', {}, content_type='application/json')
         error = self.assert_api_error(response, 400, 'VALIDATION_ERROR')
