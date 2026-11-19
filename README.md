@@ -94,6 +94,10 @@ El modelo accounts.User se configura desde la primera migración para permitir s
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.
 
+La [concurrencia prevista en EC2 — SRS §1.3.1](../OviDocs/requerimientos/REQUERIMIENTOS.md#threads-api-ec2) utiliza Gunicorn WSGI con `gthread`, con perfil inicial propuesto de dos procesos y dos threads por proceso. **OPS-002 (Cloud)** debe incorporar y registrar la configuración en los artefactos de despliegue versionados de este repositorio; **API-004 y las tareas de dominio** comprueban permisos, transacciones, versiones e idempotencia con peticiones concurrentes. OPS-006/OPS-010 ajustan y miden capacidad. No exige crear threads manuales en las vistas.
+
+Estado actual: el `Dockerfile` especifica dos workers sin activar explícitamente `gthread`/threads; `compose.yaml` sustituye ese comando por `runserver` para desarrollo. Esta documentación no modifica esos archivos ni acredita un despliegue multithread en EC2. El perfil debe implementarse y ensayarse en Linux según el SRS, con presupuesto/conexiones/memoria revisados.
+
 Antes de compartir un entorno, genera una clave con python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())", guárdala en DJANGO_SECRET_KEY y configura las credenciales y los hosts de ese entorno. .env queda excluido de Git; nunca lo publiques.
 
 Las reglas de producto están en el [SRS de OviDocs](https://github.com/OviApp-UAG/OviDocs/blob/main/requerimientos/REQUERIMIENTOS.md). Trabaja en una rama por cambio y abre un PR hacia testing conforme al flujo del equipo.
