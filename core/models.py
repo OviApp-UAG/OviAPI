@@ -1,8 +1,21 @@
+import re
 import uuid
 
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.core.exceptions import ValidationError
+from django.db.models.functions import Trim, Upper
+
+
+FOLIO_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
+
+
+def normalize_folio(value):
+    folio = str(value).strip()
+    if not FOLIO_PATTERN.fullmatch(folio):
+        raise ValidationError("El folio solo admite caracteres alfanuméricos, guion y guion bajo.")
+    return folio.upper()
 
 
 class BaseRegistro(models.Model):
@@ -180,6 +193,8 @@ class EstanciaAnimal(BaseRegistro):
 
     class Meta:
         constraints = [
+            models.UniqueConstraint(fields=["id", "ranch"], name="uniq_stay_id_ranch"),
+            models.UniqueConstraint(fields=["id", "animal"], name="uniq_stay_id_animal"),
             models.UniqueConstraint(
                 fields=["animal"],
                 condition=Q(status="OPEN"),
@@ -220,19 +235,52 @@ class FolioEstancia(BaseRegistro):
                 condition=~Q(folio="") & ~Q(folio_normalizado=""),
                 name="folio_not_empty",
             ),
+            models.CheckConstraint(
+                condition=Q(folio__regex=r"^[A-Za-z0-9_-]{1,20}$")
+                & Q(folio_normalizado=Upper(Trim("folio"))),
+                name="folio_allowed_characters",
+            ),
         ]
+
+    def clean(self):
+        super().clean()
+        if self.estancia_id and self.ranch_id and self.estancia.ranch_id != self.ranch_id:
+            raise ValidationError({"ranch": "El rancho debe coincidir con la estancia."})
+        normalized = normalize_folio(self.folio)
+        if self.folio_normalizado != normalized:
+            raise ValidationError({"folio_normalizado": "No coincide con el folio normalizado."})
+
+    def save(self, *args, **kwargs):
+        self.folio = str(self.folio).strip()
+        self.folio_normalizado = normalize_folio(self.folio)
+        super().save(*args, **kwargs)
 
 
 class IdentificadorAnimal(BaseRegistro):
     STATUS_CHOICES = (("ACTIVE", "Activo"), ("RETIRED", "Retirado"), ("ANNULLED", "Anulado"))
 
     animal = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name="identificadores")
+    ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="identificadores_animales")
     tipo = models.CharField(max_length=40)
     valor = models.CharField(max_length=64)
     emisor = models.CharField(max_length=120, blank=True, default="")
     valid_from = models.DateTimeField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="ACTIVE")
     retired_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tipo", "valor", "emisor"],
+                condition=Q(status="ACTIVE", tipo__in=["SINIIGA", "OFFICIAL"]),
+                name="uniq_active_official_identifier",
+            ),
+            models.UniqueConstraint(
+                fields=["ranch", "tipo", "valor", "emisor"],
+                condition=Q(status="ACTIVE", tipo__in=["TAG", "MANAGEMENT", "CHIP"]),
+                name="uniq_active_management_identifier_ranch",
+            ),
+        ]
 
 
 class Gestacion(BaseRegistro):
@@ -324,6 +372,11 @@ class Medicion(BaseRegistro):
             models.CheckConstraint(condition=Q(value__gt=0), name="measurement_value_positive"),
         ]
 
+    def clean(self):
+        super().clean()
+        if self.stay_id and self.animal_id and self.stay.animal_id != self.animal_id:
+            raise ValidationError({"animal": "El animal debe coincidir con la estancia."})
+
 
 class Operacion(BaseRegistro):
     STATUS_CHOICES = (
@@ -333,7 +386,9 @@ class Operacion(BaseRegistro):
         ("REJECTED", "Rechazada"),
     )
 
-    operation_id = models.UUIDField(unique=True)
+    @property
+    def operation_id(self):
+        return self.id
     author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="operaciones")
     device_id = models.UUIDField()
     ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="operaciones")
@@ -348,7 +403,6 @@ class Operacion(BaseRegistro):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=["author", "operation_id"], name="uniq_author_operation_id"),
             models.CheckConstraint(condition=~Q(normalized_fingerprint=""), name="operation_fingerprint_not_empty"),
         ]
 

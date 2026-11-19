@@ -1,10 +1,12 @@
 import uuid
+from unittest.mock import patch
 
-from django.test import TestCase
+from django.db import IntegrityError
+from django.test import TestCase, TransactionTestCase
 
 from accounts.models import User
-from .models import Animal, CriaParto, EstanciaAnimal, FolioEstancia, Medicion, Operacion, Parto, Ranch
-from .services import IdempotencyConflictError, ValidationError, create_birth_atomic
+from .models import Animal, CriaParto, EstanciaAnimal, FolioEstancia, Gestacion, Medicion, Operacion, Parto, Ranch
+from .services import IdempotencyConflictError, PersistenceError, StateConflictError, ValidationError, create_birth_atomic
 
 
 class BirthTransactionTests(TestCase):
@@ -85,6 +87,10 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(Medicion.objects.filter(type="WEIGHT").count(), 2)
         self.assertEqual(Operacion.objects.count(), 1)
 
+        operation = Operacion.objects.get()
+        self.assertEqual(operation.id, self.operation_id)
+        self.assertEqual(operation.operation_id, self.operation_id)
+
     def test_zero_weight_second_child_rolls_back_entire_birth(self):
         payload = self.payload()
         payload["offspring"][1]["birth_weight"] = "0"
@@ -137,3 +143,126 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(Medicion.objects.filter(value="3.50").count(), 1)
         self.assertEqual(Medicion.objects.filter(value="3.80").count(), 1)
         self.assertEqual(Medicion.objects.filter(value="4.00").count(), 0)
+
+    def test_persistence_failure_after_first_child_rolls_back_everything(self):
+        payload = self.payload()
+        original_create = Medicion.objects.create
+        calls = 0
+
+        def fail_on_second_measurement(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise IntegrityError("synthetic persistence failure")
+            return original_create(*args, **kwargs)
+
+        with patch.object(Medicion.objects, "create", side_effect=fail_on_second_measurement):
+            with self.assertRaises(PersistenceError):
+                create_birth_atomic(
+                    author=self.worker,
+                    device_id=self.device_id,
+                    ranch=self.ranch,
+                    mother=self.mother,
+                    payload=payload,
+                    operation_id=uuid.UUID("00000000-0000-4000-8000-000000006009"),
+                    base_version=1,
+                )
+
+        self.assertEqual(Parto.objects.count(), 0)
+        self.assertEqual(Animal.objects.count(), 1)
+        self.assertEqual(CriaParto.objects.count(), 0)
+        self.assertEqual(EstanciaAnimal.objects.count(), 0)
+        self.assertEqual(FolioEstancia.objects.count(), 0)
+        self.assertEqual(Medicion.objects.count(), 0)
+        self.assertEqual(Operacion.objects.count(), 0)
+
+    def test_confirmed_pregnancy_conflict_is_not_reported_as_folio_conflict(self):
+        pregnancy = Gestacion.objects.create(
+            mother=self.mother,
+            ranch=self.ranch,
+            status="CONFIRMED",
+            created_by=self.worker,
+            updated_by=self.worker,
+        )
+        payload = self.payload()
+        payload["pregnancy_id"] = pregnancy.id
+        create_birth_atomic(
+            author=self.worker,
+            device_id=self.device_id,
+            ranch=self.ranch,
+            mother=self.mother,
+            payload=payload,
+            operation_id=uuid.UUID("00000000-0000-4000-8000-000000006012"),
+        )
+
+        second_payload = self.payload()
+        second_payload["pregnancy_id"] = pregnancy.id
+        second_payload["offspring"][0]["folio"] = "OTHER-1"
+        second_payload["offspring"][1]["folio"] = "OTHER-2"
+        with self.assertRaises(StateConflictError):
+            create_birth_atomic(
+                author=self.worker,
+                device_id=self.device_id,
+                ranch=self.ranch,
+                mother=self.mother,
+                payload=second_payload,
+                operation_id=uuid.UUID("00000000-0000-4000-8000-000000006013"),
+            )
+
+
+class ConcurrentBirthTransactionTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.owner = User.objects.create_user(username="concurrent-owner")
+        self.worker = User.objects.create_user(username="concurrent-worker")
+        self.ranch = Ranch.objects.create(
+            name="Rancho concurrente",
+            country="México",
+            state="Jalisco",
+            municipality="Municipio QA",
+            locality="Localidad QA",
+            descriptive_location="Instalación ficticia",
+            timezone="America/Mexico_City",
+            official_owner=self.owner,
+            created_by=self.owner,
+            updated_by=self.owner,
+        )
+        self.mother = Animal.objects.create(
+            sex="FEMALE", breed_code="PELIBUEY", color_code="BLANCO",
+            registered_at="2026-11-10T18:00:00Z", birth_date="2024-01-01",
+            created_by=self.worker, updated_by=self.worker,
+        )
+
+    def test_same_operation_concurrently_returns_same_result(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import close_old_connections
+
+        payload = {
+            "mother_id": str(self.mother.id),
+            "ranch_id": str(self.ranch.id),
+            "effective_date": "2026-11-10",
+            "responsible": self.worker,
+            "custodian": self.worker,
+            "offspring": [
+                {"client_ref": "00000000-0000-4000-8000-000000006006", "folio": "CONCURRENT-1", "sex": "FEMALE", "breed_code": "PELIBUEY", "color_code": "BLANCO", "birth_condition": "LIVE", "birth_weight": "3.50"},
+                {"client_ref": "00000000-0000-4000-8000-000000006007", "folio": "CONCURRENT-2", "sex": "MALE", "breed_code": "PELIBUEY", "color_code": "BLANCO", "birth_condition": "LIVE", "birth_weight": "3.80"},
+            ],
+        }
+        operation_id = uuid.UUID("00000000-0000-4000-8000-000000006010")
+        device_id = uuid.UUID("00000000-0000-4000-8000-000000006011")
+
+        def submit():
+            close_old_connections()
+            try:
+                return create_birth_atomic(author=self.worker, device_id=device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=operation_id)
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: submit(), range(2)))
+
+        self.assertEqual(results[0][0], results[1][0])
+        self.assertEqual(results[0][2].id, results[1][2].id)
+        self.assertEqual(Parto.objects.count(), 1)
+        self.assertEqual(CriaParto.objects.count(), 2)

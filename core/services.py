@@ -1,6 +1,8 @@
 import hashlib
 import json
+import logging
 import uuid
+from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -17,7 +19,12 @@ from .models import (
     Medicion,
     Operacion,
     Parto,
+    IdentificadorAnimal,
+    Ranch,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class BirthDomainError(Exception):
@@ -41,8 +48,28 @@ class IdempotencyConflictError(BirthDomainError):
     code = "IDEMPOTENCY_CONFLICT"
 
 
+class StateConflictError(BirthDomainError):
+    code = "STATE_CONFLICT"
+
+
+class IdentifierConflictError(BirthDomainError):
+    code = "IDENTIFIER_CONFLICT"
+
+
+class PersistenceError(BirthDomainError):
+    code = "INTERNAL_ERROR"
+
+
 def normalize_folio(value):
-    return "".join(str(value).strip().upper().split())
+    from .models import normalize_folio as model_normalize_folio
+
+    try:
+        return model_normalize_folio(value)
+    except Exception as exc:
+        raise ValidationError(
+            "El folio tiene un formato inválido.",
+            [{"field": "folio", "code": "INVALID_FORMAT", "message": "Usa de 1 a 20 caracteres alfanuméricos, guion o guion bajo."}],
+        ) from exc
 
 
 def _json_default(value):
@@ -66,6 +93,14 @@ def fingerprint_payload(payload):
         default=_json_default,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalized_birth_payload(payload):
+    normalized = deepcopy(payload)
+    for child in normalized.get("offspring", []):
+        child["folio"] = str(child.get("folio", "")).strip()
+        child["folio_normalizado"] = normalize_folio(child["folio"])
+    return normalized
 
 
 def _validate_birth_payload(payload):
@@ -103,20 +138,73 @@ def _validate_birth_payload(payload):
             if weight <= 0:
                 raise ValidationError("El peso al nacimiento debe ser positivo.", [{"field": field + ".birth_weight", "code": "OUT_OF_RANGE", "message": "El peso debe ser mayor que cero."}])
 
+    return payload
+
+
+def _constraint_name(exc):
+    cause = exc.__cause__ or exc
+    return getattr(getattr(cause, "diag", None), "constraint_name", None)
+
+
+def _raise_integrity_error(exc):
+    constraint = _constraint_name(exc)
+    if constraint in {"uniq_folio_normalizado_ranch", "uniq_effective_folio_per_stay", "folio_allowed_characters"}:
+        raise FolioConflictError(
+            "El folio ya está registrado en este rancho.",
+            [{"field": "folio", "code": "ALREADY_EXISTS", "message": "Elige otro folio."}],
+        ) from exc
+    if constraint == "uniq_confirmed_birth_per_pregnancy":
+        raise StateConflictError(
+            "La gestación ya tiene un parto confirmado.",
+            [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "La gestación ya fue cerrada por un parto."}],
+        ) from exc
+    if constraint in {"uniq_active_official_identifier", "uniq_active_management_identifier_ranch"}:
+        raise IdentifierConflictError(
+            "El identificador ya está asignado.",
+            [{"field": "valor", "code": "ALREADY_EXISTS", "message": "Usa un identificador disponible."}],
+        ) from exc
+    logger.exception("Error de integridad no clasificado en API-002", exc_info=exc)
+    raise PersistenceError("No fue posible confirmar la operación.") from exc
 
 def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None):
     """Confirma parto, crías, estancias, folios y mediciones como una sola unidad."""
+    payload = _normalized_birth_payload(payload)
     _validate_birth_payload(payload)
     fingerprint = fingerprint_payload(payload)
 
     with transaction.atomic():
-        existing = Operacion.objects.select_for_update().filter(author=author, operation_id=operation_id).first()
-        if existing:
+        operation, created = Operacion.objects.get_or_create(
+            id=operation_id,
+            defaults={
+                "author": author,
+                "device_id": device_id,
+                "ranch": ranch,
+                "kind": "BIRTH_CREATE",
+                "normalized_fingerprint": fingerprint,
+                "status": "RECEIVED",
+                "received_at": timezone.now(),
+                "base_version": base_version,
+                "created_by": author,
+                "created_by_type": "USER",
+                "created_by_rule": "create_birth_atomic",
+                "updated_by": author,
+            },
+        )
+        existing = Operacion.objects.select_for_update().get(pk=operation.pk)
+        if not created:
+            if existing.author_id != author.pk:
+                raise IdempotencyConflictError("La operación pertenece a otra cuenta.")
             if existing.normalized_fingerprint != fingerprint:
                 raise IdempotencyConflictError("La operación fue reutilizada con contenido diferente.", [{"field": None, "code": "ALREADY_EXISTS", "message": "La operación conserva su primer resultado."}])
-            return existing.resource_id, existing.resource_version, existing
+            if existing.resource_id is not None:
+                return existing.resource_id, existing.resource_version, existing
 
         mother = Animal.objects.select_for_update().select_related().get(pk=mother.pk)
+
+        # La segunda comprobación ocurre después de esperar el lock de la madre.
+        existing.refresh_from_db()
+        if existing.resource_id is not None:
+            return existing.resource_id, existing.resource_version, existing
 
         if payload.get("mother_id") not in (None, str(mother.pk)):
             raise ValidationError("La madre no coincide con la operación.", [{"field": "mother_id", "code": "INVALID_VALUE", "message": "Selecciona la madre indicada."}])
@@ -216,23 +304,10 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                         updated_by=author,
                     )
 
-            operation = Operacion.objects.create(
-                operation_id=operation_id,
-                author=author,
-                device_id=device_id,
-                ranch=ranch,
-                kind="BIRTH_CREATE",
-                normalized_fingerprint=fingerprint,
-                status="CONFIRMED",
-                received_at=timezone.now(),
-                base_version=base_version,
-                resource_id=birth.id,
-                resource_version=birth.version,
-                created_by=author,
-                created_by_type="USER",
-                created_by_rule="create_birth_atomic",
-                updated_by=author,
-            )
+            operation.resource_id = birth.id
+            operation.resource_version = birth.version
+            operation.status = "CONFIRMED"
+            operation.save(update_fields=["resource_id", "resource_version", "status", "updated_at"])
 
             Auditoria.objects.create(
                 scope=f"ranch:{ranch.id}",
@@ -252,6 +327,66 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             )
 
         except IntegrityError as exc:
-            raise FolioConflictError("Existe un conflicto de unicidad al guardar el parto.", [{"field": None, "code": "ALREADY_EXISTS", "message": "Una identidad o folio ya está registrado."}]) from exc
+            _raise_integrity_error(exc)
 
     return birth.id, birth.version, operation
+
+
+def create_folio_for_stay(*, author, stay, ranch, folio, **kwargs):
+    """Crea un folio únicamente cuando el rancho coincide con la estancia."""
+    if stay.ranch_id != ranch.pk:
+        raise ValidationError(
+            "La estancia no pertenece al rancho indicado.",
+            [{"field": "ranch_id", "code": "INVALID_VALUE", "message": "El rancho no coincide con la estancia."}],
+        )
+    normalized = normalize_folio(folio)
+    return FolioEstancia.objects.create(
+        estancia=stay,
+        ranch=ranch,
+        folio=str(folio).strip(),
+        folio_normalizado=normalized,
+        created_by=author,
+        updated_by=author,
+        **kwargs,
+    )
+
+
+def create_measurement(*, author, animal, stay, **kwargs):
+    """Crea una medición solo para el animal de la estancia indicada."""
+    if stay.animal_id != animal.pk:
+        raise ValidationError(
+            "El animal no coincide con la estancia.",
+            [{"field": "animal_id", "code": "INVALID_VALUE", "message": "La medición no pertenece a ese animal."}],
+        )
+    return Medicion.objects.create(
+        animal=animal,
+        stay=stay,
+        created_by=author,
+        updated_by=author,
+        **kwargs,
+    )
+
+
+def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs):
+    """Crea un identificador preservando ceros y aplicando unicidad por tipo/ámbito."""
+    if not str(valor):
+        raise ValidationError("El identificador no puede estar vacío.", [{"field": "valor", "code": "REQUIRED", "message": "Captura un identificador."}])
+    if not animal.estancias.filter(ranch=ranch, status="OPEN").exists():
+        raise ValidationError(
+            "El animal no pertenece al rancho indicado.",
+            [{"field": "ranch_id", "code": "INVALID_VALUE", "message": "El ámbito no coincide con la estancia vigente."}],
+        )
+    try:
+        with transaction.atomic():
+            return IdentificadorAnimal.objects.create(
+                animal=animal,
+                ranch=ranch,
+                tipo=tipo,
+                valor=str(valor),
+                emisor=emisor,
+                created_by=author,
+                updated_by=author,
+                **kwargs,
+            )
+    except IntegrityError as exc:
+        _raise_integrity_error(exc)
