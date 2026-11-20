@@ -1,4 +1,5 @@
 import uuid
+from copy import deepcopy
 from unittest.mock import patch
 
 from django.db import IntegrityError
@@ -88,7 +89,7 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(Operacion.objects.count(), 1)
 
         operation = Operacion.objects.get()
-        self.assertEqual(operation.id, self.operation_id)
+        self.assertEqual(operation.operation_id, self.operation_id)
         self.assertEqual(operation.operation_id, self.operation_id)
 
     def test_zero_weight_second_child_rolls_back_entire_birth(self):
@@ -113,6 +114,40 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(FolioEstancia.objects.count(), 0)
         self.assertEqual(Medicion.objects.count(), 0)
         self.assertEqual(Operacion.objects.count(), 0)
+
+    def test_same_operation_isolated_by_account_and_complete_intent(self):
+        payload = self.payload()
+        first_birth_id, _, first_operation = create_birth_atomic(
+            author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother,
+            payload=payload, operation_id=self.operation_id,
+        )
+        retried_birth_id, _, retried_operation = create_birth_atomic(
+            author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother,
+            payload=payload, operation_id=self.operation_id,
+        )
+        self.assertEqual(retried_birth_id, first_birth_id)
+        self.assertEqual(retried_operation.pk, first_operation.pk)
+
+        changed_payload = deepcopy(payload)
+        changed_payload["offspring"][0]["birth_weight"] = "4.00"
+        with self.assertRaises(IdempotencyConflictError):
+            create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=changed_payload, operation_id=self.operation_id)
+
+        another_ranch = Ranch.objects.create(name="Rancho otra cuenta", country="México", state="Jalisco", municipality="Municipio QA", locality="Localidad B", descriptive_location="Instalación B", timezone="America/Mexico_City", official_owner=self.owner, created_by=self.owner, updated_by=self.owner)
+        with self.assertRaises(IdempotencyConflictError):
+            create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=another_ranch, mother=self.mother, payload=payload, operation_id=self.operation_id)
+
+        other_payload = deepcopy(payload)
+        other_payload["offspring"][0]["folio"] = "OTHER-A-001"
+        other_payload["offspring"][1]["folio"] = "OTHER-A-002"
+        other_payload["offspring"][0]["client_ref"] = "00000000-0000-4000-8000-000000006019"
+        other_payload["offspring"][1]["client_ref"] = "00000000-0000-4000-8000-000000006020"
+        other_account_birth_id, _, other_operation = create_birth_atomic(
+            author=self.owner, device_id=self.device_id, ranch=self.ranch, mother=self.mother,
+            payload=other_payload, operation_id=self.operation_id,
+        )
+        self.assertNotEqual(other_account_birth_id, first_birth_id)
+        self.assertEqual(Operacion.objects.filter(author=self.owner, operation_id=self.operation_id).count(), 1)
 
     def test_changed_payload_for_same_operation_is_idempotency_conflict(self):
         payload = self.payload()
@@ -195,6 +230,54 @@ class BirthTransactionTests(TestCase):
         with self.assertRaises(ValidationError):
             create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006015"))
         self.assertEqual(Parto.objects.count(), 0)
+
+    def test_ended_by_loss_pregnancy_is_state_conflict_and_writes_nothing(self):
+        pregnancy = Gestacion.objects.create(mother=self.mother, ranch=self.ranch, status="ENDED_BY_LOSS", created_by=self.worker, updated_by=self.worker)
+        payload = self.payload()
+        payload["pregnancy_id"] = pregnancy.id
+        with self.assertRaises(StateConflictError):
+            create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006017"))
+        self.assertEqual(Parto.objects.count(), 0)
+        self.assertEqual(CriaParto.objects.count(), 0)
+        self.assertEqual(Animal.objects.count(), 1)
+        self.assertEqual(Medicion.objects.count(), 0)
+        self.assertEqual(Operacion.objects.filter(status="CONFIRMED").count(), 0)
+
+    def test_live_child_without_weight_can_be_provisional_and_only_one_measurement_is_saved(self):
+        payload = self.payload()
+        payload["offspring"][1].pop("birth_weight")
+        payload["offspring"][1]["registry_status"] = "PROVISIONAL"
+        payload["offspring"][1]["faltantes"] = [{"field": "birth_weight", "motivo": "No pudo pesarse", "responsable_id": str(self.worker.pk)}]
+
+        birth_id, _, _ = create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006018"))
+        self.assertEqual(CriaParto.objects.filter(birth_id=birth_id).count(), 2)
+        self.assertEqual(Medicion.objects.filter(type="WEIGHT").count(), 1)
+        provisional_animal = CriaParto.objects.filter(birth_id=birth_id).order_by("created_at").last().animal
+        self.assertEqual(provisional_animal.registry_status, "PROVISIONAL")
+
+    def test_null_faltantes_with_provisional_flag_creates_provisional_child(self):
+        payload = self.payload()
+        payload["offspring"][1].pop("birth_weight")
+        payload["offspring"][1]["provisional"] = True
+        payload["offspring"][1]["faltantes"] = None
+
+        birth_id, _, _ = create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006021"))
+        child = CriaParto.objects.filter(birth_id=birth_id).order_by("created_at").last()
+        self.assertEqual(child.animal.registry_status, "PROVISIONAL")
+        self.assertEqual(Medicion.objects.filter(type="WEIGHT").count(), 1)
+
+    def test_invalid_second_child_weight_identifies_child_and_rolls_back(self):
+        for index, value in enumerate(("0", "-1", "10000", "NaN", "Infinity", "12.345"), start=30):
+            payload = self.payload()
+            payload["offspring"][1]["birth_weight"] = value
+            with self.assertRaises(ValidationError) as caught:
+                create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID(f"00000000-0000-4000-8000-{index:012d}"))
+            detail_text = str(caught.exception.details)
+            self.assertIn("cría 2", detail_text.lower())
+            self.assertIn("QA-CRIA-002", detail_text)
+            self.assertEqual(Parto.objects.count(), 0)
+            self.assertEqual(CriaParto.objects.count(), 0)
+            self.assertEqual(Medicion.objects.count(), 0)
 
     def test_compatible_pregnancy_is_admitted(self):
         pregnancy = Gestacion.objects.create(mother=self.mother, ranch=self.ranch, status="CONFIRMED", created_by=self.worker, updated_by=self.worker)

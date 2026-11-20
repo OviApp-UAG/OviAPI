@@ -410,9 +410,7 @@ class Operacion(BaseRegistro):
         ("REJECTED", "Rechazada"),
     )
 
-    @property
-    def operation_id(self):
-        return self.id
+    operation_id = models.UUIDField()
     author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="operaciones")
     device_id = models.UUIDField()
     ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="operaciones")
@@ -428,6 +426,7 @@ class Operacion(BaseRegistro):
     class Meta:
         constraints = [
             models.CheckConstraint(condition=~Q(normalized_fingerprint=""), name="operation_fingerprint_not_empty"),
+            models.UniqueConstraint(fields=["author", "operation_id"], name="uniq_operation_author_operation_id"),
         ]
 
 

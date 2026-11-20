@@ -148,11 +148,32 @@ def _validate_birth_payload(payload):
             raise ValidationError("Condición de nacimiento inválida.", [{"field": field + ".birth_condition", "code": "INVALID_VALUE", "message": "Usa LIVE o STILLBORN."}])
 
         if child.get("birth_condition") == "LIVE":
+            missing_declared = (
+                child.get("registry_status") == "PROVISIONAL"
+                or child.get("provisional") is True
+                or any(
+                    isinstance(item, dict)
+                    and item.get("field") in {"birth_weight", "birth_weight_kg", "peso_nacimiento_kg", "peso"}
+                    for item in (child.get("faltantes") or [])
+                )
+            )
+            if "birth_weight" not in child or child.get("birth_weight") is None:
+                if missing_declared:
+                    continue
+                raise ValidationError(
+                    "Peso al nacimiento requerido.",
+                    [{"field": field + ".birth_weight", "code": "REQUIRED", "message": f"La cría {index + 1} ({folio}) requiere peso o un faltante provisional explícito."}],
+                )
             try:
-                weight_value = child["birth_weight"]
-            except KeyError:
-                raise ValidationError("Peso al nacimiento inválido.", [{"field": field + ".birth_weight", "code": "REQUIRED", "message": "Captura el peso al nacimiento."}])
-            validate_weight_value(weight_value)
+                validate_weight_value(child["birth_weight"])
+            except ValidationError as exc:
+                exc.details = [{
+                    "field": field + ".birth_weight",
+                    "code": detail.get("code", "INVALID_VALUE"),
+                    "message": f"La cría {index + 1} ({folio}, {client_ref}) tiene peso inválido: {detail.get('message')}",
+                } for detail in exc.details]
+                exc.message = f"Peso inválido en la cría {index + 1} ({folio})."
+                raise
 
     return payload
 
@@ -191,11 +212,17 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
     """Confirma parto, crías, estancias, folios y mediciones como una sola unidad."""
     payload = _normalized_birth_payload(payload)
     _validate_birth_payload(payload)
-    fingerprint = fingerprint_payload(payload)
+    complete_intent = {
+        "payload": payload,
+        "mother_id": str(mother.pk),
+        "ranch_id": str(ranch.pk),
+    }
+    fingerprint = fingerprint_payload(complete_intent)
 
     with transaction.atomic():
         operation, created = Operacion.objects.get_or_create(
-            id=operation_id,
+            operation_id=operation_id,
+            author=author,
             defaults={
                 "author": author,
                 "device_id": device_id,
@@ -244,6 +271,11 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                     "La gestación no coincide con la madre o el rancho del parto.",
                     [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "La gestación debe pertenecer a la misma madre y rancho."}],
                 )
+            if pregnancy.status != "CONFIRMED":
+                raise StateConflictError(
+                    "La gestación no está apta para confirmar un parto.",
+                    [{"field": "pregnancy_id", "code": "STATE_CONFLICT", "message": f"La gestación tiene estado {pregnancy.status}; solo CONFIRMED admite parto."}],
+                )
 
         for child in payload["offspring"]:
             folio = normalize_folio(child["folio"])
@@ -270,13 +302,30 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
             for child in payload["offspring"]:
                 folio = normalize_folio(child["folio"])
+                missing_weight_declared = (
+                    child.get("registry_status") == "PROVISIONAL"
+                    or child.get("provisional") is True
+                    or any(
+                        isinstance(item, dict)
+                        and item.get("field") in {"birth_weight", "birth_weight_kg", "peso_nacimiento_kg", "peso"}
+                        for item in (child.get("faltantes") or [])
+                    )
+                )
                 animal = Animal.objects.create(
                     sex=child.get("sex", "UNKNOWN"),
                     breed_code=child.get("breed_code", "NO_IDENTIFICADA"),
                     breed_catalog_version=child.get("breed_catalog_version", "1.0"),
                     color_code=child.get("color_code", "NO_IDENTIFICADO"),
                     color_catalog_version=child.get("color_catalog_version", "1.0"),
-                    registry_status="EVIDENCE_PENDING" if payload.get("evidence_pending", True) else "PROVISIONAL",
+                    registry_status=(
+                        "PROVISIONAL"
+                        if missing_weight_declared
+                        else (
+                            child.get("registry_status")
+                            if child.get("registry_status") in {"PROVISIONAL", "EVIDENCE_PENDING", "COMPLETE"}
+                            else ("EVIDENCE_PENDING" if payload.get("evidence_pending", True) else "PROVISIONAL")
+                        )
+                    ),
                     registered_at=timezone.now(),
                     birth_date=effective_date,
                     created_by=author,
