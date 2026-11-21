@@ -1,9 +1,10 @@
 import hashlib
 import json
 import logging
+import re
 import uuid
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError, models, transaction
@@ -57,7 +58,7 @@ class StateConflictError(BirthDomainError):
 
 
 class IdentifierConflictError(BirthDomainError):
-    code = "IDENTIFIER_CONFLICT"
+    code = "ALREADY_EXISTS"
 
 
 class PersistenceError(BirthDomainError):
@@ -129,6 +130,30 @@ def validate_weight_value(value):
 
 
 def _validate_birth_payload(payload):
+    effective_time = payload.get("effective_time")
+    if effective_time is not None:
+        if isinstance(effective_time, bool):
+            raise ValidationError("Hora efectiva inválida.", [{"field": "effective_time", "code": "INVALID_FORMAT", "message": "La hora efectiva debe incluir zona horaria."}])
+        if isinstance(effective_time, str):
+            if not re.fullmatch(r"^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$", effective_time):
+                raise ValidationError("Hora efectiva inválida.", [{"field": "effective_time", "code": "INVALID_FORMAT", "message": "La hora efectiva debe usar HH:MM:SS seguido de Z o ±HH:MM."}])
+            try:
+                parsed_time = time.fromisoformat(effective_time)
+            except (TypeError, ValueError):
+                raise ValidationError("Hora efectiva inválida.", [{"field": "effective_time", "code": "INVALID_FORMAT", "message": "La hora efectiva debe usar una hora válida con zona."}])
+        elif isinstance(effective_time, time):
+            if effective_time.tzinfo is None or effective_time.tzinfo.utcoffset(None) is None:
+                raise ValidationError("Hora efectiva inválida.", [{"field": "effective_time", "code": "INVALID_FORMAT", "message": "La hora efectiva debe incluir zona horaria."}])
+            parsed_time = effective_time
+        else:
+            raise ValidationError("Hora efectiva inválida.", [{"field": "effective_time", "code": "INVALID_FORMAT", "message": "La hora efectiva debe ser texto o datetime.time con zona."}])
+
+        try:
+            effective_date = date.fromisoformat(str(payload["effective_date"]))
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError("Fecha efectiva inválida.", [{"field": "effective_date", "code": "INVALID_FORMAT", "message": "Usa una fecha ISO AAAA-MM-DD."}])
+        payload["effective_time"] = datetime.combine(effective_date, parsed_time)
+
     offspring = payload.get("offspring")
     if not isinstance(offspring, list) or not 1 <= len(offspring) <= 10:
         raise ValidationError("La cantidad de crías debe estar entre 1 y 10.", [{"field": "offspring", "code": "OUT_OF_RANGE", "message": "Cantidad fuera del rango permitido."}])
@@ -488,6 +513,7 @@ def create_folio_for_stay(*, author, stay, ranch, folio, **kwargs):
         folio=str(folio).strip(),
         folio_normalizado=normalized,
         created_by=author,
+        created_by_type="USER",
         updated_by=author,
         **kwargs,
     )
@@ -506,6 +532,7 @@ def create_measurement(*, author, animal, stay, **kwargs):
         animal=animal,
         stay=stay,
         created_by=author,
+        created_by_type="USER",
         updated_by=author,
         **kwargs,
     )
@@ -545,6 +572,7 @@ def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs
                 valor=str(valor),
                 emisor=emisor,
                 created_by=author,
+                created_by_type="USER",
                 updated_by=author,
                 **kwargs,
             )

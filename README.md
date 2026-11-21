@@ -92,7 +92,7 @@ Carga el escenario sintético D4-PARTO de desarrollo de forma idempotente. El co
 docker compose exec api python manage.py test
 ```
 
-Ejecuta la suite de 33 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
+Ejecuta la suite de 36 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, validación de horas, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
 
 ## Estructura
 
