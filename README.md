@@ -62,11 +62,20 @@ No se utiliza SQLite como base del backend. Gunicorn se incluye para ejecución 
 
 ## Comprobaciones
 
-Con las dependencias instaladas y .env configurado:
+Con las dependencias instaladas, .env configurado y PostgreSQL en ejecución, una sola orden corre configuración, migraciones (desde cero y de regreso) y todas las pruebas, y termina con una tabla de resultados:
+
+```powershell
+.\.venv\Scripts\python.exe tools\verificar.py
+```
+
+Con `--concurrencia hilos` agrega el ensayo de peticiones simultáneas en cualquier sistema; con `--concurrencia gthread`, el mismo ensayo bajo Gunicorn con 2 procesos × 2 hilos (solo Linux y macOS). Lo mismo corre en GitHub en cada Pull Request hacia `testing` o `main` (`.github/workflows/verificaciones.yml`). El detalle, los casos pendientes, los defectos encontrados y la evidencia están en [docs/VERIFICACIONES.md](docs/VERIFICACIONES.md).
+
+Los pasos sueltos equivalentes son:
 
 ```powershell
 .\.venv\Scripts\python.exe manage.py check
-.\.venv\Scripts\python.exe manage.py test core
+.\.venv\Scripts\python.exe manage.py makemigrations --check --dry-run
+.\.venv\Scripts\python.exe manage.py test
 docker compose config --quiet
 ```
 
@@ -216,6 +225,13 @@ requirements.txt   Versiones resueltas para instalación reproducible
 compose.yaml       API y DB para desarrollo local
 Dockerfile         Imagen Python con Gunicorn disponible
 manage.py          Comandos de Django
+tools/             verificar.py (una sola orden) y ensayo_concurrencia.py
+ensayo/            App solo de ensayo: rutas /api/ensayo/, base sintética y
+                   canarios. No se instala con config.settings
+config/settings_ensayo.py  Configuración del ensayo; exige OVIAPI_ENSAYO=1 y
+                   una base terminada en _ensayo
+docs/              VERIFICACIONES.md y evidencia conservada
+.github/workflows/ Verificación automática en cada Pull Request
 ```
 
 El modelo accounts.User se configura desde la primera migración para permitir su evolución sin sustituir después el usuario de Django. Referencia: [usuario propio al iniciar un proyecto](https://docs.djangoproject.com/en/5.2/topics/auth/customizing/#using-a-custom-user-model-when-starting-a-project).
