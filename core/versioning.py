@@ -21,8 +21,15 @@ class BaseVersionField(Field):
         return data
 
 
-def update_versioned(queryset, pk, *, base_version, changes, check_permissions=None):
-    """Apply serializer-validated changes to an authorized, versioned queryset."""
+def update_versioned(queryset, pk, *, base_version, changes, check_permissions=None, auditoria=None):
+    """Apply serializer-validated changes to an authorized, versioned queryset.
+
+    API-055: ``auditoria`` (opcional) es un ``core.audit.ContextoAuditoria`` armado por el
+    servidor. Con él y con cambios efectivos se escribe, en esta misma transacción, un evento
+    con los valores antes/después y las versiones; sin cambios efectivos no se escribe nada.
+    Con contexto también se actualizan ``updated_by``/``updated_at`` si el modelo los tiene,
+    para que la ficha y su auditoría nombren al mismo actor. Sin contexto, nada cambia.
+    """
     if type(base_version) is not int or base_version < 1:
         try:
             BaseVersionField().run_validation(base_version)
@@ -49,8 +56,34 @@ def update_versioned(queryset, pk, *, base_version, changes, check_permissions=N
 
         changed_fields = [name for name, value in changes.items() if getattr(record, name) != value]
         if changed_fields:
+            before_values = {name: getattr(record, name) for name in changed_fields}
+            before_version = record.version
             for name in changed_fields:
                 setattr(record, name, changes[name])
             record.version += 1
-            record.save(using=using, update_fields=[*changed_fields, 'version'])
+            update_fields = [*changed_fields, 'version']
+            if auditoria is not None:
+                update_fields.extend(_actor_metadata(record, auditoria))
+            record.save(using=using, update_fields=update_fields)
+            if auditoria is not None:
+                auditoria.registrar(
+                    record,
+                    antes=before_values,
+                    despues={name: getattr(record, name) for name in changed_fields},
+                    version_antes=before_version,
+                    version_despues=record.version,
+                    using=using,
+                )
         return record
+
+
+def _actor_metadata(record, auditoria):
+    """Campos de BaseRegistro que nombran al último actor; solo si el modelo los tiene."""
+    names = {field.name for field in record._meta.concrete_fields}
+    extra = []
+    if 'updated_by' in names:
+        record.updated_by = auditoria.actor
+        extra.append('updated_by')
+    if 'updated_at' in names:
+        extra.append('updated_at')
+    return extra

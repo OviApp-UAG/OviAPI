@@ -653,6 +653,7 @@ class Ensayo:
         ))
 
         primera = next((E.datos_de(r) for r in ronda1 if r['estado_http'] == 200), None)
+        self.auditoria_parto(primera, cuerpo, envios)
         cuerpo_b = cuerpo_parto(D.MADRE_IDEMPOTENCIA_B, D.RANCHO_B, D.OPERACION_A06, crias)
         respuesta_b = self.cliente.pedir('POST', ruta('partos'), D.CUENTA_B, cuerpo_b)
         resultado_b = E.evaluar_operacion_por_cuenta(respuesta_b, primera, {
@@ -683,6 +684,26 @@ class Ensayo:
             {'envios': '10 simultáneos', 'defecto_de_la_segunda_cria': 'responsable del faltante inexistente'},
         ))
 
+    # --- API-055 auditoría del parto e inmutabilidad
+
+    def eventos(self, recurso):
+        return conteos(self.cliente, auditoria_recurso=recurso).get('auditoria', [])
+
+    def auditoria_parto(self, primera, cuerpo, envios):
+        parto_id = (primera or {}).get('parto_id')
+        eventos = self.eventos(parto_id) if parto_id else []
+        self.registrar(E.evaluar_auditoria_parto(eventos, parto_id, D.OPERACION_A06, D.CUENTA_W, cuerpo['reason'], {
+            'envios': f'{envios} simultáneos + {envios} simultáneos + 10 con otro contenido + 1',
+            'operation_id': D.OPERACION_A06,
+        }))
+        if not eventos:
+            return
+        respuesta = self.cliente.pedir('POST', ruta('auditoria/inmutable'), D.CUENTA_W, {'evento': eventos[0]['id']})
+        self.registrar(E.evaluar_auditoria_inmutable(respuesta, self.eventos(parto_id), {
+            'origen': 'ruta de ensayo en el servidor', 'evento': 'BIRTH_CREATED del parto A-06',
+            'intentos': ', '.join(E.INTENTOS_INMUTABLES),
+        }))
+
     # --- A-24 versión
 
     def a24(self, escritores=8):
@@ -699,6 +720,13 @@ class Ensayo:
         self.registrar(E.evaluar_version(respuestas, valores, inicial['version'], final, {
             'escritores_simultaneos': escritores, 'cuentas': sorted(set(cuentas)), 'campo': 'observations',
         }))
+        ganan = E.indices_ganadores(respuestas)
+        self.registrar(E.evaluar_auditoria_version(
+            self.eventos(D.ANIMAL_VERSION_A), inicial['version'], inicial['observations'],
+            valores[ganan[0]] if len(ganan) == 1 else None, cuentas[ganan[0]] if len(ganan) == 1 else None,
+            'observations',
+            {'escritores_simultaneos': escritores, 'cuentas': sorted(set(cuentas)), 'campo': 'observations'},
+        ))
 
         obsoleta = self.cliente.pedir('PATCH', url, D.CUENTA_W, {'base_version': inicial['version'], 'color_code': 'NEGRO'})
         despues = self.cliente.datos('GET', url)
@@ -1029,6 +1057,17 @@ PENDIENTES = [
     ('api005_proxies_reales', 'Origen detrás de los proxies reales del despliegue', ['Regla 2.5', 'OPS-002'],
      'El ensayo fija TRUSTED_PROXY_COUNT=1 y escribe X-Forwarded-For desde el conductor; la topología real de '
      'proxies del despliegue aún no existe.'),
+    ('api055_lectura', 'Consulta de auditoría por R/audit-events/ y A/history/ con ámbito y permiso por campo',
+     ['RNF-08', 'RF-19', 'API-055'],
+     'Las rutas exigen sesión (API-006) y permisos por ámbito y por campo (API-009), que no existen; no se '
+     'implementaron. El ensayo lee la auditoría por su ruta propia /api/ensayo/conteos/.'),
+    ('api055_servicios_dominio', 'Rastro de concesión/revocación de permisos, resoluciones y anulaciones por HTTP',
+     ['A-13', 'A-14', 'A-26', 'RF-19'],
+     'No existen los servicios ni las rutas de permisos, solicitudes/resoluciones ni anulación (otros issues). '
+     'El rastro de cada acto se prueba en core/test_audit.py contra PostgreSQL con los modelos reales.'),
+    ('api055_truncate', 'TRUNCATE de la tabla de auditoría con la cuenta de la aplicación', ['RNF-08', 'OPS'],
+     'No hay disparador de TRUNCATE (lo usan TransactionTestCase y manage.py flush). Que la cuenta de base de '
+     'datos del despliegue no sea dueña de la tabla ni tenga TRUNCATE es tarea de OPS.'),
 ]
 
 
@@ -1076,7 +1115,7 @@ def armar_evidencia(modo, conf, comando, ensayo, inicio, fin, ruta_log, codigo, 
     reparto = E.reparto(ensayo.respuestas_reparto) if ensayo else {}
     servidores = [c.get('servidor', {}) for c in configs]
     return {
-        'ensayo': 'OviAPI API-004 — ensayo de concurrencia (incluye API-005)',
+        'ensayo': 'OviAPI API-004 — ensayo de concurrencia (incluye API-005 y API-055)',
         'modo': modo,
         'acredita_gthread': modo == E.MODO_GTHREAD,
         'advertencia_modo': None if modo == E.MODO_GTHREAD else (
@@ -1239,9 +1278,10 @@ def ejecutar(args):
         esperar_servidor(cliente, proceso, ruta_log)
 
         ensayo = Ensayo(modo, cliente)
-        ensayo.configuracion()
+        privilegios = ensayo.configuracion()['base_datos'].get('auditoria_privilegios')
         ensayo.api005_preparar()
         print('Comprobaciones:', flush=True)
+        ensayo.registrar(E.informar_privilegios_auditoria(privilegios, {'cuenta': 'la del ensayo (DB_USER)'}))
         concurrencia = ensayo.identidad()
         ensayo.canario_identidad()
         ensayo.a06()
