@@ -444,6 +444,282 @@ def evaluar_canario_candado(filas_por_clave, modo, concurrencia=None):
     )
 
 
+# ---------------------------------------------------------------- API-005: registro y verificación
+#
+# Las respuestas de las rutas reales de auth/ traen, además, ``encabezados`` con
+# ``cache_control``, ``retry_after``, ``pid`` y ``hilo`` (estos dos los agrega el middleware de
+# ensayo). Cada evaluación recibe solo respuestas y conteos ya recogidos.
+
+
+def encabezado(respuesta, nombre):
+    return (respuesta.get('encabezados') or {}).get(nombre)
+
+
+def es_5xx(respuesta):
+    estado = respuesta.get('estado_http')
+    return isinstance(estado, int) and estado >= 500
+
+
+def forma_error(respuesta):
+    """Lo que ve el cliente de un rechazo, sin el request_id: estado, código, mensaje y detalles."""
+    cuerpo = respuesta.get('cuerpo') if isinstance(respuesta.get('cuerpo'), dict) else {}
+    error = cuerpo.get('error') if isinstance(cuerpo.get('error'), dict) else {}
+    return repr((respuesta.get('estado_http'), error.get('code'), error.get('message'), error.get('details')))
+
+
+def retry_after_valido(respuesta):
+    valor = encabezado(respuesta, 'retry_after')
+    return isinstance(valor, str) and valor.isdigit() and int(valor) >= 1
+
+
+def defectos_rechazo_por_limite(indice, respuesta):
+    defectos = []
+    if respuesta.get('estado_http') != 429 or codigo_error(respuesta) != 'RATE_LIMITED':
+        defectos.append(f'petición {indice}: {describir(respuesta)} (se esperaba HTTP 429 RATE_LIMITED)')
+    elif not retry_after_valido(respuesta):
+        defectos.append(f"petición {indice}: 429 sin Retry-After válido ({encabezado(respuesta, 'retry_after')!r})")
+    return defectos
+
+
+def procesos_de(respuestas):
+    return sorted({encabezado(r, 'pid') for r in respuestas if encabezado(r, 'pid')})
+
+
+def evaluar_registro_limite(respuestas, limite, filas, clave, nombre, casos, concurrencia=None):
+    """N altas simultáneas desde un mismo origen: exactamente «limite» 201 y el resto 429."""
+    defectos = []
+    ganan = [i for i, r in enumerate(respuestas) if r.get('estado_http') == 201]
+    if len(ganan) != limite:
+        defectos.append(f'{len(ganan)} altas confirmadas desde un mismo origen (se esperaban exactamente {limite})')
+    for indice, respuesta in enumerate(respuestas):
+        if indice not in ganan:
+            defectos.extend(defectos_rechazo_por_limite(indice, respuesta))
+    ids = [(datos_de(respuestas[i]) or {}).get('id') for i in ganan]
+    if len(set(ids)) != len(ids) or None in ids:
+        defectos.append(f'identificadores públicos repetidos o ausentes: {ids}')
+    if filas != limite:
+        defectos.append(f'{filas} cuentas en base para esta ráfaga (se esperaban {limite})')
+    defectos.extend(defectos_request_id(respuestas))
+    return Resultado(
+        clave=clave, nombre=nombre, casos=casos, estado=PASO if not defectos else FALLO,
+        esperado=(f'{limite} HTTP 201 con identificadores distintos y {len(respuestas) - limite} HTTP 429 '
+                  f'RATE_LIMITED con Retry-After; {limite} cuentas en base'),
+        observado=f'{resumen_estados(respuestas)}; cuentas en base = {filas}; procesos {procesos_de(respuestas)}',
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_registro_mismo_contacto(respuestas, telefono, email, filas, concurrencia=None):
+    """Altas simultáneas con el mismo teléfono y correo desde orígenes distintos."""
+    defectos = []
+    for indice, respuesta in enumerate(respuestas):
+        if respuesta.get('estado_http') != 201:
+            defectos.append(f'alta {indice}: {describir(respuesta)} (se esperaba HTTP 201)')
+    datos = [datos_de(r) or {} for r in respuestas if r.get('estado_http') == 201]
+    ids = [d.get('id') for d in datos]
+    if len(set(ids)) != len(ids) or None in ids:
+        defectos.append(f'identificadores públicos repetidos o ausentes: {ids}')
+    formas = {repr(sorted((k, type(v).__name__) for k, v in d.items())) for d in datos}
+    if len(formas) > 1:
+        defectos.append(f'{len(formas)} formas de respuesta distintas (se esperaba 1)')
+    for indice, d in enumerate(datos):
+        if d.get('telefono') != telefono or d.get('email') != email:
+            defectos.append(f'alta {indice}: devolvió otro contacto ({d.get("telefono")!r}, {d.get("email")!r})')
+        if d.get('phone_verified') is not False or d.get('email_verified') is not False:
+            defectos.append(f'alta {indice}: el contacto aparece verificado')
+        if d.get('version') != 1:
+            defectos.append(f'alta {indice}: versión {d.get("version")!r} (se esperaba 1, cuenta nueva)')
+    textos = ' '.join(repr(r.get('cuerpo')) for r in respuestas).lower()
+    for indicio in ('ya existe', 'already', 'exists', 'registrad', 'duplicad', 'en uso'):
+        if indicio in textos:
+            defectos.append(f'una respuesta sugiere que el contacto ya existe («{indicio}»)')
+    if filas != len(respuestas):
+        defectos.append(f'{filas} cuentas en base con ese correo (se esperaban {len(respuestas)})')
+    defectos.extend(defectos_request_id(respuestas))
+    return Resultado(
+        clave='registro_mismo_contacto', nombre='Registros simultáneos con el mismo teléfono y correo desde orígenes distintos',
+        casos=['RF-01', 'Regla 2.1', 'Regla 2.5'], estado=PASO if not defectos else FALLO,
+        esperado=(f'{len(respuestas)} HTTP 201 con cuentas distintas y la misma forma de respuesta; ninguna dice '
+                  f'que el contacto existe; {len(respuestas)} cuentas en base'),
+        observado=(f'{resumen_estados(respuestas)}; identificadores distintos = {len(set(ids))}; formas = '
+                   f'{len(formas)}; cuentas en base = {filas}; procesos {procesos_de(respuestas)}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_solicitudes_limitadas(respuestas, aceptadas, clave, nombre, casos, esperado_extra='', concurrencia=None):
+    """Solicitudes de código simultáneas: exactamente «aceptadas» 202 y el resto 429 con Retry-After."""
+    defectos = []
+    ganan = [i for i, r in enumerate(respuestas) if r.get('estado_http') == 202]
+    if len(ganan) != aceptadas:
+        defectos.append(f'{len(ganan)} desafíos creados (se esperaban exactamente {aceptadas})')
+    for indice, respuesta in enumerate(respuestas):
+        if indice in ganan:
+            datos = datos_de(respuesta) or {}
+            if set(datos) != {'challenge_id', 'status', 'expires_at'} or datos.get('status') != 'PENDING':
+                defectos.append(f'petición {indice}: el desafío trae {sorted(datos)} (se esperaba challenge_id, status, expires_at)')
+        else:
+            defectos.extend(defectos_rechazo_por_limite(indice, respuesta))
+    defectos.extend(defectos_request_id(respuestas))
+    return Resultado(
+        clave=clave, nombre=nombre, casos=casos, estado=PASO if not defectos else FALLO,
+        esperado=(f'{aceptadas} HTTP 202 sin código ni destinatario y {len(respuestas) - aceptadas} HTTP 429 '
+                  f'RATE_LIMITED con Retry-After' + (f'; {esperado_extra}' if esperado_extra else '')),
+        observado=f'{resumen_estados(respuestas)}; procesos {procesos_de(respuestas)}',
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_confirmacion_simultanea(respuestas, antes, despues, campo_verificado, accion_auditoria, concurrencia=None):
+    """M confirmaciones simultáneas del mismo desafío con el código correcto.
+
+    ``antes`` y ``despues``: estado de la cuenta ({'version', campo_verificado, 'auditoria'}).
+    """
+    defectos = []
+    ganan = [i for i, r in enumerate(respuestas) if r.get('estado_http') == 200]
+    if len(ganan) != 1:
+        defectos.append(f'{len(ganan)} confirmaciones aceptadas del mismo desafío (se esperaba exactamente 1)')
+    rechazos = [r for i, r in enumerate(respuestas) if i not in ganan]
+    for indice, respuesta in enumerate(respuestas):
+        if indice not in ganan and (respuesta.get('estado_http') != 400 or codigo_error(respuesta) != 'VALIDATION_ERROR'):
+            defectos.append(f'confirmación {indice}: {describir(respuesta)} (se esperaba 200 o 400 VALIDATION_ERROR)')
+    if len({forma_error(r) for r in rechazos}) > 1:
+        defectos.append('los rechazos no tienen la misma respuesta')
+    if despues.get(campo_verificado) is not True:
+        defectos.append(f'{campo_verificado} = {despues.get(campo_verificado)!r} después de confirmar')
+    if despues.get('version') != (antes.get('version') or 0) + 1:
+        defectos.append(f"versión {antes.get('version')} → {despues.get('version')} (se esperaba subir exactamente 1)")
+    auditorias = (despues.get('auditoria') or {}).get(accion_auditoria, 0) - (antes.get('auditoria') or {}).get(accion_auditoria, 0)
+    if auditorias != 1:
+        defectos.append(f'{auditorias} registros de auditoría {accion_auditoria} (se esperaba 1)')
+    defectos.extend(defectos_request_id(respuestas))
+    return Resultado(
+        clave='confirmacion_simultanea', nombre='Confirmaciones simultáneas del mismo desafío con el código correcto',
+        casos=['RF-01', 'Regla 2.5', 'RNF-07'], estado=PASO if not defectos else FALLO,
+        esperado=(f'1 HTTP 200 y {len(respuestas) - 1} HTTP 400 VALIDATION_ERROR idénticos; contacto verificado una '
+                  f'vez: versión +1 y 1 auditoría {accion_auditoria}'),
+        observado=(f"{resumen_estados(respuestas)}; versión {antes.get('version')} → {despues.get('version')}; "
+                   f'{campo_verificado} = {despues.get(campo_verificado)}; auditorías {accion_auditoria} = {auditorias}; '
+                   f'procesos {procesos_de(respuestas)}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_tope_intentos(incorrectas, correcta_despues, desafio, cuenta, campo_verificado, maximo=5, concurrencia=None):
+    """Muchas confirmaciones simultáneas con código incorrecto y después el correcto."""
+    defectos = []
+    todas = [*incorrectas, correcta_despues]
+    for indice, respuesta in enumerate(todas):
+        if respuesta.get('estado_http') != 400 or codigo_error(respuesta) != 'VALIDATION_ERROR':
+            etiqueta = 'el código correcto tras el tope' if indice == len(incorrectas) else f'intento {indice}'
+            defectos.append(f'{etiqueta}: {describir(respuesta)} (se esperaba HTTP 400 VALIDATION_ERROR)')
+    if len({forma_error(r) for r in todas}) > 1:
+        defectos.append('los rechazos no tienen la misma respuesta (el código correcto tras el tope se distingue)')
+    intentos = (desafio or {}).get('attempts')
+    if not isinstance(intentos, int) or intentos > maximo:
+        defectos.append(f'{intentos!r} intentos registrados (máximo {maximo})')
+    elif intentos != maximo:
+        defectos.append(f'{intentos} intentos registrados tras {len(incorrectas)} fallidos (se esperaban {maximo})')
+    if (desafio or {}).get('status') != 'LOCKED':
+        defectos.append(f"estado del desafío {(desafio or {}).get('status')!r} (se esperaba LOCKED)")
+    if cuenta.get(campo_verificado) is not False:
+        defectos.append(f'{campo_verificado} = {cuenta.get(campo_verificado)!r} tras el tope')
+    defectos.extend(defectos_request_id(todas))
+    return Resultado(
+        clave='tope_intentos', nombre='Tope de 5 intentos con confirmaciones incorrectas simultáneas',
+        casos=['Regla 2.5', 'RNF-07'], estado=PASO if not defectos else FALLO,
+        esperado=(f'{len(incorrectas)} HTTP 400 idénticos; después el código correcto también 400 con la misma '
+                  f'respuesta; {maximo} intentos registrados, desafío LOCKED, contacto sin verificar'),
+        observado=(f'incorrectas: {resumen_estados(incorrectas)}; correcta después: {describir(correcta_despues)}; '
+                   f"intentos = {intentos}; estado = {(desafio or {}).get('status')}; "
+                   f'{campo_verificado} = {cuenta.get(campo_verificado)}; procesos {procesos_de(incorrectas)}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_reciclado(respuestas_por_cuenta, finales, campo_verificado, accion_revocacion, concurrencia=None):
+    """Dos cuentas con desafío vigente para el mismo contacto confirman a la vez.
+
+    ``respuestas_por_cuenta``: {cuenta: [respuestas]}; ``finales``: {cuenta: estado en base}.
+    """
+    defectos = []
+    todas = [r for lista in respuestas_por_cuenta.values() for r in lista]
+    for respuesta in todas:
+        if es_5xx(respuesta) or respuesta.get('error'):
+            defectos.append(f'respuesta {describir(respuesta)} (ninguna debía fallar en el servidor)')
+    for cuenta, lista in respuestas_por_cuenta.items():
+        aceptadas = sum(1 for r in lista if r.get('estado_http') == 200)
+        if aceptadas != 1:
+            defectos.append(f'{cuenta}: {aceptadas} confirmaciones aceptadas (se esperaba 1: su desafío era válido)')
+        for respuesta in lista:
+            if respuesta.get('estado_http') not in (200, 400):
+                defectos.append(f'{cuenta}: {describir(respuesta)} (se esperaba 200 o 400)')
+    verificadas = [c for c, estado in finales.items() if estado.get(campo_verificado) is True]
+    if len(verificadas) != 1:
+        defectos.append(f'{len(verificadas)} cuentas con el contacto verificado al final (se esperaba exactamente 1)')
+    revocaciones = sum((estado.get('auditoria') or {}).get(accion_revocacion, 0) for estado in finales.values())
+    if revocaciones != 1:
+        defectos.append(f'{revocaciones} auditorías {accion_revocacion} (se esperaba 1: la primera verificación se retira)')
+    defectos.extend(defectos_request_id(todas))
+    return Resultado(
+        clave='contacto_reciclado', nombre='Contacto reciclado: dos cuentas confirman a la vez el mismo teléfono',
+        casos=['RF-01', 'Regla 2.5', 'RNF-07'], estado=PASO if not defectos else FALLO,
+        esperado=('Ninguna respuesta 5xx; cada cuenta recibe exactamente una 200; al final exactamente una cuenta '
+                  f'tiene el contacto verificado y hay 1 auditoría {accion_revocacion}'),
+        observado=(f'{resumen_estados(todas)}; verificada al final: {verificadas}; revocaciones = {revocaciones}; '
+                   f'procesos {procesos_de(todas)}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_auth_transversal(respuestas, concurrencia=None):
+    """Todas las respuestas de auth/ del bloque: sin 5xx, no-store, request_id y Retry-After en 429."""
+    defectos = []
+    for indice, respuesta in enumerate(respuestas):
+        if respuesta.get('error'):
+            defectos.append(f'petición {indice}: {describir(respuesta)}')
+            continue
+        if es_5xx(respuesta):
+            defectos.append(f'petición {indice}: {describir(respuesta)} (5xx)')
+        if encabezado(respuesta, 'cache_control') != 'no-store':
+            defectos.append(f"petición {indice}: Cache-Control = {encabezado(respuesta, 'cache_control')!r}")
+        if respuesta.get('estado_http') == 429 and not retry_after_valido(respuesta):
+            defectos.append(f'petición {indice}: 429 sin Retry-After válido')
+    defectos.extend(defectos_request_id(respuestas))
+    cinco = sum(1 for r in respuestas if es_5xx(r))
+    return Resultado(
+        clave='auth_transversal', nombre='Respuestas de auth/ en todo el bloque API-005',
+        casos=['RF-01', 'ADR-004', 'DOC-002 §1.6'], estado=PASO if not defectos else FALLO,
+        esperado=('Ninguna 5xx ni error de transporte; todas con Cache-Control: no-store; X-Request-ID = '
+                  'meta.request_id sin repetidos; todo 429 con Retry-After'),
+        observado=f'{len(respuestas)} respuestas ({resumen_estados(respuestas)}); 5xx = {cinco}; {len(defectos)} defecto(s)',
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_reparto_auth(rafagas, modo, minimo=2, concurrencia=None):
+    """rafagas: {nombre: [pids que atendieron]}. En gthread cada ráfaga debe tocar ≥ 2 procesos."""
+    observado = '; '.join(f'{nombre}: {len(set(pids))} proceso(s)' for nombre, pids in rafagas.items()) or 'sin ráfagas'
+    base = dict(
+        clave='auth_reparto', nombre='Reparto de las ráfagas de auth/ entre procesos', casos=['SRS §1.3.1'],
+        concurrencia=concurrencia or {}, detalle={n: sorted(set(p)) for n, p in rafagas.items()},
+    )
+    if modo != MODO_GTHREAD:
+        return Resultado(
+            **base, estado=NO_EJECUTADA,
+            esperado=f'Cada ráfaga atendida por ≥ {minimo} procesos (solo en modo gthread)',
+            observado=observado + '. Un solo proceso: no acredita el reparto entre procesos.',
+        )
+    cortas = [nombre for nombre, pids in rafagas.items() if len(set(pids)) < minimo]
+    return Resultado(
+        **base, estado=PASO if rafagas and not cortas else FALLO,
+        esperado=f'Cada ráfaga atendida por ≥ {minimo} procesos: los límites se ejercieron entre procesos',
+        observado=observado,
+        defectos=[f'la ráfaga «{n}» no se repartió entre procesos: no demuestra el límite entre procesos' for n in cortas]
+        or ([] if rafagas else ['no hubo ráfagas que evaluar']),
+    )
+
+
 # ---------------------------------------------------------------- pendientes y salida
 
 

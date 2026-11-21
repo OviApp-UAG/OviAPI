@@ -1,6 +1,6 @@
 # Verificaciones de OviAPI
 
-Qué se comprueba en cada cambio, cómo repetirlo en otro equipo y qué evidencia hay hasta hoy. Corresponde a API-004, a RNF-03 (que otra persona pueda repetirlo sin ayuda del autor), a RNF-07 (integridad e idempotencia) y a la concurrencia definida en el SRS §1.3.1.
+Qué se comprueba en cada cambio, cómo repetirlo en otro equipo y qué evidencia hay hasta hoy. Corresponde a API-004, a RNF-03 (que otra persona pueda repetirlo sin ayuda del autor), a RNF-07 (integridad e idempotencia) y a la concurrencia definida en el SRS §1.3.1. Desde API-005 el ensayo de concurrencia también ejercita las rutas reales de registro y verificación de contactos.
 
 Los comandos suponen la raíz del repositorio, las dependencias de `requirements.txt` instaladas y PostgreSQL 17 disponible con las variables `DB_*` de `.env`.
 
@@ -10,7 +10,7 @@ Los comandos suponen la raíz del repositorio, las dependencias de `requirements
 |---|---|---|
 | Configuración, despliegue y migraciones | Cualquier equipo y CI | La configuración carga, no hay migraciones sin generar y el esquema se construye desde cero y se revierte |
 | Pruebas | Cualquier equipo con PostgreSQL y CI | Contratos, transacciones, versiones e higiene de configuración |
-| Ensayo de concurrencia, modo `gthread` | Linux, macOS y CI | Peticiones simultáneas bajo Gunicorn con 2 procesos × 2 hilos no mezclan identidad ni duplican hechos |
+| Ensayo de concurrencia, modo `gthread` | Linux, macOS y CI | Peticiones simultáneas bajo Gunicorn con 2 procesos × 2 hilos no mezclan identidad ni duplican hechos, y los límites de registro y verificación (API-005) se cumplen entre procesos |
 | Ensayo de concurrencia, modo `hilos` | Cualquier equipo, también Windows | La lógica del ensayo funciona. **No acredita `gthread` ni varios procesos** |
 
 ## Una sola orden
@@ -53,12 +53,14 @@ Gunicorn no corre en Windows. Con Docker Desktop se reproduce lo que hace el flu
 docker network create ovi-ci
 docker run -d --name ovi-ci-pg --network ovi-ci -e POSTGRES_DB=oviapp_ci -e POSTGRES_USER=oviapp_ci -e POSTGRES_PASSWORD=oviapp_ci_solo_pruebas postgres:17
 $clave = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
-docker run --rm --network ovi-ci -v "${PWD}:/app" -w /app -e DB_NAME=oviapp_ci -e DB_USER=oviapp_ci -e DB_PASSWORD=oviapp_ci_solo_pruebas -e DB_HOST=ovi-ci-pg -e DB_PORT=5432 -e DJANGO_DEBUG=false -e DJANGO_SECRET_KEY=$clave python:3.12-slim bash -c "pip install -q --root-user-action=ignore -r requirements.txt && python tools/verificar.py --concurrencia gthread"
+docker run --rm --network ovi-ci -v "${PWD}:/app" -w /app -e DB_NAME=oviapp_ci -e DB_USER=oviapp_ci -e DB_PASSWORD=oviapp_ci_solo_pruebas -e DB_HOST=ovi-ci-pg -e DB_PORT=5432 -e DJANGO_DEBUG=false -e DJANGO_SECRET_KEY=$clave -e PYTHON_DOTENV_DISABLED=1 python:3.12-slim bash -c "pip install -q --root-user-action=ignore -r requirements.txt && python tools/verificar.py --concurrencia gthread"
 docker rm -f ovi-ci-pg
 docker network rm ovi-ci
 ```
 
-Las credenciales son las mismas desechables del flujo y solo existen en ese contenedor. Espera unos segundos entre levantar PostgreSQL y lanzar la verificación. La imagen `python:3.12-slim` no trae git, así que en esta corrida se omiten las 3 pruebas que consultan git (`ReglasGitTests`) y la evidencia no registra el commit; en el runner de GitHub sí hay git.
+Las credenciales son las mismas desechables del flujo y solo existen en ese contenedor. Espera unos segundos entre levantar PostgreSQL y lanzar la verificación.
+
+`PYTHON_DOTENV_DISABLED=1` hace que el contenedor se comporte como el runner de GitHub, donde no hay `.env`: al montar el repositorio también entra el `.env` de quien desarrolla, y con `DJANGO_DEBUG=false` su `PRIVACY_NOTICE_VERSION=dev-provisional-0` detiene `manage.py check` desde el paso 1 (`ImproperlyConfigured`, la regla de API-005). El ensayo de concurrencia no depende de esto: sus procesos nunca leen `.env` (ver «Entorno del ensayo»). La imagen `python:3.12-slim` no trae git, así que en esta corrida se omiten las 3 pruebas que consultan git (`ReglasGitTests`) y la evidencia no registra el commit; en el runner de GitHub sí hay git.
 
 ## Ensayo de concurrencia
 
@@ -70,9 +72,21 @@ python tools/ensayo_concurrencia.py --servidor hilos
 python tools/ensayo_concurrencia.py --servidor gthread
 ```
 
-Hoy los componentes con lógica concurrente son servicios, no rutas del producto: el parto atómico e idempotente (`core.services.create_birth_atomic`), el control de versión (`core.versioning.update_versioned`) y las restricciones del esquema. Para ejercitarlos a través del servidor real, el ensayo usa una app propia, `ensayo/`, con rutas bajo `/api/ensayo/` que llaman a esos servicios sin copiarlos.
+De `core`, los componentes con lógica concurrente son servicios, no rutas del producto: el parto atómico e idempotente (`core.services.create_birth_atomic`), el control de versión (`core.versioning.update_versioned`) y las restricciones del esquema. Para ejercitarlos a través del servidor real, el ensayo usa una app propia, `ensayo/`, con rutas bajo `/api/ensayo/` que llaman a esos servicios sin copiarlos.
 
-El script crea una base propia `<DB_NAME>_ensayo`, la migra, carga una base sintética, lanza el servidor, dispara las peticiones, detiene el servidor aunque algo falle y borra la base.
+API-005 sí tiene rutas del producto, y el ensayo las usa tal cual: `POST /api/v1/auth/register/`, `/api/v1/auth/phone-verifications/`, `/api/v1/auth/email-verifications/` y `/api/v1/auth/verifications/{id}/confirm/`, con las vistas, serializadores, servicios y middleware reales. Solo cambian, y solo con `config.settings_ensayo`, tres piezas de alrededor (ver «Datos y secretos de ensayo fuera de producción»): la autenticación de las rutas de verificación, la entrega de códigos y un encabezado con el proceso que atendió.
+
+El script crea una base propia `<DB_NAME>_ensayo`, la migra, carga una base sintética, lanza el servidor, comprueba que el servidor cargó la configuración de API-005 del ensayo, dispara las peticiones, detiene el servidor aunque algo falle y borra la base.
+
+### Entorno del ensayo
+
+El resultado no depende del `.env` de quien desarrolla, del entorno heredado ni de CI:
+
+- Ningún proceso del ensayo (`manage.py migrate`, `cargar_ensayo` y el servidor) lee `.env`: reciben `PYTHON_DOTENV_DISABLED=1`, que python-dotenv respeta.
+- Reciben fijas **todas** las variables que lee `config/settings.py` (`ENTORNO_ENSAYO` en `tools/ensayo_concurrencia.py`; `ensayo/tests.py` lo comprueba con el mismo análisis del código que usa `core/test_configuracion.py`). No se heredan variables `DJANGO_*`, `DB_*` ni `OVIAPI_*` del entorno.
+- Las de API-005 son propias del ensayo: `PRIVACY_NOTICE_VERSION=ensayo-aviso-qa-1` (sin el prefijo `dev-`, que se rechaza con `DJANGO_DEBUG=false`), `VERIFICATION_DELIVERY_BACKEND=ensayo.entrega.EntregaEnsayo`, `REGISTRATION_RATE_LIMIT_PER_HOUR=5`, límites por destino 60 s / 5 por hora / 10 por día y `TRUSTED_PROXY_COUNT=1`.
+- Las `DB_*` las pasa el conductor explícitamente. Las toma del entorno y, solo las que falten, del `.env` local (sin cargar el resto del archivo en el entorno). Así en Windows basta el `.env` de siempre y en CI o Docker bastan las variables `-e`.
+- Antes de empezar, el conductor lee la configuración efectiva en `/api/ensayo/configuracion/` y se detiene si no es la esperada. La evidencia la registra.
 
 | Modo | Servidor | Alcance |
 |---|---|---|
@@ -94,6 +108,24 @@ El script crea una base propia `<DB_NAME>_ensayo`, la migra, carga una base sint
 | Altas simultáneas con el mismo folio | RF-06, RNF-07 | Una sola fila; las demás reciben 409 |
 | Conexiones abiertas | SRS §1.3.1 | No superan lo esperable para los hilos de atención; se registran las muestras |
 
+Comprobaciones de API-005 contra las rutas reales de `auth/`. Cada una usa cuentas, destinos y orígenes propios (direcciones de documentación 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 y 2001:db8::/32, enviadas en `X-Forwarded-For` con `TRUSTED_PROXY_COUNT=1`), para que los límites por hora y por destino de una no contaminen a otra; el orden es fijo. Las ráfagas se liberan a la vez con una barrera y corren en ambos modos.
+
+| Comprobación | Casos | Concurrencia | Esperado |
+|---|---|---|---|
+| Registro: límite por origen exacto | RF-01, regla 2.5 | 12 altas simultáneas desde un mismo IPv4, contactos distintos | Exactamente 5 HTTP 201 con identificadores distintos y 7 HTTP 429 `RATE_LIMITED` con `Retry-After`; 5 cuentas en base |
+| Registro: límite por red IPv6 /64 | RF-01, regla 2.5 | 12 altas simultáneas desde 12 direcciones de la misma /64; después 1 desde otra /64 | Igual que la anterior; el alta desde otra /64 recibe 201 |
+| Registros con el mismo teléfono y correo | RF-01, reglas 2.1 y 2.5 | 8 altas simultáneas, mismo contacto, 8 orígenes | 8 HTTP 201, cuentas distintas, misma forma de respuesta, contacto sin verificar; ninguna respuesta dice que el contacto existe; 8 cuentas en base |
+| Solicitud de código: intervalo de 60 s por cuenta y canal | Regla 2.5 | 8 solicitudes simultáneas de la misma cuenta y canal, 8 orígenes | Exactamente 1 HTTP 202 (sin código ni destinatario) y 7 HTTP 429 con `Retry-After`; 1 código entregado; después el correo de la misma cuenta recibe 202 |
+| Solicitud de código: límite por destino | Regla 2.5 | 8 cuentas que declaran el mismo teléfono, 8 orígenes, a la vez | Exactamente 1 HTTP 202 y 7 HTTP 429; 1 código entregado a ese destino |
+| Solicitud de código: 5 por hora por origen | Regla 2.5 | 8 cuentas con teléfonos distintos desde un mismo origen, a la vez | Exactamente 5 HTTP 202 y 3 HTTP 429; 5 códigos entregados |
+| Confirmación simultánea con el código correcto | RF-01, regla 2.5, RNF-07 | 10 confirmaciones simultáneas del mismo desafío | Exactamente 1 HTTP 200 y 9 HTTP 400 `VALIDATION_ERROR` idénticos; contacto verificado una vez: `version` +1 y 1 auditoría `PHONE_VERIFIED` |
+| Tope de 5 intentos | Regla 2.5, RNF-07 | 12 confirmaciones incorrectas simultáneas (canal correo); después 1 con el código correcto | Las 13 son HTTP 400 con la misma respuesta; 5 intentos registrados, desafío `LOCKED`, correo sin verificar |
+| Contacto reciclado | RF-01, regla 2.5, RNF-07 | 2 cuentas con desafío vigente para el mismo teléfono, 4 confirmaciones correctas de cada una, a la vez | Ninguna 5xx ni 409; cada cuenta recibe exactamente una 200; al final exactamente una cuenta lo tiene verificado y hay 1 auditoría `PHONE_VERIFICATION_REVOKED` |
+| Respuestas de `auth/` en todo el bloque | RF-01, ADR-004, DOC-002 §1.6 | Las 93 respuestas del bloque | Ninguna 5xx ni error de transporte; todas con `Cache-Control: no-store`; `X-Request-ID` = `meta.request_id` sin repetidos; todo 429 con `Retry-After` |
+| Reparto de las ráfagas de `auth/` | SRS §1.3.1 | Las 9 ráfagas | En `gthread`, cada ráfaga atendida por los 2 procesos (si no, la ráfaga no demostró nada entre procesos y falla). En `hilos`: no ejecutada en este modo |
+
+El segundo desafío del contacto reciclado debe esperar el intervalo de 60 s por destino; para no alargar la corrida, el primero se pide al empezar el ensayo y el conductor solo espera lo que falte. Los códigos los genera el servicio real; el conductor los lee del buzón de ensayo (ver abajo).
+
 ### Cómo se sabe que el ensayo detecta fallos
 
 El ensayo incluye dos **canarios**: rutas con un defecto sembrado a propósito (`ensayo/canarios.py`), que el ensayo **exige** ver fallar. Si un canario no muestra su defecto, el ensayo termina con código 1 y avisa que perdió capacidad de detección.
@@ -103,6 +135,14 @@ El ensayo incluye dos **canarios**: rutas con un defecto sembrado a propósito (
 | Identidad en variable global | Guarda la cuenta en una variable del módulo en vez de tomarla de la petición | Entre hilos del mismo proceso: ambos modos |
 | Alta única con `threading.Lock` | Protege la unicidad con un candado en memoria, sin restricción en la base | Entre procesos: solo en `gthread` |
 
+Para las comprobaciones de API-005 no hay canario permanente: se probó su capacidad de detección rompiendo a propósito controles de `accounts/services.py` en una copia del árbol (el repositorio no se modificó) y corriendo el ensayo en `gthread` en Docker el 2026-11-21:
+
+| Control quitado | Resultado del ensayo |
+|---|---|
+| Bloqueo consultivo del origen en `register_account` y bloqueo consultivo del destino en `request_challenge` | Código 1. Registro por origen: 8 HTTP 201 y 4 HTTP 429, 8 cuentas en base (se esperaban 5). Registro IPv6 /64: igual, 8 de 5. Límite por destino: 4 HTTP 202 y 4 códigos entregados al mismo destino (se esperaba 1). Las demás pasaron |
+| Bloqueo consultivo del destino y `select_for_update` del desafío en `_confirm` | Código 1. Contacto reciclado: una confirmación recibió `409 STATE_CONFLICT` (choque con `uniq_verified_phone`, que el servicio convierte en 409). Confirmación simultánea y tope de intentos siguieron pasando: el bloqueo de la fila de la cuenta también las serializa |
+| Solo el `select_for_update` del desafío en `_confirm` | **Código 0: no se detecta.** Con un mismo desafío, todas las confirmaciones bloquean antes la fila de la cuenta dueña y el bloqueo del destino, así que el bloqueo del desafío es redundante hoy. Si alguna vez se quitan los otros dos, ese bloqueo pasa a ser el único y el ensayo debería repetirse |
+
 ### Evidencia que genera
 
 Cada corrida escribe en `build/evidencia/` un Markdown y un JSON con fecha y hora de la Ciudad de México, commit, sistema, versiones, comando efectivo del servidor, perfil configurado y observado, `CONN_MAX_AGE`, base sintética, concurrencia de cada comprobación, esperado, observado, defectos y pendientes, más el registro del servidor. No contiene secretos. `build/` no se versiona: copia a `docs/evidencia/` el Markdown de las corridas que deban conservarse.
@@ -111,6 +151,9 @@ Cada corrida escribe en `build/evidencia/` un Markdown y un JSON con fecha y hor
 
 - **La app de ensayo no existe en la configuración normal.** `config.settings` no instala `ensayo` ni monta sus rutas. Solo `config.settings_ensayo` lo hace, y se niega a cargarse si no está `OVIAPI_ENSAYO=1` o si el nombre de la base no termina en `_ensayo`.
 - **La autenticación de ensayo no es una sesión.** Identifica a una de tres cuentas sintéticas, sin contraseña utilizable, mediante el encabezado `X-Ensayo-Cuenta`. Solo existe con `settings_ensayo`.
+- **Rutas reales de verificación sin inicio de sesión.** API-006 no existe, así que `settings_ensayo` agrega al final de `DEFAULT_AUTHENTICATION_CLASSES` la clase `AutenticacionEnsayoVerificacion`: solo actúa en `auth/phone-verifications/`, `auth/email-verifications/` y `auth/verifications/{id}/confirm/`, solo acepta las cuentas sintéticas `qa-ensayo-vf-NN` (teléfono `+52 33 1200 NNNN` y correo `@example.invalid`, declarados y sin verificar) y exige `OVIAPI_ENSAYO_ACTIVO`. En cualquier otra ruta no hace nada. `ensayo/tests.py` comprueba que con `config.settings` ninguna vista la usa y que el encabezado no autentica.
+- **Entrega de códigos de ensayo.** `ensayo.entrega.EntregaEnsayo` guarda el código que generó el servicio real en la tabla `ensayo_codigoensayo` de la base de ensayo, dentro de la misma transacción del desafío, y el conductor lo lee por `/api/ensayo/verificacion/`. Se niega a funcionar (503 sin crear desafío) sin `OVIAPI_ENSAYO_ACTIVO`, sin la app `ensayo` instalada o con una base que no termine en `_ensayo`. En `accounts/` no hay código fijo ni atajo.
+- **Proceso que atendió.** `ensayo.middleware.ProcesoEnsayoMiddleware` agrega `X-Ensayo-Pid` y `X-Ensayo-Hilo` a cada respuesta para medir el reparto también en las rutas del producto. Con otra configuración se niega a cargarse.
 - **La imagen de producción no lleva material de ensayo.** `.dockerignore` excluye `.env`, `build`, `.github`, `tools`, `ensayo`, `config/settings_ensayo.py`, el cargador sintético `load_d4_parto` y los archivos de prueba. En la imagen no se puede correr `manage.py test`; en desarrollo `compose.yaml` monta el repositorio y todo sigue disponible.
 - **`core/test_configuracion.py`** falla si alguien rompe estas reglas: un `.env` real versionado, un secreto con formato de credencial en `.env.example`, una variable de `settings.py` sin documentar en la plantilla, una configuración de producción que arranque con clave vacía o de desarrollo, `DEBUG` verdadero por omisión, rutas o apps de ensayo en la configuración normal, o material de ensayo dentro de la imagen. Cada prueba se comprobó rompiendo su regla a propósito.
 
@@ -129,16 +172,22 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Reinicio controlado de Gunicorn con peticiones en curso | Requiere el artefacto de despliegue de OPS-002 |
 | Configuración efectiva dentro del contenedor | Ver «Defectos encontrados», punto 4 |
 | Memoria, CPU y latencias bajo carga | Corresponde a OPS-010; las latencias que registra el ensayo son solo informativas |
+| Verificación de contactos con la sesión real del producto | API-006 no existe; el ensayo autentica las rutas reales con la cuenta sintética de ensayo. No se ensayan CSRF, cookies ni el 401 del autenticador definitivo |
+| Entrega por un proveedor real de SMS o correo | No hay proveedor. No se ensayan latencia, fallos ni reintentos del envío con los bloqueos tomados |
+| A-01 completo: registro, verificación e invitación a un rancho | No existen inicio de sesión ni invitaciones |
+| Límites por hora y por día agotados con el paso real del tiempo | Los 5 envíos por hora por cuenta y los 5/10 por destino exigen esperar 60 s entre envíos; el ensayo solo agota de golpe el registro por origen y los 5 desafíos por origen. Fronteras de las ventanas, vigencia de 10 minutos y valores exactos de `Retry-After` se prueban en `accounts/tests.py` con reloj controlado |
+| Origen detrás de los proxies reales del despliegue | El ensayo fija `TRUSTED_PROXY_COUNT=1` y escribe `X-Forwarded-For` desde el conductor; la topología de proxies aún no existe (OPS) |
 
 ## Defectos encontrados en otros componentes
 
-El ensayo y su preparación destaparon estos puntos en código que no es de API-004. No se corrigieron aquí; se registran para sus responsables.
+El ensayo y su preparación destaparon estos puntos en código que no es de API-004. Salvo el punto 6, no se corrigieron aquí; se registran para sus responsables.
 
 1. **Un parto rechazado no deja acuse durable** (API-002, `core/services.py`, `create_birth_atomic`). El registro de la operación se crea dentro de la misma transacción que el parto, así que un rechazo de negocio lo revierte también. ADR-005 pide conservar el resultado conocido, incluido el rechazo.
 2. **Una edición versionada no actualiza `updated_at` ni `updated_by`** (API-003, `core/versioning.py`, `update_versioned`): guarda solo los campos cambiados y `version`.
 3. **Código de error fuera del catálogo** (API-002, `core/services.py`): usa `IDENTIFIER_CONFLICT`, que no está en `core/exceptions.py`; además los errores de dominio del parto no tienen traducción a HTTP en `core`.
 4. **El contenedor no arranca con el perfil del SRS** (OPS-002): el `Dockerfile` lanza Gunicorn con `--workers 2` y la clase `sync` por omisión, sin `--worker-class gthread` ni `--threads 2`, y `compose.yaml` lo sustituye por `runserver`.
 5. **`settings.py` no define tiempo límite de conexión a la base**: con el puerto cerrado, la conexión esperó más de 60 segundos en Windows. `tools/verificar.py` usa un límite propio para su sonda.
+6. **El anidamiento excesivo de JSON dependía de la versión de Python** (API-005, `accounts/parsers.py`, `SafeJSONParser`). Solo se rechazaba cuando la biblioteca `json` lanzaba `RecursionError`: Python 3.13 lo hace con 5000 niveles, pero Python 3.12, el del proyecto, los interpreta, y un cuerpo así recibía `400 VALIDATION_ERROR` en lugar del `400 INVALID_REQUEST` documentado (4 fallas en Docker; en Windows con 3.13 pasaba). **Corregido** en esta tarea con un límite explícito de 32 niveles (`MAX_JSON_DEPTH`) y la prueba `HardeningTests.test_nesting_limit_does_not_depend_on_python_version`, que falla sin el límite también en 3.13.
 
 ## Registro de evidencia
 
@@ -148,16 +197,24 @@ El ensayo y su preparación destaparon estos puntos en código que no es de API-
 | 2026-11-21 00:42 | La misma, desde una copia limpia de los archivos que irían al commit (sin `.env` ni metadatos de git, por eso la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` (17.12) | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Configuración, despliegue y migraciones: pasan. Pruebas: 92 ejecutadas, 3 omitidas (las que consultan git). Ensayo en modo `gthread` con Gunicorn 27.0.1: 13 pasan, 9 pendientes; reparto observado 2 procesos × 2 hilos; máximo 4 conexiones durante la carga y 1 después; los dos canarios mostraron su defecto (20 mezclas en 48 peticiones; una clave duplicada desde procesos distintos). [Evidencia](evidencia/ensayo_concurrencia_gthread_20261121-004217.md) |
 | 2026-11-21 00:55 | La misma, montando el repositorio directamente | Igual | Los comandos de «Repetir la corrida de CI en Docker» | Código 0, con el mismo resultado |
 | 2026-11-21 00:48 | La misma copia limpia | Imagen construida con el `Dockerfile` y el `.dockerignore` | `docker build` y revisión del contenido | La imagen no contiene `ensayo/`, `tools/`, `config/settings_ensayo.py`, `load_d4_parto.py`, archivos de prueba, `.env`, `build/` ni `.github/`. Corre como usuario `app`. `manage.py check` carga la configuración de producción; `manage.py test` encuentra 0 pruebas; `import ensayo` falla; sin clave y con `DJANGO_DEBUG=false` se niega a arrancar |
+| 2026-11-21 01:43 | `1e2a079` más API-005 y su incorporación al ensayo, sin commit; copia limpia sin `.env` | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` (17.12) | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | **Código 1.** Pasos 1–4b pasan; pruebas: 188 ejecutadas, 3 omitidas, 4 fallas, todas subpruebas de `accounts.tests.HardeningTests.test_deeply_nested_json_is_invalid_request` (`VALIDATION_ERROR` en lugar de `INVALID_REQUEST`): Python 3.12 interpreta 5000 niveles de JSON sin `RecursionError` y 3.13 no. El ensayo se omitió. Se corrigió en `accounts/parsers.py` (límite explícito de 32 niveles) con una prueba nueva |
+| 2026-11-21 01:45 | La misma, montando el repositorio con `PYTHON_DOTENV_DISABLED=1` | Igual | Los comandos de «Repetir la corrida de CI en Docker» | **Código 1**, con las mismas 4 fallas |
+| 2026-11-21 01:48 | `1e2a079` más API-005, su incorporación al ensayo y la corrección de `accounts/parsers.py`, sin commit; copia limpia sin `.env` (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` (17.12) | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 189 ejecutadas, 3 omitidas (las que consultan git). Ensayo en modo `gthread` con Gunicorn 27.0.1: 24 pasan, 14 pendientes; reparto 2 procesos × 2 hilos y las 9 ráfagas de `auth/` atendidas por los 2 procesos; máximo 4 conexiones durante la carga y 1 después; canarios: 11 mezclas en 48 peticiones y una clave duplicada desde procesos distintos. API-005: registro por origen 5×201 y 7×429; IPv6 /64 5×201 y 7×429 y la otra /64 201; mismo contacto 8×201; intervalo 1×202 y 7×429; destino 1×202 y 7×429; origen 5×202 y 3×429; confirmación 1×200 y 9×400, versión 1 → 2; tope 12×400 y el correcto 400, 5 intentos, `LOCKED`; reciclado 2×200 y 6×400, una cuenta verificada; 93 respuestas de `auth/` sin 5xx. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261121-014902.md) |
+| 2026-11-21 01:51 | La misma, montando el repositorio (con el `.env` del equipo presente) y `PYTHON_DOTENV_DISABLED=1` | Igual | Los comandos de «Repetir la corrida de CI en Docker» | Código 0, con los mismos números salvo el canario de variable global (16 mezclas en 48 peticiones) |
+| 2026-11-21 01:55 | La misma, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 192 ejecutadas, 0 omitidas. Ensayo en modo `hilos`: 21 pasan, 3 no ejecutadas en este modo (reparto, canario de candado y reparto de `auth/`), 14 pendientes; canario de variable global: 26 mezclas en 48 peticiones; las 9 comprobaciones de API-005 con los mismos conteos que en `gthread`, en un solo proceso. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261121-015510.md) |
+| 2026-11-21 01:41 | `1e2a079` más API-005 y su incorporación al ensayo, antes de la corrección de `accounts/parsers.py` | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0; pruebas: 191 ejecutadas, 0 omitidas; ensayo: 21 pasan, 3 no ejecutadas en este modo, 14 pendientes. En Python 3.13 la falla de anidamiento no aparece |
+| 2026-11-21 01:30–01:36 | Copias del árbol con controles de `accounts/services.py` quitados a propósito (el repositorio no se tocó) | Docker, igual que arriba | `python tools/ensayo_concurrencia.py --servidor gthread` | Ver la tabla de «Cómo se sabe que el ensayo detecta fallos»: código 1, código 1 y código 0 (este último, sin detección) |
 | — | — | Ubuntu, Python 3.12 (GitHub Actions) | `python tools/verificar.py --concurrencia gthread` | **Sin ejecutar en GitHub.** Primera corrida: la del Pull Request de API-004 |
 
 Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin commit; la evidencia del ensayo ya lo incluye.
 
 ## Límites de lo comprobado
 
-- **El flujo de GitHub Actions no se ha ejecutado.** El modo `gthread` sí corrió dos veces en Docker con Python 3.12, pero en un contenedor Debian sobre WSL 2, no en el runner de Ubuntu de GitHub.
+- **El flujo de GitHub Actions no se ha ejecutado.** El modo `gthread` sí corrió en Docker con Python 3.12 (dos veces seguidas con código 0 tras la corrección de `accounts/parsers.py`, una de ellas sin `.env`), pero en un contenedor Debian sobre WSL 2, no en el runner de Ubuntu de GitHub.
 - El ensayo se ejecutó contra Gunicorn lanzado por el propio script, no contra el contenedor de despliegue: el `Dockerfile` todavía no arranca con `gthread` (ver «Defectos encontrados», punto 4).
 - El modo `hilos` usa un servidor distinto del de despliegue: sirve para validar el ensayo, no el servidor.
 - En Windows las pruebas corrieron con Python 3.13.7; el proyecto declara 3.12, que es el que usan Docker y CI.
-- El ensayo ejercita servicios reales a través de rutas de ensayo, no las rutas del producto, que aún no existen. Cuando existan, cada módulo debe incorporar sus propios ensayos de A-03, A-06 y A-24.
+- De `core`, el ensayo ejercita servicios reales a través de rutas de ensayo, no las rutas del producto, que aún no existen. Cuando existan, cada módulo debe incorporar sus propios ensayos de A-03, A-06 y A-24. API-005 ya se ensaya por sus rutas reales, pero con autenticación y entrega de ensayo.
+- La detección de las comprobaciones de API-005 se demostró rompiendo controles a mano (tabla en «Cómo se sabe que el ensayo detecta fallos»), no con un canario permanente. Quitar solo el `select_for_update` del desafío no se detecta, porque otros dos bloqueos lo cubren.
 - La imagen Docker se construyó y se revisó a mano una vez; la prueba automática de `.dockerignore` interpreta sus reglas, no construye la imagen.
 - No mide capacidad: memoria, CPU y latencias bajo carga corresponden a OPS-010.

@@ -14,6 +14,7 @@ import time
 import uuid
 from importlib import metadata
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import connection
 from rest_framework import serializers
@@ -23,13 +24,14 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.exceptions import ERRORS, error_payload
-from core.models import Animal, CriaParto, FolioEstancia, Medicion, Operacion, Parto, Ranch, Vinculo
+from core.models import Animal, Auditoria, CriaParto, FolioEstancia, Medicion, Operacion, Parto, Ranch, Vinculo
 from core.responses import request_id_for
 from core.services import BirthDomainError, create_birth_atomic
 from core.versioning import BaseVersionField, update_versioned
 
 from . import servidor_info
 from .autenticacion import AutenticacionEnsayo
+from .datos import CUENTAS_VERIFICACION
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +265,53 @@ class ConteosView(VistaEnsayo):
         return Response(datos)
 
 
+class VerificacionEnsayoView(VistaEnsayo):
+    """Estado en base de API-005 para el conductor: códigos entregados, cuentas y desafíos.
+
+    Parámetros (todos opcionales y combinables):
+    ``canal`` + ``destino``: último código que ``EntregaEnsayo`` guardó para ese destino y
+    cuántos hay; ``usuarios``: lista separada por comas de cuentas de verificación;
+    ``desafio``: intentos y estado de un desafío; ``email_prefijo``: cuántas cuentas tienen un
+    correo con ese prefijo (altas por la ruta pública).
+    """
+
+    def get(self, request):
+        from accounts.models import DesafioVerificacion
+
+        from .models import CodigoEnsayo  # Solo existe con la app instalada (settings_ensayo).
+
+        parametros = request.query_params
+        User = get_user_model()
+        datos = {}
+        if parametros.get('canal') and parametros.get('destino'):
+            codigos = CodigoEnsayo.objects.filter(canal=parametros['canal'], destino=parametros['destino'])
+            ultimo = codigos.order_by('-id').first()
+            datos['codigos_entregados'] = codigos.count()
+            datos['ultimo_codigo'] = ultimo.codigo if ultimo else None
+        if parametros.get('usuarios'):
+            nombres = [n for n in parametros['usuarios'].split(',') if n in CUENTAS_VERIFICACION]
+            datos['cuentas'] = {}
+            for cuenta in User.objects.filter(username__in=nombres).order_by('username'):
+                acciones = Auditoria.objects.filter(scope=f'account:{cuenta.public_id}').values_list('action', flat=True)
+                conteo = {}
+                for accion in acciones:
+                    conteo[accion] = conteo.get(accion, 0) + 1
+                datos['cuentas'][cuenta.username] = {
+                    'version': cuenta.version,
+                    'phone_verified': cuenta.phone_verified,
+                    'email_verified': cuenta.email_verified,
+                    'desafios': DesafioVerificacion.objects.filter(user=cuenta).count(),
+                    'auditoria': conteo,
+                }
+        desafio = uuid_o_none(parametros.get('desafio'))
+        if desafio is not None:
+            fila = DesafioVerificacion.objects.filter(pk=desafio).values('attempts', 'status').first()
+            datos['desafio'] = fila
+        if parametros.get('email_prefijo'):
+            datos['cuentas_con_prefijo'] = User.objects.filter(email__startswith=parametros['email_prefijo']).count()
+        return Response(datos)
+
+
 def version_de(paquete):
     try:
         return metadata.version(paquete)
@@ -303,6 +352,16 @@ class ConfiguracionView(VistaEnsayo):
             'versiones': {
                 paquete: version_de(paquete)
                 for paquete in ('Django', 'djangorestframework', 'gunicorn', 'psycopg')
+            },
+            'api005': {
+                'privacy_notice_version': settings.PRIVACY_NOTICE_VERSION,
+                'verification_delivery_backend': settings.VERIFICATION_DELIVERY_BACKEND,
+                'registration_rate_limit_per_hour': settings.REGISTRATION_RATE_LIMIT_PER_HOUR,
+                'destination_resend_seconds': settings.VERIFICATION_DESTINATION_RESEND_SECONDS,
+                'destination_sends_per_hour': settings.VERIFICATION_DESTINATION_SENDS_PER_HOUR,
+                'destination_sends_per_day': settings.VERIFICATION_DESTINATION_SENDS_PER_DAY,
+                'trusted_proxy_count': settings.TRUSTED_PROXY_COUNT,
+                'debug': settings.DEBUG,
             },
             'base_datos': {
                 'motor': connection.settings_dict['ENGINE'],

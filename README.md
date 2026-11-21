@@ -10,7 +10,7 @@ API REST compartida de OviApp para el móvil y el portal de asociación. Base in
 - CORS limitado a los orígenes locales del portal. Los endpoints futuros requieren autenticación por defecto.
 - Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
 
-Es una base de desarrollo. El teléfono, la autenticación del producto, el RBAC, los módulos del rancho, S3 y la sincronización se implementarán según el SRS. La sesión del administrador no representa el flujo de acceso definitivo del móvil.
+Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación». La autenticación del producto, el RBAC, los módulos del rancho, S3 y la sincronización se implementarán según el SRS. La sesión del administrador no representa el flujo de acceso definitivo del móvil.
 
 ## Arranque con Docker Desktop
 
@@ -213,10 +213,256 @@ docker compose exec api python manage.py test
 
 Ejecuta la suite de 33 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
 
+## API-005: registro y verificación
+
+Implementa RF-01 (registro y verificación de contactos), las reglas 2.1 y 2.5
+de `OviDocs/requerimientos/REGLAS_DE_NEGOCIO.md` y las rutas de DOC-002 §1.6.3.
+Todas las respuestas usan el envoltorio común. Toda respuesta bajo
+`/api/v1/auth/` lleva `Cache-Control: no-store`, también los 404 de ruta, los
+400 de middleware y los 500 (`accounts.middleware.AuthNoStoreMiddleware`).
+
+### Rutas
+
+| Ruta | Acceso | Entrada exacta | Resultado |
+|---|---|---|---|
+| `POST /api/v1/auth/register/` | Pública, sin sesión ni CSRF | `nombre`, `telefono`, `email`, `password`, `privacy_notice_version`, `privacy_accepted` | 201 Usuario propio: `id`, `version`, `created_at`, `updated_at`, `nombre`, `telefono`, `email`, `phone_verified`, `email_verified`, `memberships: []`. No crea sesión |
+| `POST /api/v1/auth/phone-verifications/` | Cuenta autenticada y activa | `telefono` | 202 Desafio: `challenge_id`, `status: PENDING`, `expires_at` |
+| `POST /api/v1/auth/email-verifications/` | Cuenta autenticada y activa | `email` | 202 Desafio |
+| `POST /api/v1/auth/verifications/{challenge_id}/confirm/` | Cuenta dueña del desafío | `code` | 200 `challenge_id`, `status: VERIFIED`, `channel`, `verified_at` |
+
+Cualquier campo no enumerado (por ejemplo `profile`, `permissions` o `is_staff`)
+devuelve `400 VALIDATION_ERROR`. No hay conversiones implícitas de tipo:
+`privacy_accepted` debe ser el booleano `true` y los textos deben ser cadenas.
+Un cuerpo que no se puede interpretar (JSON mal formado, más de 32 niveles de
+anidamiento o cadenas con sustitutos UTF-16 sueltos) devuelve `400 INVALID_REQUEST`
+(`accounts.parsers.SafeJSONParser`). `{challenge_id}` admite cualquier
+representación válida de UUID, mayúsculas incluidas; lo demás es `404 NOT_FOUND`.
+
+### Reglas aplicadas
+
+- **Identidad.** `id` es un UUID público (`public_id`); la llave interna no se
+  publica. `username` es un valor técnico opaco generado por el servidor; nadie
+  inicia sesión con él.
+- **Contactos.** `telefono` admite solo `+`, dígitos ASCII y los separadores
+  espacio, guion y paréntesis (sin extensiones, control ni dígitos de otros
+  alfabetos), se normaliza con `phonenumbers` a E.164 y no se supone país.
+  `email` se valida, admite hasta 254 caracteres (más es `OUT_OF_RANGE`) y debe
+  ser ASCII completo: se rechazan partes locales y dominios no ASCII (por
+  ejemplo el signo Kelvin U+212A o la s larga U+017F), así que los dominios
+  internacionalizados no se admiten por ahora. El dominio se guarda en
+  minúsculas. Hay una sola forma canónica de comparación: E.164 para el teléfono
+  y la dirección en minúsculas ASCII para el correo; la usan la restricción
+  (`Lower('email')`), la búsqueda de titulares, la llave del bloqueo y la huella
+  del destino.
+- **Nombre.** 2–120 caracteres recortados, sin caracteres de control ni
+  separadores de línea y con al menos un carácter visible (no solo caracteres de
+  ancho cero).
+- **Sin enumeración de cuentas.** El registro siempre crea una cuenta nueva,
+  aunque el teléfono o el correo ya estén declarados o verificados por otra; la
+  respuesta tiene la misma forma y nunca dice que el contacto «ya existe». Un
+  contacto sin verificar es solo una declaración: la base exige unicidad solo
+  entre teléfonos verificados (`uniq_verified_phone`) y correos verificados sin
+  distinguir mayúsculas (`uniq_verified_email`).
+- **Número reciclado.** Al confirmar un desafío, en la misma transacción se
+  retira la marca de verificado a cualquier otra cuenta que tuviera ese contacto
+  verificado. Esa cuenta conserva identidad, vínculos y ranchos; nada se
+  transfiere ni se revela a quien verifica. Ambos cambios quedan en `Auditoria`.
+- **Contraseñas.** 15 a 128 caracteres, sin recortar ni normalizar, con los
+  validadores de Django (similitud, mínimo 15, máximo 128 propio, no formada
+  solo por espacios, comunes y solo numéricas) y hash PBKDF2. Nunca se devuelven
+  ni se escriben en bitácoras.
+- **Aviso de privacidad.** `privacy_notice_version` debe ser igual a
+  `PRIVACY_NOTICE_VERSION`. Sin versión configurada el registro responde
+  `503 SERVICE_UNAVAILABLE` y no crea cuentas. La fecha de aceptación la fija el
+  servidor. Con `DJANGO_DEBUG=false` el servidor no arranca si la versión empieza
+  con el prefijo de desarrollo `dev-` (`ImproperlyConfigured`).
+- **Desafíos (regla 2.5).** Código numérico de 6 dígitos generado con
+  `secrets`; se guarda solo su huella HMAC ligada al id del desafío. El contacto
+  tampoco se guarda en claro en el desafío: solo su huella HMAC canónica.
+  Vigencia de 10 minutos (a los 10:00 exactos ya venció), máximo 5 intentos, un
+  solo uso. Un código nuevo invalida el anterior del mismo canal. Antes de
+  contar un intento se recortan los espacios de los extremos y se exigen
+  exactamente 6 dígitos ASCII; otro formato es `400 INVALID_FORMAT` y no
+  consume intento. No se convierte a entero (se conservan los ceros).
+- **Límites de envío.** Todos son ventanas móviles respaldadas por la base; los
+  rechazos no prolongan la espera. Exceder cualquiera devuelve el mismo
+  `429 RATE_LIMITED` con `Retry-After`.
+
+  | Ámbito | Límite |
+  |---|---|
+  | Cuenta y canal | 60 s entre envíos |
+  | Cuenta (todos los canales) | 5 por hora |
+  | Origen | 5 por hora |
+  | Destino (huella del contacto, todas las cuentas y orígenes) | 60 s entre envíos, 5 por hora y 10 por día (configurables) |
+
+  El límite por destino evita que muchas cuentas que declaran el mismo número,
+  desde muchos orígenes, bombardeen a la víctima con mensajes o repartan la
+  fuerza bruta del código: con 10 desafíos diarios de 5 intentos, un destino
+  admite como máximo 50 intentos al día contra 10⁶ códigos posibles.
+- **Respuesta genérica.** Código incorrecto, vencido, usado, sustituido o
+  bloqueado devuelven el mismo `400 VALIDATION_ERROR` en `code`. Un desafío de
+  otra cuenta devuelve `404 NOT_FOUND` igual que uno inexistente. El valor
+  enviado debe coincidir con el contacto declarado (si no, `400`); un contacto
+  ya verificado devuelve `409 STATE_CONFLICT`. Una cuenta suspendida o cerrada
+  recibe `403 PERMISSION_DENIED`.
+- **Origen.** IPv4 completa; IPv6 agrupada por su prefijo /64 (una conexión
+  doméstica suele recibir un /64 completo). Con `TRUSTED_PROXY_COUNT=0` se usa
+  solo `REMOTE_ADDR`. Con N > 0 se toma la N-ésima dirección de
+  `X-Forwarded-For` contando desde la derecha; si el encabezado falta, está mal
+  formado o trae menos de N saltos se usa `REMOTE_ADDR`, de modo que el cliente
+  no puede elegir su origen. Solo se guarda la huella HMAC (clave derivada de
+  `DJANGO_SECRET_KEY`); la IP nunca queda en claro.
+- **Errores controlados.** Una violación de unicidad al confirmar se revierte y
+  responde `409 STATE_CONFLICT`; la bitácora recibe solo el nombre de la
+  restricción. Un fallo inesperado del proveedor de entrega se revierte y
+  responde 503; la bitácora recibe solo el tipo de excepción, nunca destino ni
+  código.
+- **Concurrencia.** Los límites usan la base, no la memoria del proceso. Orden
+  fijo de bloqueo en todas las operaciones: primero bloqueos consultivos de
+  PostgreSQL (origen → destino), después filas de cuentas en orden de llave
+  primaria y al final filas de desafíos. Registro: origen. Solicitud: origen →
+  destino → cuenta → desafíos. Confirmación: destino → cuentas implicadas →
+  desafío. Varios workers de Gunicorn comparten los mismos límites.
+
+#### El 429 por destino y la enumeración
+
+Solo puede recibir el 429 por destino quien está autenticado y declaró ese
+mismo contacto en su cuenta. Esa persona sí puede notar que no pidió códigos
+recientemente y aun así recibe 429; de eso puede deducir que **alguien** pidió un
+código para ese contacto en la última hora o el último día. No sabe quién, ni
+cuántas cuentas lo declararon, ni si alguna lo tiene verificado (una cuenta
+verificada no pide códigos, así que no consume el cupo), ni obtiene datos de
+otra cuenta. La respuesta es idéntica a la de los demás límites (mismo código,
+mensaje y forma); solo cambia el valor de `Retry-After`. Lo aceptamos porque el
+dato es mínimo, exige registrar y autenticar una cuenta con ese contacto, y
+ocultarlo obligaría a quitar el límite por destino, que es la protección contra
+el bombardeo y la fuerza bruta distribuida. Un 429 no envía mensaje ni consume
+cupo, así que sondear no molesta al titular.
+
+### Configuración nueva
+
+| Variable | Omisión segura | Uso |
+|---|---|---|
+| `PRIVACY_NOTICE_VERSION` | vacía (registro 503) | Versión vigente del aviso. `.env.example` trae `dev-provisional-0`, solo para desarrollo: el texto real del aviso aún no existe |
+| `VERIFICATION_DELIVERY_BACKEND` | `accounts.delivery.EntregaNoDisponible` | Entrega de códigos. La predeterminada responde 503 sin crear desafío ni consumir límites. `accounts.delivery.EntregaConsola` escribe el código en el registro del servidor (destino enmascarado) y se niega a funcionar con `DJANGO_DEBUG=false` |
+| `REGISTRATION_RATE_LIMIT_PER_HOUR` | `10` | Altas por origen en una hora móvil |
+| `VERIFICATION_DESTINATION_RESEND_SECONDS` | `60` (mínimo 60) | Intervalo entre envíos al mismo destino |
+| `VERIFICATION_DESTINATION_SENDS_PER_HOUR` | `5` | Envíos por destino en una hora móvil |
+| `VERIFICATION_DESTINATION_SENDS_PER_DAY` | `10` | Envíos por destino en 24 h móviles |
+| `TRUSTED_PROXY_COUNT` | `0` | Número exacto de proxies propios (nginx, balanceador) delante de la API. Déjalo en 0 con `runserver` o acceso directo; ponlo en N solo cuando haya exactamente N proxies que agreguen `X-Forwarded-For`. Un valor mayor que el real permite al cliente elegir su origen |
+
+No existe código fijo, código maestro, parámetro de omisión ni otro atajo. Los
+límites por cuenta y por origen vienen de la regla 2.5 y no son configurables. Se agregó la
+dependencia `phonenumbers`. Las migraciones `accounts.0003`–`0005` agregan los
+campos y tablas y asignan un `public_id` distinto a las cuentas existentes.
+
+### Cómo se prueba
+
+```powershell
+.\.venv\Scripts\python.exe manage.py test accounts
+```
+
+Las pruebas corren contra PostgreSQL. Cubren la forma exacta de cada respuesta,
+campos ausentes y extra, tipos, normalización, longitudes de contraseña, el
+registro duplicado sin revelar existencia, límites con `Retry-After`, la huella
+del origen, los límites y fronteras de los desafíos con un reloj controlado
+(`unittest.mock.patch` sobre `accounts.services.now`), el número reciclado con
+rancho y vínculo, las restricciones de base, la migración de `public_id` y
+concurrencia real con hilos y conexiones separadas (confirmaciones
+simultáneas, solicitudes simultáneas por cuenta, origen y destino, intentos
+fallidos simultáneos, registros simultáneos, varias cuentas confirmando el mismo
+contacto y confirmaciones cruzadas sin interbloqueo). También cubren el límite
+por destino, el origen IPv6 /64 y los proxies de confianza, correos Unicode
+equivalentes, JSON anidado o con sustitutos, variantes de formato del código,
+`no-store` en 404/400/500, la configuración de desarrollo rechazada sin DEBUG,
+fallos del proveedor y que ni la bitácora ni `Auditoria` contengan IP, teléfono,
+correo, contraseña o código. La entrega en las pruebas usa un buzón en memoria
+definido solo en la suite.
+
+Esas pruebas de concurrencia corren con hilos dentro de un proceso. Bajo el
+servidor de despliegue, con Gunicorn `gthread` de 2 procesos × 2 hilos, lo
+comprueba el ensayo de concurrencia (`docs/VERIFICACIONES.md`):
+
+```bash
+python tools/verificar.py --concurrencia gthread    # Linux, macOS, CI o Docker
+```
+
+```powershell
+.\.venv\Scripts\python.exe tools\verificar.py --concurrencia hilos   # Windows: un proceso, no acredita gthread
+```
+
+El ensayo usa las rutas reales de `auth/` con ráfagas simultáneas repartidas
+entre los dos procesos y comprueba: el límite de registro por origen exacto y
+por red IPv6 /64 (exactamente 5 altas y el resto `429` con `Retry-After`);
+altas simultáneas con el mismo teléfono y correo (todas 201, cuentas distintas,
+sin revelar existencia); el intervalo de 60 s por cuenta y canal, el límite por
+destino entre cuentas y orígenes distintos y los 5 desafíos por hora por origen
+(exactamente los aceptados que corresponden y los mismos códigos entregados);
+confirmaciones simultáneas del mismo desafío (una sola 200, `version` +1, una
+auditoría); el tope de 5 intentos con confirmaciones incorrectas simultáneas
+(después el código correcto también se rechaza); el contacto reciclado
+confirmado a la vez por dos cuentas (sin 5xx, exactamente una verificada al
+final), y en todo el bloque cero 5xx, `Cache-Control: no-store` y `X-Request-ID`
+igual a `meta.request_id`. Solo con `config.settings_ensayo`, las rutas de
+verificación aceptan una cuenta sintética de ensayo (no hay inicio de sesión) y
+los códigos se entregan a un buzón en la base de ensayo; nada de eso existe en
+la configuración normal y no hay atajo en `accounts/`.
+
+### Límites y pendientes
+
+- **Sin proveedor de SMS ni correo no hay verificación real.** Por omisión pedir
+  un código responde 503. Conforme a SRS §1.1 la demostración no afirma
+  identidades verificadas.
+- **Sin API-006 no hay forma de autenticarse** contra las rutas de verificación
+  fuera de las pruebas (`force_authenticate`) y del ensayo de concurrencia (cuenta
+  sintética de ensayo, solo con `config.settings_ensayo`). Hoy la autenticación configurada
+  es `SessionAuthentication`, que responde 403 en lugar del 401 del contrato a
+  una petición anónima; el autenticador de API-006 debe corregirlo.
+- **Contraseñas comprometidas.** La regla 2.5 exige bloquearlas; requiere un
+  servicio externo y no está implementado. `CommonPasswordValidator` solo usa la
+  lista local de Django.
+- **Sin aviso a la cuenta que pierde un contacto verificado.** No hay proveedor
+  de SMS ni correo, así que esa cuenta no recibe aviso; queda solo el rastro en
+  `Auditoria`.
+- **Agotar el cupo de un destino retrasa a su dueño.** Un atacante que declare
+  el número de otra persona puede consumir el cupo de envíos de ese destino
+  (10 al día) y retrasar a su dueño legítimo mientras dure el ataque. Es
+  temporal (ventanas móviles), no un bloqueo permanente, pero no hay forma de
+  distinguir al dueño mientras su contacto no esté verificado.
+- **Proxies.** `TRUSTED_PROXY_COUNT` debe coincidir con la infraestructura real
+  (OPS). Si se deja en 0 detrás de un proxy, todos los clientes comparten un
+  origen; si se pone mayor que el real, el cliente puede elegir su origen.
+- **Detección de patrones de abuso** más allá de los límites (regla 2.5) no está
+  implementada.
+- **Entrega dentro de la transacción.** Con un proveedor real el envío ocurre
+  dentro de la transacción y con los bloqueos tomados; hay que revisarlo (tiempo
+  de respuesta, reintentos, envío fuera de la transacción) cuando exista
+  proveedor.
+- **Dominios internacionalizados** (correo con dominio no ASCII) se rechazan;
+  admitirlos requiere convertirlos a punycode de forma correcta.
+- `GET`/`PATCH auth/me/`, inicio de sesión, recuperación y cambios de contacto
+  pertenecen a otros issues.
+- **Lo que el ensayo bajo Gunicorn aún no comprueba.** La verificación con la
+  sesión real del producto (se usa la autenticación de ensayo), la entrega por
+  un proveedor real (latencia y fallos con los bloqueos tomados), el escenario
+  A-01 completo con invitaciones, los límites por hora y por día agotados con el
+  paso real del tiempo (5 envíos por cuenta, 5/10 por destino; con reloj
+  controlado solo en `accounts/tests.py`), la vigencia de 10 minutos y el origen
+  detrás de los proxies reales del despliegue (el ensayo fija
+  `TRUSTED_PROXY_COUNT=1` y escribe `X-Forwarded-For` él mismo).
+- **Bloqueo del desafío redundante hoy.** Al confirmar, el `select_for_update`
+  del desafío está cubierto por el bloqueo del destino y el de la fila de la
+  cuenta: quitarlo solo no hace fallar ninguna prueba ni el ensayo. Quitar el
+  bloqueo del destino sí lo detecta el ensayo (contacto reciclado con `409`).
+- **`.env` de desarrollo con `DJANGO_DEBUG=false`.** El `.env` que trae
+  `PRIVACY_NOTICE_VERSION=dev-provisional-0` impide arrancar con DEBUG falso,
+  como debe. Por eso la corrida en Docker que monta el repositorio usa
+  `PYTHON_DOTENV_DISABLED=1`, y el ensayo de concurrencia nunca lee `.env`.
+
 ## Estructura
 
 ```text
-accounts/          Usuario extensible, administrador y migración inicial
+accounts/          Usuario, registro, verificación de contactos y sus migraciones
 config/            Configuración, rutas, WSGI y ASGI
 core/              Endpoint de estado y sus pruebas
 .env.example       Plantilla de configuración local
