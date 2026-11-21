@@ -17,8 +17,8 @@ class LoadD4PartoTests(TestCase):
 
         self.assertEqual(Parto.objects.count(), 1)
         self.assertEqual(CriaParto.objects.count(), 2)
-        self.assertEqual(EstanciaAnimal.objects.count(), 2)
-        self.assertEqual(FolioEstancia.objects.count(), 2)
+        self.assertEqual(EstanciaAnimal.objects.count(), 3)
+        self.assertEqual(FolioEstancia.objects.count(), 3)
         self.assertEqual(Medicion.objects.count(), 2)
         self.assertEqual(Operacion.objects.count(), 1)
 

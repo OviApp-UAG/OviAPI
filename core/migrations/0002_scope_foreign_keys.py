@@ -10,6 +10,7 @@ class Migration(migrations.Migration):
                 migrations.RunSQL(sql="ALTER TABLE core_folioestancia ADD CONSTRAINT folio_estancia_scope_fk FOREIGN KEY (estancia_id, ranch_id) REFERENCES core_estanciaanimal (id, ranch_id) DEFERRABLE INITIALLY IMMEDIATE;", reverse_sql="ALTER TABLE core_folioestancia DROP CONSTRAINT folio_estancia_scope_fk;"),
                 migrations.RunSQL(sql="ALTER TABLE core_medicion ADD CONSTRAINT medicion_stay_animal_fk FOREIGN KEY (stay_id, animal_id) REFERENCES core_estanciaanimal (id, animal_id) DEFERRABLE INITIALLY IMMEDIATE;", reverse_sql="ALTER TABLE core_medicion DROP CONSTRAINT medicion_stay_animal_fk;"),
                 migrations.RunSQL(sql="ALTER TABLE core_parto ADD CONSTRAINT birth_pregnancy_scope_fk FOREIGN KEY (pregnancy_id, mother_id, ranch_id) REFERENCES core_gestacion (id, mother_id, ranch_id) DEFERRABLE INITIALLY IMMEDIATE;", reverse_sql="ALTER TABLE core_parto DROP CONSTRAINT birth_pregnancy_scope_fk;"),
+                migrations.RunSQL(sql="ALTER TABLE core_estanciaanimal ADD CONSTRAINT estancia_corral_ranch_fk FOREIGN KEY (corral_id, ranch_id) REFERENCES core_corral (id, ranch_id) DEFERRABLE INITIALLY IMMEDIATE;", reverse_sql="ALTER TABLE core_estanciaanimal DROP CONSTRAINT estancia_corral_ranch_fk;"),
                 migrations.RunSQL(
                     sql="""
                     CREATE OR REPLACE FUNCTION core_guard_official_identifier_reservation()

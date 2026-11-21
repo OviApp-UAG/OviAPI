@@ -4,9 +4,10 @@ from unittest.mock import patch
 
 from django.db import IntegrityError
 from django.test import TestCase, TransactionTestCase
+from django.utils import timezone
 
 from accounts.models import User
-from .models import Animal, CriaParto, EstanciaAnimal, FolioEstancia, Gestacion, Medicion, Operacion, Parto, Ranch
+from .models import Animal, CriaParto, EstanciaAnimal, Faltante, FolioEstancia, Gestacion, Medicion, Operacion, Parto, Ranch
 from .services import IdempotencyConflictError, PersistenceError, StateConflictError, ValidationError, create_birth_atomic
 
 
@@ -35,6 +36,27 @@ class BirthTransactionTests(TestCase):
             registry_status="PROVISIONAL",
             registered_at="2026-11-10T18:00:00Z",
             birth_date="2024-01-01",
+            created_by=self.worker,
+            updated_by=self.worker,
+        )
+        EstanciaAnimal.objects.create(
+            id=uuid.UUID("00000000-0000-4000-8000-000000016001"),
+            animal=self.mother,
+            ranch=self.ranch,
+            entry_date="2026-10-01",
+            entry_reason="COMPRA",
+            custodian=self.worker,
+            status="OPEN",
+            created_by=self.worker,
+            updated_by=self.worker,
+        )
+        FolioEstancia.objects.create(
+            estancia=EstanciaAnimal.objects.get(animal=self.mother),
+            ranch=self.ranch,
+            folio="QA-MADRE-001",
+            folio_normalizado="QA-MADRE-001",
+            valid_from=timezone.now(),
+            status="EFFECTIVE",
             created_by=self.worker,
             updated_by=self.worker,
         )
@@ -83,14 +105,33 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(Parto.objects.count(), 1)
         self.assertEqual(CriaParto.objects.count(), 2)
         self.assertEqual(Animal.objects.count(), 3)
-        self.assertEqual(EstanciaAnimal.objects.count(), 2)
-        self.assertEqual(FolioEstancia.objects.count(), 2)
+        self.assertEqual(EstanciaAnimal.objects.count(), 3)
+        self.assertEqual(FolioEstancia.objects.count(), 3)
         self.assertEqual(Medicion.objects.filter(type="WEIGHT").count(), 2)
         self.assertEqual(Operacion.objects.count(), 1)
 
         operation = Operacion.objects.get()
         self.assertEqual(operation.operation_id, self.operation_id)
         self.assertEqual(operation.operation_id, self.operation_id)
+
+    def test_registry_status_is_calculated_by_server(self):
+        payload = self.payload()
+        payload["offspring"][1]["sex"] = "UNKNOWN"
+        payload["offspring"][1]["registry_status"] = "COMPLETE"
+        birth_id, _, _ = create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006022"))
+        unknown_child = CriaParto.objects.filter(birth_id=birth_id).get(animal__sex="UNKNOWN").animal
+        self.assertEqual(unknown_child.registry_status, "PROVISIONAL")
+
+        payload = self.payload()
+        payload["offspring"][0]["folio"] = "QA-STATUS-001"
+        payload["offspring"][1]["folio"] = "QA-STATUS-002"
+        payload["offspring"][0]["client_ref"] = "00000000-0000-4000-8000-000000006024"
+        payload["offspring"][1]["client_ref"] = "00000000-0000-4000-8000-000000006025"
+        payload["offspring"][0]["registry_status"] = "COMPLETE"
+        payload["offspring"][1]["registry_status"] = "COMPLETE"
+        birth_id, _, _ = create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006023"))
+        for child in CriaParto.objects.filter(birth_id=birth_id):
+            self.assertEqual(child.animal.registry_status, "EVIDENCE_PENDING")
 
     def test_zero_weight_second_child_rolls_back_entire_birth(self):
         payload = self.payload()
@@ -110,9 +151,10 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(Parto.objects.count(), 0)
         self.assertEqual(CriaParto.objects.count(), 0)
         self.assertEqual(Animal.objects.count(), 1)
-        self.assertEqual(EstanciaAnimal.objects.count(), 0)
-        self.assertEqual(FolioEstancia.objects.count(), 0)
+        self.assertEqual(EstanciaAnimal.objects.count(), 1)
+        self.assertEqual(FolioEstancia.objects.count(), 1)
         self.assertEqual(Medicion.objects.count(), 0)
+        self.assertEqual(EstanciaAnimal.objects.count(), 1)
         self.assertEqual(Operacion.objects.count(), 0)
 
     def test_same_operation_isolated_by_account_and_complete_intent(self):
@@ -206,8 +248,8 @@ class BirthTransactionTests(TestCase):
         self.assertEqual(Parto.objects.count(), 0)
         self.assertEqual(Animal.objects.count(), 1)
         self.assertEqual(CriaParto.objects.count(), 0)
-        self.assertEqual(EstanciaAnimal.objects.count(), 0)
-        self.assertEqual(FolioEstancia.objects.count(), 0)
+        self.assertEqual(EstanciaAnimal.objects.count(), 1)
+        self.assertEqual(FolioEstancia.objects.count(), 1)
         self.assertEqual(Medicion.objects.count(), 0)
         self.assertEqual(Operacion.objects.count(), 0)
 
@@ -245,26 +287,47 @@ class BirthTransactionTests(TestCase):
 
     def test_live_child_without_weight_can_be_provisional_and_only_one_measurement_is_saved(self):
         payload = self.payload()
-        payload["offspring"][1].pop("birth_weight")
+        payload["offspring"][1]["birth_weight"] = None
         payload["offspring"][1]["registry_status"] = "PROVISIONAL"
-        payload["offspring"][1]["faltantes"] = [{"field": "birth_weight", "motivo": "No pudo pesarse", "responsable_id": str(self.worker.pk)}]
+        payload["offspring"][1]["faltantes"] = [{"field": "birth_weight", "motivo": "No pudo pesarse", "responsable_id": str(self.owner.pk)}]
 
         birth_id, _, _ = create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006018"))
         self.assertEqual(CriaParto.objects.filter(birth_id=birth_id).count(), 2)
         self.assertEqual(Medicion.objects.filter(type="WEIGHT").count(), 1)
         provisional_animal = CriaParto.objects.filter(birth_id=birth_id).order_by("created_at").last().animal
         self.assertEqual(provisional_animal.registry_status, "PROVISIONAL")
+        faltante = Faltante.objects.get(animal=provisional_animal)
+        self.assertEqual(faltante.field, "birth_weight")
+        self.assertEqual(faltante.status, "PENDING")
+        self.assertEqual(faltante.responsable, self.owner)
 
-    def test_null_faltantes_with_provisional_flag_creates_provisional_child(self):
+    def test_missing_responsable_rejects_birth_without_writes(self):
+        payload = self.payload()
+        payload["offspring"][1]["birth_weight"] = None
+        payload["offspring"][1]["faltantes"] = [{"field": "birth_weight", "motivo": "No pudo pesarse", "responsable_id": 999999}]
+
+        with self.assertRaises(ValidationError):
+            create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006026"))
+
+        self.assertEqual(Parto.objects.count(), 0)
+        self.assertEqual(CriaParto.objects.count(), 0)
+        self.assertEqual(Animal.objects.count(), 1)
+        self.assertEqual(EstanciaAnimal.objects.count(), 1)
+        self.assertEqual(FolioEstancia.objects.count(), 1)
+        self.assertEqual(Medicion.objects.count(), 0)
+        self.assertEqual(Faltante.objects.count(), 0)
+
+    def test_null_faltantes_with_provisional_flag_rejects_without_writes(self):
         payload = self.payload()
         payload["offspring"][1].pop("birth_weight")
         payload["offspring"][1]["provisional"] = True
         payload["offspring"][1]["faltantes"] = None
 
-        birth_id, _, _ = create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006021"))
-        child = CriaParto.objects.filter(birth_id=birth_id).order_by("created_at").last()
-        self.assertEqual(child.animal.registry_status, "PROVISIONAL")
-        self.assertEqual(Medicion.objects.filter(type="WEIGHT").count(), 1)
+        with self.assertRaises(ValidationError):
+            create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.UUID("00000000-0000-4000-8000-000000006021"))
+        self.assertEqual(Parto.objects.count(), 0)
+        self.assertEqual(CriaParto.objects.count(), 0)
+        self.assertEqual(Medicion.objects.count(), 0)
 
     def test_invalid_second_child_weight_identifies_child_and_rolls_back(self):
         for index, value in enumerate(("0", "-1", "10000", "NaN", "Infinity", "12.345"), start=30):
@@ -351,6 +414,11 @@ class ConcurrentBirthTransactionTests(TransactionTestCase):
         self.mother = Animal.objects.create(
             sex="FEMALE", breed_code="PELIBUEY", color_code="BLANCO",
             registered_at="2026-11-10T18:00:00Z", birth_date="2024-01-01",
+            created_by=self.worker, updated_by=self.worker,
+        )
+        EstanciaAnimal.objects.create(
+            animal=self.mother, ranch=self.ranch, entry_date="2026-10-01",
+            entry_reason="COMPRA", custodian=self.worker, status="OPEN",
             created_by=self.worker, updated_by=self.worker,
         )
 

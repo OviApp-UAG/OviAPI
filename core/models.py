@@ -29,7 +29,11 @@ def validate_weight(value):
 
 
 def normalize_folio(value):
-    folio = str(value).strip()
+    if not isinstance(value, str):
+        raise ValidationError("El folio debe ser texto.")
+    folio = value.strip()
+    if not folio:
+        raise ValidationError("El folio no puede estar vacío.")
     if not FOLIO_PATTERN.fullmatch(folio):
         raise ValidationError("El folio solo admite caracteres alfanuméricos, guion y guion bajo.")
     return folio.upper()
@@ -193,6 +197,7 @@ class Corral(BaseRegistro):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["ranch", "name"], name="uniq_corral_name_ranch"),
+            models.UniqueConstraint(fields=["id", "ranch"], name="uniq_corral_id_ranch"),
         ]
 
 
@@ -207,6 +212,15 @@ class EstanciaAnimal(BaseRegistro):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="OPEN")
     exit_date = models.DateField(null=True, blank=True)
     corral = models.ForeignKey(Corral, on_delete=models.PROTECT, null=True, blank=True, related_name="estancias")
+
+    def clean(self):
+        super().clean()
+        if self.corral_id and self.ranch_id and self.corral.ranch_id != self.ranch_id:
+            raise ValidationError({"corral": "El corral debe pertenecer al mismo rancho que la estancia."})
+
+    def save(self, *args, **kwargs):
+        self.full_clean(exclude=None, validate_unique=False)
+        super().save(*args, **kwargs)
 
     class Meta:
         constraints = [
@@ -261,6 +275,8 @@ class FolioEstancia(BaseRegistro):
 
     def clean(self):
         super().clean()
+        if not isinstance(self.folio, str):
+            raise ValidationError({"folio": "El folio debe ser texto."})
         if self.estancia_id and self.ranch_id and self.estancia.ranch_id != self.ranch_id:
             raise ValidationError({"ranch": "El rancho debe coincidir con la estancia."})
         normalized = normalize_folio(self.folio)
@@ -268,9 +284,24 @@ class FolioEstancia(BaseRegistro):
             raise ValidationError({"folio_normalizado": "No coincide con el folio normalizado."})
 
     def save(self, *args, **kwargs):
-        self.folio = str(self.folio).strip()
+        if not isinstance(self.folio, str):
+            raise ValidationError({"folio": "El folio debe ser texto."})
+        self.folio = self.folio.strip()
         self.folio_normalizado = normalize_folio(self.folio)
         super().save(*args, **kwargs)
+
+
+class Faltante(BaseRegistro):
+    STATUS_CHOICES = (("PENDING", "Pendiente"), ("RESOLVED", "Resuelto"))
+
+    animal = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name="faltantes")
+    field = models.CharField(max_length=100)
+    motivo = models.CharField(max_length=1000)
+    responsable = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="faltantes_asignados")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING")
+    recorded_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolution_reason = models.CharField(max_length=1000, blank=True, default="")
 
 
 class IdentificadorAnimal(BaseRegistro):

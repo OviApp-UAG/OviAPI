@@ -8,7 +8,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from accounts.models import User
-from core.models import Animal, Ranch
+from core.models import Animal, EstanciaAnimal, FolioEstancia, Ranch
 from core.services import create_birth_atomic
 
 
@@ -63,6 +63,33 @@ class Command(BaseCommand):
                     "birth_date": date(2024, 1, 1),
                     "created_by": worker,
                     "created_by_type": "USER",
+                    "updated_by": worker,
+                },
+            )
+
+            EstanciaAnimal.objects.get_or_create(
+                id=uuid.UUID("00000000-0000-4000-8000-000000016001"),
+                defaults={
+                    "animal": mother,
+                    "ranch": ranch,
+                    "entry_date": date(2026, 10, 1),
+                    "entry_reason": "COMPRA",
+                    "custodian": worker,
+                    "status": "OPEN",
+                    "created_by": worker,
+                    "updated_by": worker,
+                },
+            )
+            mother_stay = EstanciaAnimal.objects.get(pk="00000000-0000-4000-8000-000000016001")
+            FolioEstancia.objects.get_or_create(
+                estancia=mother_stay,
+                ranch=ranch,
+                defaults={
+                    "folio": "QA-MADRE-001",
+                    "folio_normalizado": "QA-MADRE-001",
+                    "valid_from": timezone.now(),
+                    "status": "EFFECTIVE",
+                    "created_by": worker,
                     "updated_by": worker,
                 },
             )
