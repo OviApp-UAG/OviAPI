@@ -217,11 +217,7 @@ class APIErrorTests(APIAssertions, SimpleTestCase):
             ),
             (
                 'idempotency', 'IDEMPOTENCY_CONFLICT', 'Esta operación ya fue recibida con otro contenido.',
-                [{
-                    'field': None,
-                    'code': 'INVALID_VALUE',
-                    'message': 'Esta operación ya fue recibida con otro contenido.',
-                }],
+                [],
             ),
         )
         for kind, code, message, details in cases:
@@ -234,9 +230,13 @@ class APIErrorTests(APIAssertions, SimpleTestCase):
 
     def test_unmapped_conflict_does_not_infer_a_business_code_or_expose_detail(self):
         response = self.client.get('/api/test/errors/unmapped-conflict/')
-        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.assert_api_error(response, 409, 'CONFLICT'), {
+            'code': 'CONFLICT',
+            'message': 'La solicitud no se pudo completar por un conflicto.',
+            'details': [],
+        })
         self.assertTrue(response.headers['X-Request-ID'])
-        self.assertEqual(response.json(), {'detail': 'La solicitud no se pudo completar.'})
+        self.assertNotContains(response, 'Dato privado', status_code=409)
 
     def test_nested_validation_preserves_paths_and_replaces_raw_messages(self):
         response = self.client.post('/api/test/errors/', {}, content_type='application/json')
