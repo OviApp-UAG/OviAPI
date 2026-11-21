@@ -8,6 +8,8 @@ from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError, models, transaction
 from django.db.models import Q
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 
 from .models import (
@@ -21,6 +23,7 @@ from .models import (
     Operacion,
     Parto,
     IdentificadorAnimal,
+    Faltante,
     Ranch,
 )
 
@@ -64,6 +67,11 @@ class PersistenceError(BirthDomainError):
 def normalize_folio(value):
     from .models import normalize_folio as model_normalize_folio
 
+    if not isinstance(value, str):
+        raise ValidationError(
+            "El folio tiene un formato inválido.",
+            [{"field": "folio", "code": "INVALID_FORMAT", "message": "El folio debe ser texto; no se acepta null ni números."}],
+        )
     try:
         return model_normalize_folio(value)
     except Exception as exc:
@@ -148,22 +156,29 @@ def _validate_birth_payload(payload):
             raise ValidationError("Condición de nacimiento inválida.", [{"field": field + ".birth_condition", "code": "INVALID_VALUE", "message": "Usa LIVE o STILLBORN."}])
 
         if child.get("birth_condition") == "LIVE":
-            missing_declared = (
-                child.get("registry_status") == "PROVISIONAL"
-                or child.get("provisional") is True
-                or any(
-                    isinstance(item, dict)
-                    and item.get("field") in {"birth_weight", "birth_weight_kg", "peso_nacimiento_kg", "peso"}
-                    for item in (child.get("faltantes") or [])
-                )
-            )
             if "birth_weight" not in child or child.get("birth_weight") is None:
-                if missing_declared:
-                    continue
-                raise ValidationError(
-                    "Peso al nacimiento requerido.",
-                    [{"field": field + ".birth_weight", "code": "REQUIRED", "message": f"La cría {index + 1} ({folio}) requiere peso o un faltante provisional explícito."}],
-                )
+                faltantes = child.get("faltantes")
+                faltantes = faltantes if isinstance(faltantes, list) else []
+                weight_missing = next((item for item in faltantes if isinstance(item, dict) and item.get("field") in {"birth_weight", "birth_weight_kg", "peso_nacimiento_kg", "peso"}), None)
+                if weight_missing is None:
+                    raise ValidationError(
+                        "Peso al nacimiento requerido.",
+                        [{"field": field + ".birth_weight", "code": "REQUIRED", "message": f"La cría {index + 1} ({folio}) requiere peso o un faltante declarado válido."}],
+                    )
+                motivo = weight_missing.get("motivo")
+                responsable = weight_missing.get("responsable_id")
+                if not isinstance(motivo, str) or not motivo.strip():
+                    raise ValidationError("El faltante de peso requiere motivo.", [{"field": field + ".faltantes", "code": "REQUIRED", "message": f"La cría {index + 1} ({folio}) no declara un motivo válido."}])
+                if responsable is None:
+                    raise ValidationError("El faltante de peso requiere responsable.", [{"field": field + ".faltantes", "code": "REQUIRED", "message": f"La cría {index + 1} ({folio}) no declara un responsable válido."}])
+                if isinstance(responsable, bool) or responsable is None or (isinstance(responsable, str) and not responsable.strip()) or not isinstance(responsable, (str, int)):
+                    raise ValidationError("El responsable del faltante no es válido.", [{"field": field + ".faltantes.responsable_id", "code": "INVALID_FORMAT", "message": f"La cría {index + 1} ({folio}) tiene un responsable_id inválido."}])
+                try:
+                    responsable = get_user_model()._meta.pk.to_python(responsable)
+                except (TypeError, ValueError, DjangoValidationError):
+                    raise ValidationError("El responsable del faltante no es válido.", [{"field": field + ".faltantes.responsable_id", "code": "INVALID_FORMAT", "message": f"La cría {index + 1} ({folio}) tiene un responsable_id inválido."}])
+            if "birth_weight" not in child or child.get("birth_weight") is None:
+                continue
             try:
                 validate_weight_value(child["birth_weight"])
             except ValidationError as exc:
@@ -249,6 +264,26 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
         mother = Animal.objects.select_for_update().select_related().get(pk=mother.pk)
 
+        effective_date = payload.get("effective_date")
+        if effective_date is not None:
+            try:
+                effective_date = date.fromisoformat(str(effective_date))
+            except (TypeError, ValueError):
+                raise ValidationError("Fecha efectiva inválida.", [{"field": "effective_date", "code": "INVALID_FORMAT", "message": "Usa una fecha ISO AAAA-MM-DD."}])
+        else:
+            raise ValidationError("La fecha efectiva es obligatoria.", [{"field": "effective_date", "code": "REQUIRED", "message": "Captura la fecha del parto."}])
+
+        belonged = mother.estancias.filter(
+            ranch=ranch,
+            status__in=["OPEN", "CLOSED"],
+            entry_date__lte=effective_date,
+        ).filter(Q(exit_date__isnull=True) | Q(exit_date__gte=effective_date)).exists()
+        if not belonged:
+            raise ValidationError(
+                "La madre no pertenecía al rancho en la fecha del parto.",
+                [{"field": "mother_id", "code": "INVALID_VALUE", "message": "La madre no tenía una estancia compatible con este rancho en la fecha efectiva."}],
+            )
+
         # La segunda comprobación ocurre después de esperar el lock de la madre.
         existing.refresh_from_db()
         if existing.resource_id is not None:
@@ -302,30 +337,31 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
             for child in payload["offspring"]:
                 folio = normalize_folio(child["folio"])
-                missing_weight_declared = (
-                    child.get("registry_status") == "PROVISIONAL"
-                    or child.get("provisional") is True
-                    or any(
-                        isinstance(item, dict)
-                        and item.get("field") in {"birth_weight", "birth_weight_kg", "peso_nacimiento_kg", "peso"}
-                        for item in (child.get("faltantes") or [])
-                    )
+                missing_weight_declared = child.get("birth_condition") == "LIVE" and (child.get("birth_weight") is None)
+                sex = child.get("sex")
+                if sex not in {"MALE", "FEMALE"}:
+                    sex = "UNKNOWN"
+                required_complete = (
+                    sex in {"MALE", "FEMALE"}
+                    and child.get("breed_code") not in {None, "", "UNKNOWN", "NO_IDENTIFICADA"}
+                    and child.get("birth_condition") in {"LIVE", "STILLBORN"}
+                    and (child.get("birth_condition") == "STILLBORN" or child.get("birth_weight") is not None)
                 )
+                if missing_weight_declared:
+                    registry_status = "PROVISIONAL"
+                elif not required_complete:
+                    registry_status = "PROVISIONAL"
+                elif payload.get("evidence_pending", True):
+                    registry_status = "EVIDENCE_PENDING"
+                else:
+                    registry_status = "COMPLETE"
                 animal = Animal.objects.create(
-                    sex=child.get("sex", "UNKNOWN"),
+                    sex=sex,
                     breed_code=child.get("breed_code", "NO_IDENTIFICADA"),
                     breed_catalog_version=child.get("breed_catalog_version", "1.0"),
                     color_code=child.get("color_code", "NO_IDENTIFICADO"),
                     color_catalog_version=child.get("color_catalog_version", "1.0"),
-                    registry_status=(
-                        "PROVISIONAL"
-                        if missing_weight_declared
-                        else (
-                            child.get("registry_status")
-                            if child.get("registry_status") in {"PROVISIONAL", "EVIDENCE_PENDING", "COMPLETE"}
-                            else ("EVIDENCE_PENDING" if payload.get("evidence_pending", True) else "PROVISIONAL")
-                        )
-                    ),
+                    registry_status=registry_status,
                     registered_at=timezone.now(),
                     birth_date=effective_date,
                     created_by=author,
@@ -370,6 +406,30 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                     created_by_rule="create_birth_atomic",
                     updated_by=author,
                 )
+
+                if child.get("birth_condition") == "LIVE" and child.get("birth_weight") is None:
+                    weight_missing = next(
+                        item for item in (child.get("faltantes") or [])
+                        if isinstance(item, dict) and item.get("field") in {"birth_weight", "birth_weight_kg", "peso_nacimiento_kg", "peso"}
+                    )
+                    responsable_id = weight_missing["responsable_id"]
+                    responsable = author.__class__.objects.filter(pk=responsable_id).first()
+                    if responsable is None:
+                        raise ValidationError(
+                            "Responsable inválido.",
+                            [{"field": f"offspring[{payload['offspring'].index(child)}].faltantes.responsable_id", "code": "INVALID_VALUE", "message": "El responsable del faltante no existe."}],
+                        )
+                    Faltante.objects.create(
+                        animal=animal,
+                        field="birth_weight",
+                        motivo=weight_missing["motivo"].strip(),
+                        responsable=responsable,
+                        status="PENDING",
+                        created_by=author,
+                        created_by_type="USER",
+                        created_by_rule="create_birth_atomic",
+                        updated_by=author,
+                    )
 
                 if child.get("birth_condition") == "LIVE" and child.get("birth_weight") is not None:
                     Medicion.objects.create(
@@ -453,8 +513,9 @@ def create_measurement(*, author, animal, stay, **kwargs):
 
 def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs):
     """Crea un identificador preservando ceros y aplicando unicidad por tipo/ámbito."""
-    if not str(valor):
-        raise ValidationError("El identificador no puede estar vacío.", [{"field": "valor", "code": "REQUIRED", "message": "Captura un identificador."}])
+    if not isinstance(valor, str) or not valor.strip():
+        raise ValidationError("El identificador no puede estar vacío.", [{"field": "valor", "code": "REQUIRED", "message": "Captura un identificador textual no vacío."}])
+    valor = valor.strip()
     if not animal.estancias.filter(ranch=ranch, status="OPEN").exists():
         raise ValidationError(
             "El animal no pertenece al rancho indicado.",

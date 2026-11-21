@@ -7,7 +7,7 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from accounts.models import User
-from .models import Animal, EstanciaAnimal, FolioEstancia, IdentificadorAnimal, Medicion, Ranch
+from .models import Animal, Corral, EstanciaAnimal, FolioEstancia, IdentificadorAnimal, Medicion, Ranch
 from .services import IdentifierConflictError, ValidationError, create_measurement, create_folio_for_stay, create_identifier
 
 
@@ -214,6 +214,36 @@ class FolioEstanciaTests(TestCase):
         self.assertEqual(IdentificadorAnimal.objects.filter(tipo="SINIIGA", valor="000777", emisor="SINIIGA").count(), 2)
         self.assertEqual(IdentificadorAnimal.objects.filter(animal=animal_a, status="ACTIVE").count(), 1)
         self.assertEqual(replacement.animal_id, animal_a.pk)
+
+    def test_folio_and_identifier_reject_invalid_types_and_preserve_leading_zeroes(self):
+        animal, stay = self._animal_and_stay(self.ranch_a)
+        for invalid in (None, 123, 123.45, True, "", "   "):
+            with self.assertRaises(ValidationError):
+                create_folio_for_stay(author=self.owner_a, stay=stay, ranch=self.ranch_a, folio=invalid, valid_from=timezone.now())
+            with self.assertRaises(ValidationError):
+                create_identifier(author=self.owner_a, animal=animal, ranch=self.ranch_a, tipo="TAG", valor=invalid, emisor="RANCHO", valid_from=timezone.now())
+
+        identifier = create_identifier(author=self.owner_a, animal=animal, ranch=self.ranch_a, tipo="TAG", valor="000123", emisor="RANCHO", valid_from=timezone.now())
+        self.assertEqual(identifier.valor, "000123")
+
+    def test_estancia_accepts_no_corral_or_same_ranch_corral_and_rejects_other_ranch(self):
+        animal = Animal.objects.create(sex="FEMALE", breed_code="PELIBUEY", breed_catalog_version="1.0", color_code="BLANCO", color_catalog_version="1.0", registered_at=timezone.now(), created_by=self.owner_a, updated_by=self.owner_a)
+        corral_a = Corral.objects.create(ranch=self.ranch_a, name="Corral A", created_by=self.owner_a, updated_by=self.owner_a)
+        corral_b = Corral.objects.create(ranch=self.ranch_b, name="Corral B", created_by=self.owner_b, updated_by=self.owner_b)
+        EstanciaAnimal.objects.create(animal=animal, ranch=self.ranch_a, entry_date="2026-11-10", entry_reason="NACIMIENTO", custodian=self.owner_a, corral=None, created_by=self.owner_a, updated_by=self.owner_a)
+
+        animal2 = Animal.objects.create(sex="FEMALE", breed_code="PELIBUEY", breed_catalog_version="1.0", color_code="BLANCO", color_catalog_version="1.0", registered_at=timezone.now(), created_by=self.owner_a, updated_by=self.owner_a)
+        EstanciaAnimal.objects.create(animal=animal2, ranch=self.ranch_a, entry_date="2026-11-10", entry_reason="NACIMIENTO", custodian=self.owner_a, corral=corral_a, created_by=self.owner_a, updated_by=self.owner_a)
+
+        animal3 = Animal.objects.create(sex="FEMALE", breed_code="PELIBUEY", breed_catalog_version="1.0", color_code="BLANCO", color_catalog_version="1.0", registered_at=timezone.now(), created_by=self.owner_a, updated_by=self.owner_a)
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        with self.assertRaises(DjangoValidationError):
+            EstanciaAnimal.objects.create(animal=animal3, ranch=self.ranch_a, entry_date="2026-11-10", entry_reason="NACIMIENTO", custodian=self.owner_a, corral=corral_b, created_by=self.owner_a, updated_by=self.owner_a)
+
+        animal4 = Animal.objects.create(sex="FEMALE", breed_code="PELIBUEY", breed_catalog_version="1.0", color_code="BLANCO", color_catalog_version="1.0", registered_at=timezone.now(), created_by=self.owner_a, updated_by=self.owner_a)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                EstanciaAnimal.objects.bulk_create([EstanciaAnimal(animal=animal4, ranch=self.ranch_a, entry_date="2026-11-10", entry_reason="NACIMIENTO", custodian=self.owner_a, corral=corral_b, created_by=self.owner_a, updated_by=self.owner_a)])
 
     def test_weight_limits_accept_boundaries_and_reject_invalid_values(self):
         animal, stay = self._animal_and_stay(self.ranch_a)
