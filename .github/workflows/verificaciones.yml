@@ -1,0 +1,84 @@
+# Verificaciones automáticas del backend (API-004).
+# Ejecuta la misma orden que se usa en cada equipo: python tools/verificar.py.
+name: Verificaciones
+
+on:
+  pull_request:
+    branches: [testing, main]
+  workflow_dispatch:
+
+# Solo lectura del código; el flujo no publica nada en el repositorio.
+permissions:
+  contents: read
+
+# Un PR nuevo cancela la corrida anterior del mismo PR (el repo es privado y los minutos cuentan).
+concurrency:
+  group: verificaciones-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verificar:
+    name: Configuración, migraciones, pruebas y concurrencia
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        # Misma versión mayor que compose.yaml.
+        image: postgres:17
+        # Credenciales solo para esta base desechable de CI: no son secretos reales
+        # y no sirven en ningún otro entorno.
+        env:
+          POSTGRES_DB: oviapp_ci
+          POSTGRES_USER: oviapp_ci
+          POSTGRES_PASSWORD: oviapp_ci_solo_pruebas
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U oviapp_ci -d oviapp_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Valores de CI para el servicio de arriba (no son secretos reales).
+      DB_NAME: oviapp_ci
+      DB_USER: oviapp_ci
+      DB_PASSWORD: oviapp_ci_solo_pruebas
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      DJANGO_DEBUG: "false"
+
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@v7
+
+      - name: Preparar Python 3.12 (el del Dockerfile)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt
+
+      # La clave de Django se genera en cada corrida; nunca se escribe en el flujo.
+      - name: Generar clave de Django de la corrida
+        run: |
+          clave="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          echo "::add-mask::${clave}"
+          echo "DJANGO_SECRET_KEY=${clave}" >> "$GITHUB_ENV"
+
+      - name: Ejecutar verificaciones
+        run: python tools/verificar.py --concurrencia gthread
+
+      # Siempre, también si falló el paso anterior: la evidencia de un fallo es la que hay que conservar.
+      - name: Guardar evidencia
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencia-verificaciones-${{ github.run_attempt }}
+          path: build/evidencia/
+          retention-days: 14
+          if-no-files-found: warn

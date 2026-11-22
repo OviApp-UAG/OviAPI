@@ -9,3 +9,17 @@ __pycache__
 staticfiles
 media
 *.log
+
+# Material de ensayo y verificación: no entra en la imagen de producción.
+# En desarrollo, compose.yaml monta el repositorio completo en /app, así que
+# las pruebas y herramientas siguen disponibles dentro del contenedor local.
+# core/test_configuracion.py comprueba estas exclusiones.
+build
+.github
+tools
+ensayo
+config/settings_ensayo.py
+core/management/commands/load_d4_parto.py
+**/tests.py
+**/test_*.py
+**/tests

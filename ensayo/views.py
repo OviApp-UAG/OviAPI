@@ -1,0 +1,318 @@
+"""Rutas de ENSAYO que ejercitan controles reales de core a través del servidor WSGI.
+
+Solo las monta ``config.settings_ensayo``. Cada ruta llama al componente real
+(``create_birth_atomic``, ``update_versioned``, restricciones del esquema); la traducción de
+errores de dominio a HTTP es propia del ensayo porque el producto aún no expone esas rutas.
+No se crean hilos propios: los hilos son los del servidor (Gunicorn gthread o el de ensayo).
+"""
+
+import logging
+import os
+import platform
+import threading
+import time
+import uuid
+from importlib import metadata
+
+from django.contrib.auth import get_user_model
+from django.db import connection
+from rest_framework import serializers
+from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from core.exceptions import ERRORS, error_payload
+from core.models import Animal, CriaParto, FolioEstancia, Medicion, Operacion, Parto, Ranch, Vinculo
+from core.responses import request_id_for
+from core.services import BirthDomainError, create_birth_atomic
+from core.versioning import BaseVersionField, update_versioned
+
+from . import servidor_info
+from .autenticacion import AutenticacionEnsayo
+
+logger = logging.getLogger(__name__)
+
+PAUSA_MAXIMA_MS = 200
+CAMPOS_PARTO = (
+    'mother_id', 'ranch_id', 'effective_date', 'effective_time', 'registration_kind',
+    'pregnancy_id', 'evidence_pending', 'reason', 'offspring',
+)
+
+
+class VistaEnsayo(APIView):
+    authentication_classes = [AutenticacionEnsayo]
+    permission_classes = [IsAuthenticated]
+    versioning_class = None
+
+
+def pausa_de(valor):
+    """Pausa acotada (0-200 ms) para forzar solapamiento entre peticiones."""
+    if valor in (None, ''):
+        return 0.0
+    try:
+        milisegundos = int(valor)
+    except (TypeError, ValueError):
+        raise DRFValidationError({'pausa_ms': ['Se requiere un entero.']}, code='invalid_format')
+    if not 0 <= milisegundos <= PAUSA_MAXIMA_MS:
+        raise DRFValidationError({'pausa_ms': [f'Usa de 0 a {PAUSA_MAXIMA_MS} ms.']}, code='out_of_range')
+    return milisegundos / 1000
+
+
+def uuid_o_none(valor):
+    try:
+        return uuid.UUID(str(valor))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def rancho_de(cuenta):
+    return Vinculo.objects.filter(
+        user=cuenta, status='ACTIVE', scope_type='RANCH',
+    ).values_list('ranch_id', flat=True).first()
+
+
+def respuesta_error(request, estado, codigo, detalles=None):
+    respuesta = Response(error_payload(request, codigo, detalles), status=estado)
+    # Evita que APIErrorMiddleware reemplace el cuerpo ya normalizado.
+    respuesta._ovi_normalized_error = True
+    return respuesta
+
+
+def error_de_dominio(request, exc):
+    codigo = exc.code if exc.code in ERRORS else 'CONFLICT'
+    if codigo == 'INTERNAL_ERROR':
+        logger.error('Error de persistencia en ensayo request_id=%s', request_id_for(request), exc_info=exc)
+        return respuesta_error(request, 500, codigo)
+    return respuesta_error(request, ERRORS[codigo][0], codigo, exc.details)
+
+
+def backend_pid():
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_backend_pid()')
+        return cursor.fetchone()[0]
+
+
+class IdentidadView(VistaEnsayo):
+    """Identidad por petición, leída al inicio y al final, con una pausa intermedia."""
+
+    def get(self, request):
+        cuenta_inicio = request.user.username
+        rid_inicio = request_id_for(request)
+        rancho_inicio = request.query_params.get('rancho', '')
+        marca = request.query_params.get('marca', '')[:64]
+        pausa = pausa_de(request.query_params.get('pausa_ms'))
+        t_inicio = time.time()
+        pid_bd_inicio = backend_pid()
+        rancho = uuid_o_none(rancho_inicio)
+        vinculado = rancho is not None and Vinculo.objects.filter(
+            user=request.user, ranch_id=rancho, status='ACTIVE',
+        ).exists()
+
+        time.sleep(pausa)
+
+        cuenta_bd = get_user_model().objects.values_list('username', flat=True).get(pk=request.user.pk)
+        pid_bd_final = backend_pid()
+        return Response({
+            'marca': marca,
+            'cuenta_inicio': cuenta_inicio,
+            'cuenta_final': request.user.username,
+            'cuenta_bd': cuenta_bd,
+            'rancho_inicio': rancho_inicio,
+            'rancho_final': request.query_params.get('rancho', ''),
+            'rancho_vinculado': vinculado,
+            'request_id_inicio': rid_inicio,
+            'request_id_final': request_id_for(request),
+            'pid': os.getpid(),
+            'hilo': threading.get_ident(),
+            'hilo_nombre': threading.current_thread().name,
+            'backend_pid_inicio': pid_bd_inicio,
+            'backend_pid_final': pid_bd_final,
+            't_inicio': t_inicio,
+            't_fin': time.time(),
+        })
+
+
+class PartoView(VistaEnsayo):
+    """Parto con crías sobre core.services.create_birth_atomic (A-06, RNF-07, unicidad de folio)."""
+
+    def post(self, request):
+        datos = request.data if isinstance(request.data, dict) else {}
+        operation_id = uuid_o_none(datos.get('operation_id'))
+        device_id = uuid_o_none(datos.get('device_id'))
+        if operation_id is None or device_id is None:
+            campo = 'operation_id' if operation_id is None else 'device_id'
+            return respuesta_error(request, 400, 'VALIDATION_ERROR', [
+                {'field': campo, 'code': 'INVALID_FORMAT', 'message': 'Se requiere un UUID.'},
+            ])
+        rancho_id = rancho_de(request.user)
+        madre_id = uuid_o_none(datos.get('mother_id'))
+        if rancho_id is None or uuid_o_none(datos.get('ranch_id')) != rancho_id or madre_id is None:
+            return respuesta_error(request, 404, 'NOT_FOUND')
+        madre = Animal.objects.filter(
+            pk=madre_id, estancias__ranch_id=rancho_id, estancias__status='OPEN',
+        ).first()
+        if madre is None:
+            return respuesta_error(request, 404, 'NOT_FOUND')
+
+        payload = {campo: datos[campo] for campo in CAMPOS_PARTO if campo in datos}
+        # Autor, responsable y custodio los fija el servidor, nunca el cuerpo.
+        payload['responsible'] = request.user
+        payload['custodian'] = request.user
+        try:
+            parto_id, version, operacion = create_birth_atomic(
+                author=request.user,
+                device_id=device_id,
+                ranch=Ranch.objects.get(pk=rancho_id),
+                mother=madre,
+                payload=payload,
+                operation_id=operation_id,
+                base_version=None,
+            )
+        except BirthDomainError as exc:
+            return error_de_dominio(request, exc)
+
+        crias = []
+        for cria in CriaParto.objects.filter(birth_id=parto_id).order_by('client_ref'):
+            folio = FolioEstancia.objects.filter(
+                estancia__animal_id=cria.animal_id, status='EFFECTIVE',
+            ).values_list('folio', flat=True).first()
+            crias.append({'client_ref': str(cria.client_ref), 'animal_id': str(cria.animal_id), 'folio': folio})
+        return Response({
+            'parto_id': str(parto_id),
+            'parto_version': version,
+            'operation_id': str(operacion.operation_id),
+            'operacion_estado': operacion.status,
+            'crias': crias,
+        })
+
+
+class EdicionAnimal(serializers.Serializer):
+    base_version = BaseVersionField(write_only=True)
+    observations = serializers.CharField(max_length=2000, required=False, allow_blank=True)
+    color_code = serializers.CharField(max_length=40, required=False)
+
+
+def animal_a_dict(animal):
+    return {
+        'id': str(animal.pk),
+        'version': animal.version,
+        'observations': animal.observations,
+        'color_code': animal.color_code,
+    }
+
+
+class AnimalView(VistaEnsayo):
+    """Edición con control de versión optimista sobre core.versioning.update_versioned (A-24)."""
+
+    def animales(self, request):
+        return Animal.objects.filter(
+            estancias__ranch_id=rancho_de(request.user), estancias__status='OPEN',
+        )
+
+    def get(self, request, pk):
+        animal = self.animales(request).filter(pk=pk).first()
+        if animal is None:
+            return respuesta_error(request, 404, 'NOT_FOUND')
+        return Response(animal_a_dict(animal))
+
+    def patch(self, request, pk):
+        serializer = EdicionAnimal(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        cambios = dict(serializer.validated_data)
+        base_version = cambios.pop('base_version')
+        animal = update_versioned(self.animales(request), pk, base_version=base_version, changes=cambios)
+        return Response(animal_a_dict(animal))
+
+
+class ConteosView(VistaEnsayo):
+    """Conteos en base para comprobar efectos (filas creadas o revertidas)."""
+
+    def get(self, request):
+        parametros = request.query_params
+        totales = {
+            'animales': Animal.objects.count(),
+            'partos': Parto.objects.count(),
+            'crias': CriaParto.objects.count(),
+            'folios': FolioEstancia.objects.count(),
+            'operaciones': Operacion.objects.count(),
+            'mediciones': Medicion.objects.count(),
+        }
+        datos = {'totales': totales}
+        operacion = uuid_o_none(parametros.get('operation_id'))
+        if operacion is not None:
+            datos['operaciones_con_id'] = Operacion.objects.filter(operation_id=operacion).count()
+        madre = uuid_o_none(parametros.get('madre'))
+        if madre is not None:
+            datos['partos_madre'] = Parto.objects.filter(mother_id=madre).count()
+            datos['crias_madre'] = CriaParto.objects.filter(birth__mother_id=madre).count()
+        if parametros.get('folio'):
+            filas = FolioEstancia.objects.filter(
+                folio_normalizado=parametros['folio'].strip().upper(),
+            ).exclude(status='ANNULLED')
+            datos['folio_por_rancho'] = {
+                str(rancho): filas.filter(ranch_id=rancho).count()
+                for rancho in filas.values_list('ranch_id', flat=True).distinct()
+            }
+        if parametros.get('clave_canario'):
+            from .models import AltaCanario  # Solo existe con la app instalada (settings_ensayo).
+
+            filas = AltaCanario.objects.filter(clave=parametros['clave_canario'])
+            datos['canario_filas'] = filas.count()
+            datos['canario_pids'] = sorted(set(filas.values_list('pid', flat=True)))
+        return Response(datos)
+
+
+def version_de(paquete):
+    try:
+        return metadata.version(paquete)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+class ConfiguracionView(VistaEnsayo):
+    """Configuración efectiva del proceso que atiende. Sin secretos ni credenciales."""
+
+    def get(self, request):
+        nombre_app = connection.settings_dict.get('OPTIONS', {}).get('application_name', '')
+        with connection.cursor() as cursor:
+            cursor.execute('SHOW server_version')
+            version_pg = cursor.fetchone()[0]
+            cursor.execute('SHOW max_connections')
+            max_conexiones = int(cursor.fetchone()[0])
+            cursor.execute(
+                'SELECT count(*) FILTER (WHERE application_name = %s), count(*) '
+                'FROM pg_stat_activity WHERE datname = current_database()',
+                [nombre_app],
+            )
+            conexiones_app, conexiones_base = cursor.fetchone()
+            cursor.execute('SELECT current_database()')
+            base = cursor.fetchone()[0]
+        return Response({
+            'servidor': dict(servidor_info.INFO),
+            'wsgi': {
+                'server_software': request.META.get('SERVER_SOFTWARE', ''),
+                'multithread': bool(request.META.get('wsgi.multithread')),
+                'multiprocess': bool(request.META.get('wsgi.multiprocess')),
+            },
+            'pid': os.getpid(),
+            'hilo': threading.get_ident(),
+            'python': platform.python_version(),
+            'python_implementacion': platform.python_implementation(),
+            'sistema': platform.platform(),
+            'versiones': {
+                paquete: version_de(paquete)
+                for paquete in ('Django', 'djangorestframework', 'gunicorn', 'psycopg')
+            },
+            'base_datos': {
+                'motor': connection.settings_dict['ENGINE'],
+                'nombre': base,
+                'postgresql': version_pg,
+                'max_connections': max_conexiones,
+                'conn_max_age': connection.settings_dict.get('CONN_MAX_AGE'),
+                'conn_health_checks': connection.settings_dict.get('CONN_HEALTH_CHECKS'),
+                'application_name': nombre_app,
+                'conexiones_aplicacion': conexiones_app,
+                'conexiones_base_total': conexiones_base,
+            },
+        })
