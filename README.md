@@ -72,6 +72,28 @@ docker compose config --quiet
 
 Las dos pruebas de core comprueban el endpoint público de estado y el rechazo de escrituras; no necesitan DB. Un resultado ok de /api/health/ indica que el proceso responde, no que PostgreSQL o S3 estén disponibles. Las migraciones y los módulos con datos requieren PostgreSQL en ejecución.
 
+## API-002: esquema y datos sintéticos
+
+Con los servicios de Docker iniciados, los comandos de API-002 son:
+
+```powershell
+docker compose exec api python manage.py migrate
+```
+
+Aplica el esquema inicial de `accounts` y `core` en PostgreSQL.
+
+```powershell
+docker compose exec api python manage.py load_d4_parto --confirm
+```
+
+Carga el escenario sintético D4-PARTO de desarrollo de forma idempotente. El comando requiere `--confirm` y se bloquea cuando `DEBUG=False`; no debe ejecutarse en producción.
+
+```powershell
+docker compose exec api python manage.py test
+```
+
+Ejecuta la suite de 36 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, validación de horas, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
+
 ## Estructura
 
 ```text
