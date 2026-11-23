@@ -8,7 +8,7 @@ durable, atomic consumption and invalidation alongside the account write.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum, auto
 from threading import Lock
 from typing import Callable, Protocol
@@ -94,18 +94,52 @@ class RevocationCapability(Protocol):
 
 
 @dataclass(frozen=True)
-class Reauthentication:
-    """Evidence supplied by the trusted session adapter for the acting session."""
+class ActingSession:
+    """Identity of the active session resolved by a server-owned adapter.
+
+    API-006 must supply this from verified authentication and live session
+    state, or supply None if the session cannot be verified.
+    """
 
     user_id: UUID
+    session_id: UUID
+
+
+class EvidenceOrigin(Enum):
+    REAUTHENTICATION = auto()
+    REFRESH = auto()
+    UNKNOWN = auto()
+
+
+@dataclass(frozen=True)
+class Reauthentication:
+    """Server-attested evidence for the session that performed the check.
+
+    API-006 must attest provenance, time and the verified independent factor.
+    Neither this evidence nor ActingSession may be built from request fields.
+    """
+
+    user_id: UUID
+    session_id: UUID
+    origin: EvidenceOrigin
     authenticated_at: datetime
     independent_factor_verified: bool
 
-    def permits(self, user_id: UUID, now: datetime) -> bool:
+    def permits(self, acting_session: ActingSession, now: datetime) -> bool:
         return (
-            self.user_id == user_id
-            and self.independent_factor_verified
-            and timedelta(0) <= now - self.authenticated_at <= REAUTHENTICATION_TTL
+            isinstance(acting_session.session_id, UUID)
+            and isinstance(self.session_id, UUID)
+            and self.session_id == acting_session.session_id
+            and isinstance(acting_session.user_id, UUID)
+            and self.user_id == acting_session.user_id
+            and self.origin is EvidenceOrigin.REAUTHENTICATION
+            and self.independent_factor_verified is True
+            and isinstance(self.authenticated_at, datetime)
+            and self.authenticated_at.utcoffset() is not None
+            and now.utcoffset() is not None
+            and timedelta(0)
+            <= now.astimezone(timezone.utc) - self.authenticated_at.astimezone(timezone.utc)
+            <= REAUTHENTICATION_TTL
         )
 
 
@@ -215,6 +249,7 @@ class ContactChangeRequest:
 
     def evaluate(
         self, presented: ChallengeBinding, now: datetime, *,
+        acting_session: ActingSession | None = None,
         reauthentication: Reauthentication | None = None,
         verifier: ProofVerifier | None = None,
         revocation: RevocationCapability | None = None,
@@ -227,8 +262,10 @@ class ContactChangeRequest:
             or binding.purpose is not self.kind
             or binding.recovery_method is not None
             or binding.destination_id != self.new_destination_id
-            or reauthentication is None
-            or not reauthentication.permits(self.user_id, now)
+            or not isinstance(acting_session, ActingSession)
+            or acting_session.user_id != self.user_id
+            or not isinstance(reauthentication, Reauthentication)
+            or not reauthentication.permits(acting_session, now)
             or verifier is None
         ):
             return ProofResult.REJECTED

@@ -8,6 +8,7 @@ from django.test import SimpleTestCase
 from django.urls import Resolver404, resolve
 
 from .contact_security import (
+    ActingSession,
     AdapterUnavailable,
     AlternativeEvidence,
     AlternativeRecoveryPolicy,
@@ -15,6 +16,7 @@ from .contact_security import (
     ChallengeBinding,
     ChallengeState,
     ContactChangeRequest,
+    EvidenceOrigin,
     ProofResult,
     ProofVerifier,
     Purpose,
@@ -33,6 +35,14 @@ class ContactSecurityTests(SimpleTestCase):
         self.issued_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.now = self.issued_at + timedelta(minutes=1)
         self.user_id = uuid4()
+        self.acting_session = ActingSession(self.user_id, uuid4())
+        self.reauthentication = Reauthentication(
+            user_id=self.user_id,
+            session_id=self.acting_session.session_id,
+            origin=EvidenceOrigin.REAUTHENTICATION,
+            authenticated_at=self.now,
+            independent_factor_verified=True,
+        )
         self.destination_id = uuid4()
         self.binding = ChallengeBinding(
             uuid4(), self.user_id, Purpose.RECOVERY, self.destination_id, RecoveryMethod.VERIFIED_EMAIL,
@@ -190,27 +200,95 @@ class ContactSecurityTests(SimpleTestCase):
         self.assertIs(self.evaluate_recovery(), ProofResult.REJECTED)
         self.assertEqual(self.verifier.verifies.call_count, 5)
 
-    def test_contact_change_requires_recent_independent_factor_for_same_user(self):
+    def test_contact_change_requires_recent_session_bound_independent_factor(self):
         request = self.contact_change()
         for evidence in (
             None,
-            Reauthentication(self.user_id, self.now - timedelta(minutes=5, microseconds=1), True),
-            Reauthentication(self.user_id, self.now, False),
-            Reauthentication(uuid4(), self.now, True),
-            Reauthentication(self.user_id, self.now + timedelta(seconds=1), True),
+            replace(self.reauthentication, authenticated_at=self.now - timedelta(minutes=5, microseconds=1)),
+            replace(self.reauthentication, independent_factor_verified=False),
+            replace(self.reauthentication, user_id=uuid4()),
+            replace(self.reauthentication, authenticated_at=self.now + timedelta(seconds=1)),
+            replace(self.reauthentication, authenticated_at=self.now.replace(tzinfo=None)),
+            replace(self.reauthentication, origin=EvidenceOrigin.REFRESH),
+            replace(self.reauthentication, origin=EvidenceOrigin.UNKNOWN),
+            replace(self.reauthentication, origin=None),
+            replace(self.reauthentication, session_id=None),
         ):
             with self.subTest(evidence=evidence):
                 self.assertIs(
                     request.evaluate(
-                        request.challenge.binding, self.now, reauthentication=evidence,
+                        request.challenge.binding, self.now,
+                        acting_session=self.acting_session, reauthentication=evidence,
                         verifier=self.verifier, revocation=self.revocation,
                     ),
                     ProofResult.REJECTED,
                 )
         self.verifier.verifies.assert_not_called()
 
+    def test_contact_change_requires_the_acting_session_even_for_the_same_account(self):
+        request = self.contact_change()
+        for session in (
+            None,
+            replace(self.acting_session, session_id=None),
+            replace(self.acting_session, session_id=str(self.acting_session.session_id)),
+            replace(self.acting_session, session_id=uuid4()),
+            replace(self.acting_session, user_id=uuid4()),
+        ):
+            with self.subTest(session=session):
+                self.assertIs(
+                    request.evaluate(
+                        request.challenge.binding, self.now, acting_session=session,
+                        reauthentication=self.reauthentication,
+                        verifier=self.verifier, revocation=self.revocation,
+                    ),
+                    ProofResult.REJECTED,
+                )
+        self.assertIs(request.challenge.state, ChallengeState.PENDING)
+        self.assertEqual(request.challenge.attempts, 0)
+        self.verifier.verifies.assert_not_called()
+        self.revocation.can_revoke_account_sessions.assert_not_called()
+        self.assertIs(
+            request.evaluate(
+                request.challenge.binding, self.now, acting_session=self.acting_session,
+                reauthentication=self.reauthentication,
+                verifier=self.verifier, revocation=self.revocation,
+            ),
+            ProofResult.PROOF_VERIFIED,
+        )
+        self.assertIs(request.challenge.state, ChallengeState.CONSUMED)
+
+    def test_contact_change_still_enforces_binding_expiration_and_attempts(self):
+        request = self.contact_change()
+        binding = request.challenge.binding
+
+        def evaluate(candidate, now=self.now):
+            return request.evaluate(
+                candidate, now, acting_session=self.acting_session,
+                reauthentication=replace(self.reauthentication, authenticated_at=now),
+                verifier=self.verifier, revocation=self.revocation,
+            )
+
+        for wrong in (replace(binding, purpose=Purpose.CHANGE_PHONE), replace(binding, destination_id=uuid4())):
+            self.assertIs(evaluate(wrong), ProofResult.REJECTED)
+        self.assertEqual(request.challenge.attempts, 0)
+        self.verifier.verifies.assert_not_called()
+
+        self.verifier.verifies.return_value = False
+        for attempt in range(1, 6):
+            self.assertIs(evaluate(binding), ProofResult.REJECTED)
+            self.assertEqual(request.challenge.attempts, attempt)
+        self.assertIs(request.challenge.state, ChallengeState.REJECTED)
+        self.verifier.verifies.return_value = True
+        self.assertIs(evaluate(binding), ProofResult.REJECTED)
+        self.assertEqual(self.verifier.verifies.call_count, 5)
+
+        request = self.contact_change()
+        self.assertIs(evaluate(binding, self.issued_at + timedelta(minutes=10)), ProofResult.REJECTED)
+        self.assertIs(request.challenge.state, ChallengeState.EXPIRED)
+        self.assertEqual(self.verifier.verifies.call_count, 5)
+
     def test_email_and_phone_changes_check_the_pending_destination(self):
-        evidence = Reauthentication(self.user_id, self.now - timedelta(minutes=5), True)
+        evidence = replace(self.reauthentication, authenticated_at=self.now - timedelta(minutes=5))
         for kind in (Purpose.CHANGE_EMAIL, Purpose.CHANGE_PHONE):
             with self.subTest(kind=kind):
                 request = self.contact_change(kind)
@@ -222,7 +300,8 @@ class ContactSecurityTests(SimpleTestCase):
                 ):
                     self.assertIs(
                         operation.evaluate(
-                            request.challenge.binding, self.now, reauthentication=evidence,
+                            request.challenge.binding, self.now,
+                            acting_session=self.acting_session, reauthentication=evidence,
                             verifier=self.verifier, revocation=self.revocation,
                         ),
                         expected,
@@ -243,7 +322,7 @@ class ContactSecurityTests(SimpleTestCase):
                 self.assertIs(
                     request.evaluate(
                         request.challenge.binding, self.now,
-                        reauthentication=Reauthentication(self.user_id, self.now, True),
+                        acting_session=self.acting_session, reauthentication=self.reauthentication,
                         verifier=self.verifier, revocation=capability,
                     ),
                     ProofResult.REVOCATION_UNAVAILABLE,
