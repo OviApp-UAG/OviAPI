@@ -12,8 +12,9 @@ Orden de bloqueo, igual en todas las operaciones (evita interbloqueos):
 
 - Registro: origen.
 - Solicitud de desafío: origen → destino → cuenta → desafíos de la cuenta.
-- Confirmación: destino → cuentas implicadas (la propia y las que tienen ese
-  contacto verificado) → desafío.
+- Confirmación: destino → cuenta propia → desafío. Las demás cuentas que
+  tengan ese contacto verificado solo se consultan: nunca se bloquean ni se
+  modifican.
 """
 
 import hashlib
@@ -248,6 +249,8 @@ def request_challenge(*, user, channel, value, origin_hash):
 class ConfirmationResult:
     ok: bool
     challenge: DesafioVerificacion | None = None
+    # El código era correcto, pero otra cuenta conserva ese contacto verificado.
+    withheld: bool = False
 
 
 def _verified_holders(channel, contact):
@@ -276,12 +279,7 @@ def _confirm(*, user, challenge_id, code):
         return ConfirmationResult(ok=False)
 
     _advisory_lock('destino', destination_hash)
-    holder_ids = set(_verified_holders(channel, declared).values_list('pk', flat=True))
-    accounts = {
-        account.pk: account
-        for account in User.objects.select_for_update().filter(pk__in=holder_ids | {user.pk}).order_by('pk')
-    }
-    account = accounts[user.pk]
+    account = User.objects.select_for_update().get(pk=user.pk)
     _ensure_active(account)
 
     challenge = DesafioVerificacion.objects.select_for_update().get(pk=challenge_id)
@@ -302,25 +300,26 @@ def _confirm(*, user, challenge_id, code):
         challenge.save(update_fields=['attempts', 'status'])
         return ConfirmationResult(ok=False)
 
+    # Otra cuenta conserva ese contacto verificado. La confirmación ordinaria
+    # prueba la posesión, pero no reasigna el medio: la otra cuenta no se
+    # consulta más que para saber que existe y no se bloquea, modifica ni
+    # audita. El código queda gastado (un uso), la cuenta que confirma sigue
+    # sin verificar y solo ella conserva el rastro. Reasignar un contacto exige
+    # un procedimiento propio con autorización, aviso y trazabilidad (API-007).
+    # El bloqueo del destino serializa esta consulta con cualquier otra
+    # confirmación del mismo contacto.
+    if _verified_holders(channel, declared).exclude(pk=account.pk).exists():
+        challenge.status = 'WITHHELD'
+        challenge.save(update_fields=['status'])
+        _audit(
+            user=account, action=f'{channel}_VERIFICATION_WITHHELD', actor=account,
+            rule='contacto_verificado_en_otra_cuenta', before=None, after=None,
+        )
+        return ConfirmationResult(ok=False, withheld=True)
+
     challenge.status = 'VERIFIED'
     challenge.verified_at = current
     challenge.save(update_fields=['status', 'verified_at'])
-
-    # Número o correo reciclado: la cuenta anterior pierde la marca de
-    # verificado en esta misma transacción, conserva su identidad, vínculos y
-    # ranchos, y nada de ella se transfiere ni se revela a quien verifica.
-    for other in accounts.values():
-        if other.pk == account.pk or not getattr(other, verified_field):
-            continue
-        before = other.version
-        setattr(other, verified_field, False)
-        setattr(other, verified_at_field, None)
-        other.version += 1
-        other.save(update_fields=[verified_field, verified_at_field, 'version', 'updated_at'])
-        _audit(
-            user=other, action=f'{channel}_VERIFICATION_REVOKED', actor=None,
-            rule='contacto_verificado_por_otra_cuenta', before=before, after=other.version,
-        )
 
     before = account.version
     setattr(account, verified_field, True)
@@ -335,21 +334,30 @@ def _confirm(*, user, challenge_id, code):
 
 
 def confirm_challenge(*, user, challenge_id, code):
-    """Confirma un desafío. Todo rechazo usa la misma respuesta genérica.
+    """Confirma un desafío. Todo rechazo del código usa la misma respuesta genérica.
 
     Incorrecto, vencido, usado, sustituido o bloqueado producen el mismo 400
     sin decir la causa. El intento fallido se guarda antes de responder.
+
+    Con el código correcto, si otra cuenta conserva ese contacto verificado la
+    respuesta es ``409 STATE_CONFLICT`` sin detalles: no dice qué cuenta es ni
+    da datos suyos, y esa cuenta no cambia. Solo llega aquí quien demostró la
+    posesión del contacto; antes del código correcto la respuesta es la misma
+    exista o no otra cuenta.
     """
     try:
         with transaction.atomic():
             result = _confirm(user=user, challenge_id=challenge_id, code=code)
     except IntegrityError as exc:
-        # No debería ocurrir: titulares y restricción usan la misma forma
-        # canónica bajo el mismo bloqueo. Si ocurre, se revierte todo y se
-        # registra solo el nombre de la restricción, nunca el contacto.
+        # No debería ocurrir: la consulta de titulares y la restricción usan la
+        # misma forma canónica bajo el mismo bloqueo. Si ocurre, se revierte
+        # todo y se registra solo el nombre de la restricción, nunca el contacto.
         constraint = getattr(getattr(exc.__cause__, 'diag', None), 'constraint_name', None)
         logger.error('Conflicto de unicidad al verificar un contacto: %s', constraint or 'desconocida')
         raise StateConflict() from None
+    if result.withheld:
+        # Fuera del bloque atómico: el código gastado y el rastro ya se confirmaron.
+        raise StateConflict()
     if not result.ok:
         raise ValidationError({'code': [ErrorDetail('El código no es válido.', code='invalid')]})
     return result.challenge

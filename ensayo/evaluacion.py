@@ -51,6 +51,13 @@ def codigo_error(respuesta):
     return None
 
 
+def detalles_error(respuesta):
+    cuerpo = respuesta.get('cuerpo')
+    if isinstance(cuerpo, dict) and isinstance(cuerpo.get('error'), dict):
+        return cuerpo['error'].get('details')
+    return None
+
+
 def request_id_meta(respuesta):
     cuerpo = respuesta.get('cuerpo')
     if isinstance(cuerpo, dict) and isinstance(cuerpo.get('meta'), dict):
@@ -637,8 +644,12 @@ def evaluar_tope_intentos(incorrectas, correcta_despues, desafio, cuenta, campo_
     )
 
 
-def evaluar_reciclado(respuestas_por_cuenta, finales, campo_verificado, accion_revocacion, concurrencia=None):
+def evaluar_contacto_en_disputa(respuestas_por_cuenta, finales, campo_verificado, accion_verificacion,
+                                accion_retencion, concurrencia=None):
     """Dos cuentas con desafío vigente para el mismo contacto confirman a la vez.
+
+    La primera lo deja verificado y lo conserva; la confirmación ordinaria de la
+    otra no se lo quita: gasta su código y recibe un 409 genérico.
 
     ``respuestas_por_cuenta``: {cuenta: [respuestas]}; ``finales``: {cuenta: estado en base}.
     """
@@ -647,26 +658,53 @@ def evaluar_reciclado(respuestas_por_cuenta, finales, campo_verificado, accion_r
     for respuesta in todas:
         if es_5xx(respuesta) or respuesta.get('error'):
             defectos.append(f'respuesta {describir(respuesta)} (ninguna debía fallar en el servidor)')
+    aceptadas, retenidas = {}, {}
     for cuenta, lista in respuestas_por_cuenta.items():
-        aceptadas = sum(1 for r in lista if r.get('estado_http') == 200)
-        if aceptadas != 1:
-            defectos.append(f'{cuenta}: {aceptadas} confirmaciones aceptadas (se esperaba 1: su desafío era válido)')
+        aceptadas[cuenta] = sum(1 for r in lista if r.get('estado_http') == 200)
+        retenidas[cuenta] = sum(1 for r in lista if r.get('estado_http') == 409)
         for respuesta in lista:
-            if respuesta.get('estado_http') not in (200, 400):
-                defectos.append(f'{cuenta}: {describir(respuesta)} (se esperaba 200 o 400)')
+            estado = respuesta.get('estado_http')
+            if estado not in (200, 400, 409):
+                defectos.append(f'{cuenta}: {describir(respuesta)} (se esperaba 200, 400 o 409)')
+            elif estado == 409 and (codigo_error(respuesta) != 'STATE_CONFLICT' or detalles_error(respuesta)):
+                defectos.append(f'{cuenta}: {describir(respuesta)} con detalles {detalles_error(respuesta)!r} '
+                                '(se esperaba STATE_CONFLICT sin detalles)')
+    con_200 = [c for c, n in aceptadas.items() if n]
+    con_409 = [c for c, n in retenidas.items() if n]
+    if sum(aceptadas.values()) != 1:
+        defectos.append(f'{sum(aceptadas.values())} confirmaciones aceptadas {aceptadas} (se esperaba exactamente 1)')
+    if sum(retenidas.values()) != 1:
+        defectos.append(f'{sum(retenidas.values())} confirmaciones con 409 {retenidas} '
+                        '(se esperaba exactamente 1: el código de la otra cuenta se gasta una vez)')
+    if set(con_200) & set(con_409):
+        defectos.append(f'{sorted(set(con_200) & set(con_409))}: la misma cuenta recibió 200 y 409')
     verificadas = [c for c, estado in finales.items() if estado.get(campo_verificado) is True]
     if len(verificadas) != 1:
         defectos.append(f'{len(verificadas)} cuentas con el contacto verificado al final (se esperaba exactamente 1)')
-    revocaciones = sum((estado.get('auditoria') or {}).get(accion_revocacion, 0) for estado in finales.values())
-    if revocaciones != 1:
-        defectos.append(f'{revocaciones} auditorías {accion_revocacion} (se esperaba 1: la primera verificación se retira)')
+    elif verificadas != con_200:
+        defectos.append(f'verificada al final {verificadas}, pero la 200 fue de {con_200} (la primera debía conservarlo)')
+    for cuenta, estado in finales.items():
+        auditoria = estado.get('auditoria') or {}
+        es_titular = cuenta in verificadas
+        esperado = {accion_verificacion: 1 if es_titular else 0, accion_retencion: 0 if es_titular else 1}
+        observado = {accion: auditoria.get(accion, 0) for accion in esperado}
+        if observado != esperado:
+            defectos.append(f'{cuenta}: auditoría {observado} (se esperaba {esperado})')
+        ajenas = sorted(a for a in auditoria if a not in esperado and a != 'CREATE')
+        if ajenas:
+            defectos.append(f'{cuenta}: auditorías inesperadas {ajenas} (a ninguna cuenta se le retira el contacto)')
+        version_esperada = 2 if es_titular else 1
+        if estado.get('version') != version_esperada:
+            defectos.append(f"{cuenta}: version = {estado.get('version')} (se esperaba {version_esperada})")
     defectos.extend(defectos_request_id(todas))
     return Resultado(
-        clave='contacto_reciclado', nombre='Contacto reciclado: dos cuentas confirman a la vez el mismo teléfono',
+        clave='contacto_en_disputa', nombre='Mismo teléfono: dos cuentas confirman a la vez y la primera lo conserva',
         casos=['RF-01', 'Regla 2.5', 'RNF-07'], estado=PASO if not defectos else FALLO,
-        esperado=('Ninguna respuesta 5xx; cada cuenta recibe exactamente una 200; al final exactamente una cuenta '
-                  f'tiene el contacto verificado y hay 1 auditoría {accion_revocacion}'),
-        observado=(f'{resumen_estados(todas)}; verificada al final: {verificadas}; revocaciones = {revocaciones}; '
+        esperado=('Ninguna respuesta 5xx; exactamente una 200 y exactamente una 409 STATE_CONFLICT sin detalles, de '
+                  'cuentas distintas; el resto 400; al final solo la cuenta de la 200 tiene el contacto verificado '
+                  f'(versión 2, 1 auditoría {accion_verificacion}); la otra queda sin cambios, con 1 auditoría '
+                  f'{accion_retencion}'),
+        observado=(f'{resumen_estados(todas)}; 200 de {con_200}; 409 de {con_409}; verificada al final: {verificadas}; '
                    f'procesos {procesos_de(todas)}'),
         concurrencia=concurrencia or {}, defectos=defectos[:50],
     )
