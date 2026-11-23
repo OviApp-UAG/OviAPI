@@ -34,7 +34,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ErrorDetail, NotFound, PermissionDenied, Throttled, ValidationError
 
 from core.exceptions import ServiceUnavailable, StateConflict
-from core.models import Auditoria
+from core.audit import ambito_cuenta, registrar_auditoria
 
 from .contacts import canonical_contact, same_contact
 from .delivery import DeliveryUnavailable, get_delivery_backend
@@ -108,21 +108,21 @@ def _check_interval(queryset, *, interval, current):
         raise Throttled(wait=_retry_after(last + interval, current))
 
 
-def _audit(*, user, action, actor, rule, before, after):
-    Auditoria.objects.create(
-        scope=f'account:{user.public_id}',
-        resource_type='Usuario',
-        resource_id=user.public_id,
-        action=action,
-        actor_type='USER' if actor else 'SYSTEM',
+def _audit(*, user, action, actor, rule, before, after, antes=None, despues=None):
+    # API-055: la escribe el servicio único, en la transacción en curso. La regla solo
+    # identifica al actor cuando es el sistema; con un usuario real no se guarda. El
+    # instante de registro lo fija la base. ``antes``/``despues`` llevan solo indicadores e
+    # instantes, nunca el teléfono ni el correo.
+    registrar_auditoria(
+        ambito=ambito_cuenta(user),
+        recurso=user,
+        accion=action,
         actor=actor,
-        recorded_at=now(),
-        before_version=before,
-        after_version=after,
-        created_by=actor,
-        created_by_type='USER' if actor else 'SYSTEM',
-        created_by_rule=rule,
-        updated_by=actor,
+        regla_sistema=None if actor else rule,
+        version_antes=before,
+        version_despues=after,
+        antes=antes or {},
+        despues=despues or {},
     )
 
 
@@ -156,7 +156,13 @@ def register_account(*, nombre, telefono, email, password, privacy_notice_versio
         user.set_password(password)
         user.save()
         RegistroOrigen.objects.create(origin_hash=origin_hash, created_at=current)
-        _audit(user=user, action='CREATE', actor=user, rule='registro_cuenta', before=None, after=user.version)
+        _audit(
+            user=user, action='CREATE', actor=user, rule='registro_cuenta', before=None, after=user.version,
+            despues={
+                'status': user.status, 'phone_verified': user.phone_verified, 'email_verified': user.email_verified,
+                'privacy_notice_version': user.privacy_notice_version, 'privacy_accepted_at': user.privacy_accepted_at,
+            },
+        )
     return user
 
 
@@ -322,6 +328,7 @@ def _confirm(*, user, challenge_id, code):
     challenge.save(update_fields=['status', 'verified_at'])
 
     before = account.version
+    antes = {verified_field: getattr(account, verified_field), verified_at_field: getattr(account, verified_at_field)}
     setattr(account, verified_field, True)
     setattr(account, verified_at_field, current)
     account.version += 1
@@ -329,6 +336,7 @@ def _confirm(*, user, challenge_id, code):
     _audit(
         user=account, action=f'{channel}_VERIFIED', actor=account,
         rule='verificacion_contacto', before=before, after=account.version,
+        antes=antes, despues={verified_field: True, verified_at_field: current},
     )
     return ConfirmationResult(ok=True, challenge=challenge)
 

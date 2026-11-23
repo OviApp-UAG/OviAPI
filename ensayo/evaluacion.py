@@ -15,6 +15,7 @@ PASO = 'PASÓ'
 FALLO = 'FALLÓ'
 NO_EJECUTADA = 'NO EJECUTADA EN ESTE MODO'
 PENDIENTE = 'PENDIENTE'
+INFORMATIVO = 'INFORMATIVO'
 
 MODO_GTHREAD = 'gthread'
 MODO_HILOS = 'hilos'
@@ -362,6 +363,132 @@ def evaluar_campo_independiente(respuesta_obsoleta, antes, despues, respuesta_vi
                   'al reenviar con la versión vigente se aplica y conserva el cambio ganador'),
         observado=f'versión vieja → {describir(respuesta_obsoleta)}; vigente → {describir(respuesta_vigente)}',
         concurrencia=concurrencia or {}, defectos=defectos,
+    )
+
+
+# ---------------------------------------------------------------- auditoría (API-055)
+
+
+def evaluar_auditoria_version(eventos, version_inicial, valor_inicial, valor_ganador, actor_ganador, campo,
+                              concurrencia=None):
+    """Tras N ediciones simultáneas del mismo campo: un solo evento UPDATE, versión v → v+1."""
+    defectos = []
+    actualizaciones = [e for e in eventos if e.get('action') == 'UPDATE']
+    if len(actualizaciones) != 1:
+        defectos.append(f'{len(actualizaciones)} eventos UPDATE tras la carrera (se esperaba exactamente 1)')
+    if actualizaciones:
+        evento = actualizaciones[0]
+        esperado = [{'field': campo, 'before': valor_inicial, 'after': valor_ganador}]
+        if (evento.get('before_version'), evento.get('after_version')) != (version_inicial, version_inicial + 1):
+            defectos.append(f"versiones del evento {evento.get('before_version')} → {evento.get('after_version')} "
+                            f'(se esperaba {version_inicial} → {version_inicial + 1})')
+        if evento.get('changes') != esperado:
+            defectos.append(f"cambios registrados {evento.get('changes')!r} (se esperaba {esperado!r})")
+        if evento.get('actor_type') != 'USER' or evento.get('actor') != actor_ganador:
+            defectos.append(f"actor {evento.get('actor_type')}/{evento.get('actor')!r} (se esperaba la cuenta ganadora {actor_ganador!r})")
+        if evento.get('reason') != '':
+            defectos.append('la edición ordinaria guardó un motivo que nadie escribió')
+        if not evento.get('request_id') or not str(evento.get('scope', '')).startswith('ranch:'):
+            defectos.append('el evento no conserva request_id o ámbito de rancho')
+    return Resultado(
+        clave='auditoria_version', nombre='Auditoría de ediciones simultáneas del mismo campo',
+        casos=['RNF-08', 'RF-19', 'A-24'], estado=PASO if not defectos else FALLO,
+        esperado=(f'Exactamente 1 evento UPDATE con versión {version_inicial} → {version_inicial + 1}, '
+                  'el cambio del ganador, su actor, ámbito y request_id; sin motivo inventado'),
+        observado=(f'{len(actualizaciones)} evento(s) UPDATE; '
+                   + (f"versión {actualizaciones[0].get('before_version')} → {actualizaciones[0].get('after_version')}, "
+                      f"actor {actualizaciones[0].get('actor')}" if actualizaciones else 'sin eventos')),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_auditoria_parto(eventos, parto_id, operation_id, actor, motivo, concurrencia=None, *, hecho,
+                            instante_esperado):
+    """Tras los reenvíos del mismo parto: un solo evento de alta con la operación causante.
+
+    ``hecho``: fecha y hora efectivas del parto tal como quedaron en la base;
+    ``instante_esperado``: la hora enviada, como instante UTC, o None si se envió sin hora.
+    """
+    defectos = []
+    altas = [e for e in eventos if e.get('action') == 'BIRTH_CREATED']
+    if len(eventos) != 1 or len(altas) != 1:
+        defectos.append(f'{len(eventos)} eventos del parto, {len(altas)} BIRTH_CREATED (se esperaba exactamente 1)')
+    if altas:
+        evento = altas[0]
+        if evento.get('resource_id') != parto_id:
+            defectos.append('el evento no referencia al parto confirmado')
+        if (evento.get('before_version'), evento.get('after_version')) != (None, 1):
+            defectos.append(f"versiones {evento.get('before_version')} → {evento.get('after_version')} (se esperaba null → 1)")
+        if evento.get('operation_id') != operation_id:
+            defectos.append(f"operación {evento.get('operation_id')} (se esperaba {operation_id})")
+        if evento.get('actor_type') != 'USER' or evento.get('actor') != actor:
+            defectos.append(f"actor {evento.get('actor')!r} (se esperaba {actor!r})")
+        if evento.get('reason') != motivo:
+            defectos.append(f"motivo {evento.get('reason')!r} (se esperaba el escrito: {motivo!r})")
+        if not isinstance(hecho, dict):
+            defectos.append('no se pudo leer el parto para comparar su fecha y hora efectivas')
+        else:
+            for campo in ('effective_date', 'effective_time'):
+                if campo not in evento or evento[campo] != hecho.get(campo):
+                    defectos.append(f'{campo} del evento {evento.get(campo)!r} ≠ {campo} del parto {hecho.get(campo)!r}')
+            if hecho.get('effective_time') != instante_esperado:
+                defectos.append(f"hora efectiva del parto {hecho.get('effective_time')!r} (se envió {instante_esperado!r})")
+    horas = [e.get('effective_time') for e in altas]
+    return Resultado(
+        clave='auditoria_parto', nombre='Auditoría del parto reenviado en simultáneo',
+        casos=['RNF-08', 'RNF-07', 'A-06'], estado=PASO if not defectos else FALLO,
+        esperado=('Exactamente 1 evento BIRTH_CREATED, versión null → 1, con la operación, el actor y el motivo '
+                  'escritos, y la misma fecha y hora efectivas que el parto (la hora enviada, o ausente si no se envió)'),
+        observado=(f'{len(eventos)} evento(s) del parto; acciones {[e.get("action") for e in eventos]}; '
+                   f'hora efectiva del evento {horas}; del parto {(hecho or {}).get("effective_time")!r}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def informar_privilegios_auditoria(privilegios, concurrencia=None):
+    """No pasa ni falla: deja a la vista si la cuenta podría saltarse la inmutabilidad."""
+    privilegios = privilegios or {}
+    riesgos = [nombre for nombre, valor in privilegios.items() if valor]
+    return Resultado(
+        clave='auditoria_privilegios', nombre='Privilegios de la cuenta de base de datos sobre la auditoría',
+        casos=['RNF-08', 'API-055', 'OPS'], estado=INFORMATIVO,
+        esperado=('En el despliegue: ni superusuario, ni dueña de core_auditoria ni de sus funciones, y sin '
+                  'TRUNCATE (pendiente de OPS). Aquí solo se informa'),
+        observado=(f'{privilegios}; '
+                   + (f'la cuenta puede saltarse la inmutabilidad por: {", ".join(riesgos)}' if riesgos
+                      else 'la cuenta no tiene esos privilegios')),
+        concurrencia=concurrencia or {},
+    )
+
+
+INTENTOS_INMUTABLES = ('sql_update', 'sql_delete', 'orm_save', 'orm_delete', 'orm_queryset_update', 'orm_queryset_delete')
+
+
+def evaluar_auditoria_inmutable(respuesta, eventos_despues, concurrencia=None):
+    """UPDATE y DELETE directos desde el servidor fallan y la fila queda intacta."""
+    defectos = []
+    datos = datos_de(respuesta) or {}
+    if respuesta.get('estado_http') != 200:
+        defectos.append(f'la ruta de ensayo respondió {describir(respuesta)}')
+    intentos = datos.get('intentos') or {}
+    for nombre in INTENTOS_INMUTABLES:
+        intento = intentos.get(nombre) or {}
+        if intento.get('rechazado') is not True:
+            defectos.append(f'{nombre}: no se rechazó ({intento})')
+        elif nombre.startswith('sql_') and (intento.get('sqlstate') != '42501' or not intento.get('disparador')):
+            defectos.append(f'{nombre}: se rechazó, pero no por el disparador de inmutabilidad ({intento})')
+    if not datos.get('existe') or not datos.get('intacta'):
+        defectos.append(f"la fila no quedó intacta (existe={datos.get('existe')}, intacta={datos.get('intacta')})")
+    if len(eventos_despues) != 1:
+        defectos.append(f'{len(eventos_despues)} eventos del recurso después de los intentos (se esperaba 1)')
+    return Resultado(
+        clave='auditoria_inmutable', nombre='UPDATE y DELETE de auditoría lanzados desde el servidor',
+        casos=['RNF-08', 'RF-19', 'API-055'], estado=PASO if not defectos else FALLO,
+        esperado=('SQL UPDATE y DELETE rechazados por el disparador (SQLSTATE 42501); save, delete y '
+                  'update/delete del queryset rechazados por el modelo; la fila sigue idéntica'),
+        observado=(f"rechazados {sum(1 for n in INTENTOS_INMUTABLES if (intentos.get(n) or {}).get('rechazado') is True)}"
+                   f"/{len(INTENTOS_INMUTABLES)}; intacta = {datos.get('intacta')}"),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
     )
 
 

@@ -1,6 +1,6 @@
 # Verificaciones de OviAPI
 
-Qué se comprueba en cada cambio, cómo repetirlo en otro equipo y qué evidencia hay hasta hoy. Corresponde a API-004, a RNF-03 (que otra persona pueda repetirlo sin ayuda del autor), a RNF-07 (integridad e idempotencia) y a la concurrencia definida en el SRS §1.3.1. Desde API-005 el ensayo de concurrencia también ejercita las rutas reales de registro y verificación de contactos.
+Qué se comprueba en cada cambio, cómo repetirlo en otro equipo y qué evidencia hay hasta hoy. Corresponde a API-004, a RNF-03 (que otra persona pueda repetirlo sin ayuda del autor), a RNF-07 (integridad e idempotencia) y a la concurrencia definida en el SRS §1.3.1. Desde API-005 el ensayo de concurrencia también ejercita las rutas reales de registro y verificación de contactos, y desde API-055 la auditoría inmutable (RNF-08).
 
 Los comandos suponen la raíz del repositorio, las dependencias de `requirements.txt` instaladas y PostgreSQL 17 disponible con las variables `DB_*` de `.env`.
 
@@ -124,6 +124,18 @@ Comprobaciones de API-005 contra las rutas reales de `auth/`. Cada una usa cuent
 | Respuestas de `auth/` en todo el bloque | RF-01, ADR-004, DOC-002 §1.6 | Las 93 respuestas del bloque | Ninguna 5xx ni error de transporte; todas con `Cache-Control: no-store`; `X-Request-ID` = `meta.request_id` sin repetidos; todo 429 con `Retry-After` |
 | Reparto de las ráfagas de `auth/` | SRS §1.3.1 | Las 9 ráfagas | En `gthread`, cada ráfaga atendida por los 2 procesos (si no, la ráfaga no demostró nada entre procesos y falla). En `hilos`: no ejecutada en este modo |
 
+Comprobaciones de API-055 (auditoría inmutable), sobre los mismos servicios reales. La ruta de ensayo de edición versionada pasa a `update_versioned` un contexto de auditoría armado por el servidor (actor de la petición, ámbito del rancho y `request_id`), igual que lo hará una ruta del producto. Corren en ambos modos.
+
+| Comprobación | Casos | Concurrencia | Esperado |
+|---|---|---|---|
+| Auditoría del parto reenviado | RNF-08, RNF-07, A-06 | Los 20 + 20 envíos simultáneos, los 10 con otro contenido y el reenvío del parto A-06 | Exactamente 1 evento `BIRTH_CREATED` del parto, versión null → 1, con la operación, la cuenta que capturó y el motivo que escribió (sin texto automático), y la misma fecha y hora efectivas que el parto en la base: el instante enviado (`2026-11-10T18:00:00Z`), nunca una hora completada |
+| UPDATE y DELETE de auditoría desde el servidor | RNF-08, RF-19 | Secuencial, en el proceso del servidor (`POST /api/ensayo/auditoria/inmutable/`) sobre el evento anterior | `UPDATE` y `DELETE` por SQL rechazados por el disparador (SQLSTATE `42501`); `save()`, `delete()` y `update()`/`delete()` del queryset rechazados por el modelo; la fila completa idéntica y sigue habiendo 1 evento. Cada intento corre en su propia transacción y se confirmaría si la base lo aceptara |
+| Auditoría de ediciones simultáneas del mismo campo | RNF-08, RF-19, A-24 | Las 8 ediciones simultáneas de A-24 | Exactamente 1 evento `UPDATE` con versión 1 → 2, el cambio `observations` del ganador, su cuenta, el ámbito del rancho y el `request_id`; sin motivo inventado |
+
+Además, una fila **INFORMATIVA** (no pasa ni falla): «Privilegios de la cuenta de base de datos sobre la auditoría» registra si la cuenta del ensayo es superusuario, dueña de `core_auditoria` o de sus funciones, o tiene `TRUNCATE`. Con cualquiera de ellos la inmutabilidad se puede saltar (ver README, «API-055», «Lo que no impide»); en desarrollo y en CI hoy es así, y corregirlo es tarea de OPS.
+
+La lectura de la auditoría en el ensayo usa su ruta propia (`/api/ensayo/conteos/?auditoria_recurso=<uuid>`): las rutas del producto `R/audit-events/` y `A/history/` no existen (ver «Casos pendientes»).
+
 El segundo desafío del teléfono en disputa debe esperar el intervalo de 60 s por destino; para no alargar la corrida, el primero se pide al empezar el ensayo y el conductor solo espera lo que falte. Los códigos los genera el servicio real; el conductor los lee del buzón de ensayo (ver abajo).
 
 ### Cómo se sabe que el ensayo detecta fallos
@@ -142,6 +154,58 @@ Para las comprobaciones de API-005 no hay canario permanente: se probó su capac
 | Bloqueo consultivo del origen en `register_account` y bloqueo consultivo del destino en `request_challenge` | Código 1. Registro por origen: 8 HTTP 201 y 4 HTTP 429, 8 cuentas en base (se esperaban 5). Registro IPv6 /64: igual, 8 de 5. Límite por destino: 4 HTTP 202 y 4 códigos entregados al mismo destino (se esperaba 1). Las demás pasaron |
 | Bloqueo consultivo del destino en `_confirm` (repetido el 2026-11-23 con la política de conservar el contacto) | Código 1. Mismo teléfono en disputa: 1 HTTP 200 y **2** `409 STATE_CONFLICT` de la otra cuenta (se esperaba 1). Sin el bloqueo las dos confirmaciones consultan a los titulares antes de que la otra confirme; la segunda choca con `uniq_verified_phone` (409, se revierte y su código sigue vigente) y su siguiente intento vuelve a recibir 409. La primera cuenta conservó el contacto: la restricción de la base lo sostiene. Las demás pasaron |
 | Solo el `select_for_update` del desafío en `_confirm` (probado el 2026-11-21 con la política anterior; no se repitió) | **Código 0: no se detecta.** Con un mismo desafío, todas las confirmaciones bloquean antes la fila de la cuenta dueña y el bloqueo del destino, así que el bloqueo del desafío es redundante hoy. Si alguna vez se quitan los otros dos, ese bloqueo pasa a ser el único y el ensayo debería repetirse |
+
+Para API-055 se hizo lo mismo el 2026-11-21, en una copia del árbol (el repositorio no se modificó), en Windows con PostgreSQL 17 local. Cada fila quita un control y anota qué detectó; con el control en su lugar todo pasa.
+
+| Control quitado | `core/test_audit.py` (y `ensayo/tests.py` donde se indica) |
+|---|---|
+| Disparador que rechaza `UPDATE`/`DELETE` | Código 1: 9 fallas y 1 error (SQL directo, disparadores instalados, rastro de corrección, permiso y anulación, migración); `ensayo/tests.py`: falla la ruta de inmutabilidad |
+| Disparador que fija `recorded_at` | Código 1: 2 fallas (`recorded_at` y disparadores instalados) |
+| Las 11 restricciones `CHECK` de la tabla | Código 1: 20 fallas y 1 error, al menos una por cada restricción (actor, metadatos, versiones, acción, ámbito, tipo, motivo, lista de cambios, versión fija, compensación) |
+| Índice único por operación | Código 1: 1 falla |
+| Bloqueo de `update()` del queryset | Código 1: 4 errores |
+| Bloqueo de `save()` sobre un registro existente | Código 1: 3 errores |
+| Criterio de campo sensible | Código 1: 33 fallas (criterio y secretos presentes en lo guardado) |
+| Sustitución de binarios por tamaño y huella | Código 1: 1 falla |
+| `set_rollback` cuando la auditoría falla | Código 1: 1 falla (el hecho quedaba confirmado sin rastro) |
+| Exigir transacción | Código 1: 1 falla |
+| Un evento por operación en el servicio | Código 1: 1 error (la base lo rechaza con `IntegrityError`) |
+| Acciones que exigen motivo | Código 1: 1 falla y 2 errores |
+| Escritura de la auditoría en `update_versioned` | Código 1: 1 falla y 4 errores (incluida la concurrencia con hilos) |
+| Paso de datos de la migración | Código 1: 4 errores (la migración no puede crear las restricciones sobre filas previas) |
+| Auditoría no registrada en el administrador | Código 1: 1 falla |
+| Motivo automático «Registro de parto» restaurado | Código 1: 1 falla en `core/test_audit.py`. `ensayo/tests.py` no lo detecta porque su parto sí trae motivo |
+
+Y en el ensayo de concurrencia en modo `hilos`, con tres controles quitados a la vez (disparador de inmutabilidad, escritura de auditoría en `update_versioned` y el motivo escrito del parto): código 1, exactamente con las 3 comprobaciones de API-055 en FALLÓ («UPDATE y DELETE… rechazados 0/6; intacta = False», «0 eventos UPDATE» y el motivo del parto); las otras 21 pasaron.
+
+Tras la revisión independiente de API-055 se repitió con los controles nuevos (2026-11-21, misma forma: copia del árbol, Windows, PostgreSQL 17, `manage.py test core.test_audit`). Los 22 casos terminaron con código 1:
+
+| Control quitado | Lo detectó |
+|---|---|
+| Redacción de llaves sensibles anidadas | Secretos anidados (1 error: la `CHECK` de secretos de la base también lo rechaza) |
+| Huella HMAC (sustituida por SHA-256 simple) | Huella con clave del servidor (1) |
+| `ENABLE ALWAYS` del disparador de inmutabilidad | Modo réplica (1) |
+| Disparador de inmutabilidad y su `ENABLE ALWAYS` | 12 fallas y 1 error (SQL directo y upsert, réplica, rastro de corrección, permiso, resolución y anulación, migración) |
+| Recorte del motivo en el paso de datos de la migración | Migración con filas previas (y, en cascada, las pruebas transaccionales siguientes) |
+| `CHECK` del motivo con `[[:space:]]` (sustituida por solo espacio) | Motivo con tabulador, retorno y tabulador vertical (3) |
+| Comparación de contenido en la idempotencia | 4 subpruebas (otro actor, otras versiones, otros cambios, otro motivo) |
+| `ON CONFLICT DO NOTHING` | Idempotencia y reintento simultáneo con dos conexiones (2 errores) |
+| Coherencia de compensación (servicio y disparador) | 1 falla y 4 errores |
+| Compensación a lo sumo una vez (servicio e índice) | 3 |
+| Ámbito desde un registro que existe | 2 |
+| Versiones obligatorias en acciones de cambio | 1 error por acción de cambio y por caso |
+| Tope total de `changes` | 1 |
+| Cálculo de cambios dentro del bloque protegido | 3 |
+| Bloqueo de `create`, `save` y `save_base` del ORM | 5 vías |
+| `base_manager_name` | 2 vías |
+| `CHECK` de forma, secretos y tamaño de `changes` | 6 subpruebas y la migración |
+| Indicadores en los eventos de cuenta | 1 |
+| Auditoría de folio, medición e identificador | 1 falla y 3 errores |
+| `set_rollback` | 7 subpruebas |
+| Criterio de campo sensible | Criterio, secretos y anidados |
+| Paso de datos de la migración completo | Migración |
+
+La prueba que fija el límite del `atomic()` interno no tiene control que quitar: documenta un comportamiento de Django.
 
 ### Evidencia que genera
 
@@ -177,17 +241,31 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | A-01 completo: registro, verificación e invitación a un rancho | No existen inicio de sesión ni invitaciones |
 | Límites por hora y por día agotados con el paso real del tiempo | Los 5 envíos por hora por cuenta y los 5/10 por destino exigen esperar 60 s entre envíos; el ensayo solo agota de golpe el registro por origen y los 5 desafíos por origen. Fronteras de las ventanas, vigencia de 10 minutos y valores exactos de `Retry-After` se prueban en `accounts/tests.py` con reloj controlado |
 | Origen detrás de los proxies reales del despliegue | El ensayo fija `TRUSTED_PROXY_COUNT=1` y escribe `X-Forwarded-For` desde el conductor; la topología de proxies aún no existe (OPS) |
+| Consulta de auditoría por `R/audit-events/` y `A/history/` (API-055) | Exigen sesión (API-006) y permisos por ámbito y por campo (API-009); no se implementaron |
+| Rastro de permisos, resoluciones y anulaciones por HTTP (A-13, A-14, A-26) | No existen sus servicios ni rutas (otros issues). El rastro de cada acto se prueba en `core/test_audit.py` contra PostgreSQL con los modelos reales, no bajo el servidor |
+| `TRUNCATE` de la auditoría con la cuenta de la aplicación | No hay disparador de `TRUNCATE` (lo usan `TransactionTestCase` y `manage.py flush`). Que la cuenta de base de datos del despliegue no sea dueña de la tabla ni tenga `TRUNCATE` es tarea de OPS |
+| Mantenimiento excepcional y disociación de la auditoría (REGLAS 7.1) | No hay vía para saltarse los disparadores; requerirá un procedimiento propio con su rastro |
+| Roles de base de datos separados (migración y ejecución) | El rol de ejecución no debe ser superusuario, ni dueño de `core_auditoria` ni de sus funciones, ni tener `TRUNCATE` sobre tablas que la referencien o que ella referencie. Tarea de OPS; el ensayo lo informa |
+| Hecho y auditoría en bloques atómicos distintos | `set_rollback` solo alcanza el bloque en curso: si alguien aísla la auditoría en un `atomic()` interno y captura el error, el hecho se confirma sin rastro. Regla de uso fijada con una prueba, no garantía técnica |
 
 ## Defectos encontrados en otros componentes
 
 El ensayo y su preparación destaparon estos puntos en código que no es de API-004. Salvo el punto 6, no se corrigieron aquí; se registran para sus responsables.
 
 1. **Un parto rechazado no deja acuse durable** (API-002, `core/services.py`, `create_birth_atomic`). El registro de la operación se crea dentro de la misma transacción que el parto, así que un rechazo de negocio lo revierte también. ADR-005 pide conservar el resultado conocido, incluido el rechazo.
-2. **Una edición versionada no actualiza `updated_at` ni `updated_by`** (API-003, `core/versioning.py`, `update_versioned`): guarda solo los campos cambiados y `version`.
+2. **Una edición versionada no actualiza `updated_at` ni `updated_by`** (API-003, `core/versioning.py`, `update_versioned`): guarda solo los campos cambiados y `version`. Desde API-055, cuando recibe contexto de auditoría sí los actualiza; sin contexto sigue igual.
 3. **Código de error fuera del catálogo** (API-002, `core/services.py`): usaba `IDENTIFIER_CONFLICT`, que no está en `core/exceptions.py` (corregido en `testing` con el PR #68: ahora `ALREADY_EXISTS`); además los errores de dominio del parto no tienen traducción a HTTP en `core`.
 4. **El contenedor no arranca con el perfil del SRS** (OPS-002): el `Dockerfile` lanza Gunicorn con `--workers 2` y la clase `sync` por omisión, sin `--worker-class gthread` ni `--threads 2`, y `compose.yaml` lo sustituye por `runserver`.
 5. **`settings.py` no define tiempo límite de conexión a la base**: con el puerto cerrado, la conexión esperó más de 60 segundos en Windows. `tools/verificar.py` usa un límite propio para su sonda.
 6. **El anidamiento excesivo de JSON dependía de la versión de Python** (API-005, `accounts/parsers.py`, `SafeJSONParser`). Solo se rechazaba cuando la biblioteca `json` lanzaba `RecursionError`: Python 3.13 lo hace con 5000 niveles, pero Python 3.12, el del proyecto, los interpreta, y un cuerpo así recibía `400 VALIDATION_ERROR` en lugar del `400 INVALID_REQUEST` documentado (4 fallas en Docker; en Windows con 3.13 pasaba). **Corregido** en esta tarea con un límite explícito de 32 niveles (`MAX_JSON_DEPTH`) y la prueba `HardeningTests.test_nesting_limit_does_not_depend_on_python_version`, que falla sin el límite también en 3.13.
+
+Puntos encontrados durante API-055 en código que no es de esa tarea. No se corrigieron; se registran para sus responsables:
+
+7. **`created_by_type` queda en `SYSTEM` con un autor humano** (API-002, `core/services.py`, `create_folio_for_stay`, `create_measurement` y `create_identifier`, líneas 492, 510 y 549): fijan `created_by` pero no `created_by_type`, cuyo valor por omisión en `BaseRegistro` es `SYSTEM`. Lo mismo hace la base sintética del ensayo con ranchos y estancias. Solo la tabla de auditoría tiene una restricción de coherencia (ver README, «API-055»). **Corregido en `testing` con el PR #68** para los tres servicios; la base sintética del ensayo sigue igual.
+8. **Regla de sistema en filas de usuario** (API-002, `core/services.py`, `create_birth_atomic`, líneas 334–445): guarda `created_by_rule="create_birth_atomic"` en filas con `created_by_type="USER"`. DOC-003 §1.7 reserva la regla para el actor de sistema. En la auditoría ya no ocurre.
+9. **Fecha efectiva del parto sin tipar** (API-002, `core/services.py`, `create_birth_atomic`): tras validar la fecha, `effective_date` se reasigna con el texto original del cuerpo. La hora (`effective_time`) también llegaba sin validar; **corregido en `testing` con el PR #68**, que la valida como hora con zona y la combina con la fecha. Desde entonces la auditoría del parto copia ese mismo instante (revisión del PR #71).
+10. **Motivo de revocación y de folio más cortos que el contrato** (API-002, `core/models.py`, líneas 114 y 252): `Vinculo.revocation_reason` y `FolioEstancia.motivo` admiten 500 caracteres; el tipo Motivo de CONTRATOS_API §1.6.2 admite hasta 1,000. **Corregido en `testing` con el PR #68** (1,000 caracteres, editando `core/0001`).
+11. **Borrado en cascada de las crías de un parto** (API-002, `core/models.py`, línea 400): `CriaParto.birth` usa `CASCADE`. Ninguna ruta borra partos, pero REGLAS 7.1 descarta borrar hechos guardados; `PROTECT` sería coherente con el resto del esquema. **Corregido en `testing` con el PR #68** (`PROTECT`).
 
 ## Registro de evidencia
 
@@ -204,11 +282,22 @@ El ensayo y su preparación destaparon estos puntos en código que no es de API-
 | 2026-11-21 01:55 | La misma, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 192 ejecutadas, 0 omitidas. Ensayo en modo `hilos`: 21 pasan, 3 no ejecutadas en este modo (reparto, canario de candado y reparto de `auth/`), 14 pendientes; canario de variable global: 26 mezclas en 48 peticiones; las 9 comprobaciones de API-005 con los mismos conteos que en `gthread`, en un solo proceso. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261121-015510.md) |
 | 2026-11-21 01:41 | `1e2a079` más API-005 y su incorporación al ensayo, antes de la corrección de `accounts/parsers.py` | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0; pruebas: 191 ejecutadas, 0 omitidas; ensayo: 21 pasan, 3 no ejecutadas en este modo, 14 pendientes. En Python 3.13 la falla de anidamiento no aparece |
 | 2026-11-21 01:30–01:36 | Copias del árbol con controles de `accounts/services.py` quitados a propósito (el repositorio no se tocó) | Docker, igual que arriba | `python tools/ensayo_concurrencia.py --servidor gthread` | Ver la tabla de «Cómo se sabe que el ensayo detecta fallos»: código 1, código 1 y código 0 (este último, sin detección) |
+| 2026-11-21 03:37 | `5a870dc` más API-055 sin commit, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero (con `core.0003_auditoria_inmutable`) y revertidas a cero. Pruebas: 243 ejecutadas, 0 omitidas. Ensayo en modo `hilos`: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes; canario de variable global: 24 mezclas en 48 peticiones. API-055: 1 evento `BIRTH_CREATED` tras 41 envíos del parto; 6/6 intentos de modificar o borrar rechazados y fila intacta; 1 evento `UPDATE` 1 → 2 tras 8 ediciones simultáneas (1×200, 7×409). [Evidencia](evidencia/ensayo_concurrencia_hilos_20261121-033618.md) |
+| 2026-11-21 03:41 | La misma, desde una copia limpia sin `.env` ni metadatos de git (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Pasos 1–4b pasan. Pruebas: 240 ejecutadas, 3 omitidas (las que consultan git). Ensayo en modo `gthread`: 27 pasan, 17 pendientes; reparto 2 procesos × 2 hilos y las 9 ráfagas de `auth/` en los 2 procesos; máximo 4 conexiones durante la carga y 1 después; canarios: 14 mezclas en 48 peticiones y una clave duplicada desde procesos distintos. API-055: las 3 comprobaciones pasan con los mismos números que en `hilos` |
+| 2026-11-21 03:43 | La misma copia, segunda corrida seguida | Igual | Igual | Código 0, con los mismos números salvo el canario de variable global (16 mezclas en 48 peticiones) y la cuenta ganadora de la edición simultánea. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261121-034345.md) |
+| 2026-11-21 03:20–03:55 | Copias del árbol con controles de API-055 quitados a propósito (el repositorio no se tocó) | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `manage.py test core.test_audit` (y `ensayo`) y `tools/ensayo_concurrencia.py --servidor hilos` | Ver la tabla de API-055 en «Cómo se sabe que el ensayo detecta fallos»: código 1 en los 16 casos y en el ensayo |
+| 2026-11-21 04:31 | `5a870dc` más API-055 con las correcciones de la revisión independiente, sin commit, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 256 ejecutadas, 0 omitidas. Ensayo en modo `hilos`: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes y 1 informativa (la cuenta es superusuario, dueña de la tabla y de las funciones, y tiene `TRUNCATE`); canario de variable global: 23 mezclas en 48 peticiones. API-055: 1 evento `BIRTH_CREATED`; 6/6 intentos de modificar o borrar rechazados y fila intacta; 1 evento `UPDATE` 1 → 2. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261121-043139.md) |
+| 2026-11-21 04:31 | La misma, desde una copia limpia sin `.env` ni metadatos de git (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Pasos 1–4b pasan. Pruebas: 253 ejecutadas, 3 omitidas (las que consultan git). Ensayo en modo `gthread`: 27 pasan, 17 pendientes, 1 informativa (mismos privilegios); reparto 2 procesos × 2 hilos; máximo 4 conexiones durante la carga y 1 después; canarios: 20 mezclas en 48 peticiones y una clave duplicada desde procesos distintos. API-055: las 3 comprobaciones pasan |
+| 2026-11-21 04:33 | La misma copia, segunda corrida seguida | Igual | Igual | Código 0, con los mismos números salvo el canario de variable global (15 mezclas en 48 peticiones). [Evidencia](evidencia/ensayo_concurrencia_gthread_20261121-043331.md) |
+| 2026-11-21 04:05–04:20 | Copias del árbol con los controles nuevos de la revisión quitados a propósito (el repositorio no se tocó) | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `manage.py test core.test_audit` | Código 1 en los 22 casos; ver la segunda tabla de API-055 en «Cómo se sabe que el ensayo detecta fallos» |
 | 2026-11-21 | `266d947` (PR #69, API-004), `5a870dc` (PR #70, API-005) y `dff9509` (PR #71, API-055) | Ubuntu, Python 3.12 (GitHub Actions) | `python tools/verificar.py --concurrencia gthread`, flujo `Verificaciones` | Las tres corridas terminaron bien (1 min 2 s, 2 min 36 s y 2 min 39 s). Solo se vio el resultado en la lista de corridas; no se revisó el artefacto de evidencia |
 | 2026-11-23 01:24 | `211ecc7` (merge de `testing` en la rama de API-005) más la corrección de la revisión del PR #70, sin commit | Windows 11, Python 3.13.7, PostgreSQL 17.12; y Docker con Python 3.12.16 y `postgres:17` | `python tools/verificar.py --concurrencia hilos` y `--concurrencia gthread` | **Código 1 en los dos.** Pruebas: pasan. Ensayo: las 5 comprobaciones que registran partos recibieron `400 VALIDATION_ERROR`. Causa: `testing` trae desde el PR #68 la validación de `effective_time` como hora con zona (`HH:MM:SSZ`) y el ensayo de API-004 enviaba fecha y hora completas. Las dos piezas se integraron por separado, así que el ensayo falla en `testing` y en todo PR que parta de ahí |
 | 2026-11-23 01:27 | La misma, con `tools/ensayo_concurrencia.py` enviando `18:00:00Z`; copia limpia sin `.env` (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Migraciones: sin generar, desde cero y revertidas a cero (incluye `accounts/0006`). Pruebas: 205 ejecutadas, 3 omitidas (las que consultan git). Ensayo: 24 pasan, 14 pendientes; 2 procesos × 2 hilos y las 9 ráfagas de `auth/` atendidas por los 2 procesos. Mismo teléfono en disputa: 1×200, 1×409 `STATE_CONFLICT` y 6×400; solo la cuenta de la 200 quedó verificada. 93 respuestas de `auth/` sin 5xx. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261123-012755.md) |
 | 2026-11-23 01:28 | La misma, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Pruebas: 208 ejecutadas, 0 omitidas. Ensayo: 21 pasan, 3 no ejecutadas en este modo, 14 pendientes. Mismo teléfono en disputa: 1×200, 1×409 y 6×400. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261123-012846.md) |
 | 2026-11-23 01:35 | Copia de la anterior con el bloqueo consultivo del destino quitado de `_confirm` (el repositorio no se tocó) | Docker, igual que arriba | `python tools/ensayo_concurrencia.py --servidor gthread` | Código 1: ver la tabla de «Cómo se sabe que el ensayo detecta fallos» |
+| 2026-11-23 01:43 | Merge de la rama de API-005 corregida (`0665563`, que ya trae `testing`) en la de API-055, más el ajuste de la revisión del PR #71 (hora efectiva del parto en la bitácora), sin commit; copia limpia sin `.env` (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 272 ejecutadas, 3 omitidas (las que consultan git). Ensayo: 27 pasan, 17 pendientes, 1 informativa; 2 procesos × 2 hilos. Auditoría del parto reenviado: 1 evento `BIRTH_CREATED` con hora efectiva `2026-11-10T18:00:00Z`, la misma que el parto en la base. Mismo teléfono en disputa: 1×200, 1×409 y 6×400. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261123-014301.md) |
+| 2026-11-23 01:43 | La misma, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Pruebas: 275 ejecutadas, 0 omitidas. Ensayo: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261123-014356.md) |
+| 2026-11-23 01:50 | La misma, quitando a propósito `hora_efectiva=birth.effective_time` de `create_birth_atomic` (se restauró enseguida) | Windows 11, igual | `manage.py test core.test_audit.PartoYAltasAuditadasTests` | Código 1: falla `test_hora_efectiva_conocida_es_el_mismo_instante_en_el_parto_y_en_la_bitacora`; las otras 5 pasan |
 
 Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin commit; la evidencia del ensayo ya lo incluye.
 
@@ -222,3 +311,4 @@ Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin co
 - La detección de las comprobaciones de API-005 se demostró rompiendo controles a mano (tabla en «Cómo se sabe que el ensayo detecta fallos»), no con un canario permanente. Quitar solo el `select_for_update` del desafío no se detecta, porque otros dos bloqueos lo cubren.
 - La imagen Docker se construyó y se revisó a mano una vez; la prueba automática de `.dockerignore` interpreta sus reglas, no construye la imagen.
 - No mide capacidad: memoria, CPU y latencias bajo carga corresponden a OPS-010.
+- API-055: la inmutabilidad se comprobó con la cuenta de base de datos de desarrollo y de CI, que es dueña de las tablas; con ella `TRUNCATE` y desactivar disparadores siguen siendo posibles. El rastro de permisos, resoluciones y anulaciones se probó con los modelos y el servicio, no por rutas del producto, que no existen.

@@ -6,6 +6,7 @@ errores de dominio a HTTP es propia del ensayo porque el producto aún no expone
 No se crean hilos propios: los hilos son los del servidor (Gunicorn gthread o el de ensayo).
 """
 
+import datetime
 import logging
 import os
 import platform
@@ -16,15 +17,18 @@ from importlib import metadata
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import connection
+from django.db import DatabaseError, connection, transaction
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.audit import ContextoAuditoria, ambito_rancho
 from core.exceptions import ERRORS, error_payload
-from core.models import Animal, Auditoria, CriaParto, FolioEstancia, Medicion, Operacion, Parto, Ranch, Vinculo
+from core.models import (
+    Animal, Auditoria, AuditoriaInmutable, CriaParto, FolioEstancia, Medicion, Operacion, Parto, Ranch, Vinculo,
+)
 from core.responses import request_id_for
 from core.services import BirthDomainError, create_birth_atomic
 from core.versioning import BaseVersionField, update_versioned
@@ -223,8 +227,115 @@ class AnimalView(VistaEnsayo):
         serializer.is_valid(raise_exception=True)
         cambios = dict(serializer.validated_data)
         base_version = cambios.pop('base_version')
-        animal = update_versioned(self.animales(request), pk, base_version=base_version, changes=cambios)
+        rancho_id = rancho_de(request.user)
+        if rancho_id is None:
+            return respuesta_error(request, 404, 'NOT_FOUND')
+        # API-055: actor, ámbito y request_id los fija el servidor; nunca el cuerpo.
+        contexto = ContextoAuditoria(
+            ambito=ambito_rancho(rancho_id), actor=request.user, accion='UPDATE',
+            request_id=request_id_for(request),
+        )
+        animal = update_versioned(
+            self.animales(request), pk, base_version=base_version, changes=cambios, auditoria=contexto,
+        )
         return Response(animal_a_dict(animal))
+
+
+def instante_utc(valor):
+    """Instante en UTC con sufijo Z, o None si no se conoce."""
+    if valor is None:
+        return None
+    return valor.astimezone(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def evento_a_dict(evento):
+    return {
+        'id': str(evento.pk),
+        'scope': evento.scope,
+        'resource_type': evento.resource_type,
+        'resource_id': str(evento.resource_id),
+        'action': evento.action,
+        'actor_type': evento.actor_type,
+        'actor': evento.actor.username if evento.actor_id else None,
+        'system_rule': evento.system_rule,
+        'before_version': evento.before_version,
+        'after_version': evento.after_version,
+        'changes': evento.changes,
+        'reason': evento.reason,
+        'effective_date': evento.effective_date.isoformat() if evento.effective_date else None,
+        'effective_time': instante_utc(evento.effective_time),
+        'operation_id': str(evento.operation.operation_id) if evento.operation_id else None,
+        'request_id': str(evento.request_id) if evento.request_id else None,
+        'compensates': str(evento.compensates_id) if evento.compensates_id else None,
+    }
+
+
+def fila_cruda(evento_id):
+    """La fila completa tal como está en la base, para comparar antes y después."""
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT row_to_json(a)::text FROM core_auditoria AS a WHERE a.id = %s', [evento_id])
+        fila = cursor.fetchone()
+    return fila[0] if fila else None
+
+
+class AuditoriaInmutableView(VistaEnsayo):
+    """Intenta modificar y borrar un evento de auditoría desde el servidor (API-055).
+
+    Cada intento corre en su propia transacción y, si la base lo aceptara, se confirmaría:
+    así una protección ausente deja la fila cambiada y el conductor lo detecta. Se intenta
+    por SQL directo (UPDATE y DELETE) y por el ORM (save, delete y update del queryset).
+    """
+
+    def post(self, request):
+        evento_id = uuid_o_none((request.data or {}).get('evento') if isinstance(request.data, dict) else None)
+        rancho_id = rancho_de(request.user)
+        evento = Auditoria.objects.filter(pk=evento_id).first() if evento_id else None
+        if evento is None or rancho_id is None or evento.scope != ambito_rancho(rancho_id).scope:
+            return respuesta_error(request, 404, 'NOT_FOUND')
+        antes = fila_cruda(evento.pk)
+        intentos = {}
+        sql = {
+            'sql_update': ('UPDATE core_auditoria SET reason = %s, after_version = after_version + 1 WHERE id = %s',
+                           ['Texto reescrito por el ensayo', evento.pk]),
+            'sql_delete': ('DELETE FROM core_auditoria WHERE id = %s', [evento.pk]),
+        }
+        for nombre, (sentencia, parametros) in sql.items():
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute(sentencia, parametros)
+                        filas = cursor.rowcount
+                intentos[nombre] = {'rechazado': False, 'filas': filas}
+            except DatabaseError as exc:
+                intentos[nombre] = {
+                    'rechazado': True,
+                    'sqlstate': getattr(exc.__cause__, 'sqlstate', None),
+                    'disparador': 'core_auditoria_inmutable' in str(exc),
+                }
+        orm = {
+            'orm_save': lambda e: (setattr(e, 'reason', 'Texto reescrito por el ensayo'), e.save()),
+            'orm_delete': lambda e: e.delete(),
+            'orm_queryset_update': lambda e: Auditoria.objects.filter(pk=e.pk).update(reason='x'),
+            'orm_queryset_delete': lambda e: Auditoria.objects.filter(pk=e.pk).delete(),
+        }
+        for nombre, accion in orm.items():
+            copia = Auditoria.objects.filter(pk=evento.pk).first()
+            if copia is None:
+                intentos[nombre] = {'rechazado': None, 'nota': 'la fila ya no existe'}
+                continue
+            try:
+                with transaction.atomic():
+                    accion(copia)
+                intentos[nombre] = {'rechazado': False}
+            except AuditoriaInmutable:
+                intentos[nombre] = {'rechazado': True, 'error': 'AuditoriaInmutable'}
+            except DatabaseError as exc:
+                intentos[nombre] = {'rechazado': True, 'sqlstate': getattr(exc.__cause__, 'sqlstate', None)}
+        despues = fila_cruda(evento.pk)
+        return Response({
+            'evento': str(evento.pk), 'intentos': intentos,
+            'existe': despues is not None, 'intacta': despues is not None and despues == antes,
+        })
 
 
 class ConteosView(VistaEnsayo):
@@ -256,6 +367,17 @@ class ConteosView(VistaEnsayo):
                 str(rancho): filas.filter(ranch_id=rancho).count()
                 for rancho in filas.values_list('ranch_id', flat=True).distinct()
             }
+        recurso = uuid_o_none(parametros.get('auditoria_recurso'))
+        if recurso is not None:
+            eventos = Auditoria.objects.filter(resource_id=recurso).select_related('actor', 'operation')
+            datos['auditoria'] = [evento_a_dict(e) for e in eventos.order_by('recorded_at', 'id')]
+            # El hecho tal como quedó en la base, para compararlo con su evento.
+            parto = Parto.objects.filter(pk=recurso).values('effective_date', 'effective_time').first()
+            if parto is not None:
+                datos['parto'] = {
+                    'effective_date': parto['effective_date'].isoformat(),
+                    'effective_time': instante_utc(parto['effective_time']),
+                }
         if parametros.get('clave_canario'):
             from .models import AltaCanario  # Solo existe con la app instalada (settings_ensayo).
 
@@ -337,6 +459,16 @@ class ConfiguracionView(VistaEnsayo):
             conexiones_app, conexiones_base = cursor.fetchone()
             cursor.execute('SELECT current_database()')
             base = cursor.fetchone()[0]
+            # API-055: privilegios de la cuenta sobre la auditoría, solo para informar.
+            cursor.execute(
+                "SELECT r.rolsuper, pg_get_userbyid(c.relowner) = current_user, "
+                "has_table_privilege(current_user, 'core_auditoria', 'TRUNCATE'), "
+                "(SELECT bool_or(pg_get_userbyid(p.proowner) = current_user) FROM pg_proc AS p "
+                " WHERE p.proname IN ('core_auditoria_inmutable', 'core_auditoria_alta')) "
+                "FROM pg_roles AS r, pg_class AS c "
+                "WHERE r.rolname = current_user AND c.oid = 'core_auditoria'::regclass"
+            )
+            superusuario, duena_tabla, puede_truncate, duena_funcion = cursor.fetchone()
         return Response({
             'servidor': dict(servidor_info.INFO),
             'wsgi': {
@@ -371,6 +503,10 @@ class ConfiguracionView(VistaEnsayo):
                 'conn_max_age': connection.settings_dict.get('CONN_MAX_AGE'),
                 'conn_health_checks': connection.settings_dict.get('CONN_HEALTH_CHECKS'),
                 'application_name': nombre_app,
+                'auditoria_privilegios': {
+                    'superusuario': superusuario, 'duena_de_la_tabla': duena_tabla,
+                    'truncate': puede_truncate, 'duena_de_las_funciones': bool(duena_funcion),
+                },
                 'conexiones_aplicacion': conexiones_app,
                 'conexiones_base_total': conexiones_base,
             },

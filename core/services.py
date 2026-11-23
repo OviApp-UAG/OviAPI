@@ -13,9 +13,9 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 
+from .audit import MotivoInvalido, ambito_rancho, registrar_auditoria
 from .models import (
     Animal,
-    Auditoria,
     CriaParto,
     EstanciaAnimal,
     FolioEstancia,
@@ -476,27 +476,56 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             operation.status = "CONFIRMED"
             operation.save(update_fields=["resource_id", "resource_version", "status", "updated_at"])
 
-            Auditoria.objects.create(
-                scope=f"ranch:{ranch.id}",
-                resource_type="Parto",
-                resource_id=birth.id,
-                action="BIRTH_CREATED",
-                actor_type="USER",
+            # API-055: el servicio único escribe el evento en esta misma transacción. Un alta
+            # factual no lleva motivo inventado: solo el que haya escrito la persona. La hora
+            # efectiva es el mismo instante con zona que quedó en el parto, ya validado por
+            # _validate_birth_payload; si no se conoce, también queda ausente en la bitácora.
+            registrar_auditoria(
+                ambito=ambito_rancho(ranch),
+                recurso=birth,
+                accion="BIRTH_CREATED",
                 actor=author,
-                recorded_at=timezone.now(),
-                after_version=birth.version,
-                reason=payload.get("reason", "Registro de parto"),
-                operation=operation,
-                created_by=author,
-                created_by_type="USER",
-                created_by_rule="create_birth_atomic",
-                updated_by=author,
+                responsable=birth.responsible if birth.responsible_id != author.pk else None,
+                version_despues=birth.version,
+                motivo=payload.get("reason") or "",
+                fecha_efectiva=date.fromisoformat(str(birth.effective_date)),
+                hora_efectiva=birth.effective_time,
+                operacion=operation,
+                antes={},
+                despues={
+                    "mother": mother.pk,
+                    "effective_date": date.fromisoformat(str(birth.effective_date)),
+                    "effective_time": birth.effective_time,
+                    "registration_kind": birth.registration_kind,
+                    "status": birth.status,
+                    "pregnancy": birth.pregnancy_id,
+                    "crias": sorted(str(a) for a in birth.crias.values_list("animal_id", flat=True)),
+                },
             )
 
         except IntegrityError as exc:
             _raise_integrity_error(exc)
+        except MotivoInvalido as exc:
+            raise ValidationError(
+                "El motivo no es válido.",
+                [{"field": "reason", "code": exc.code, "message": str(exc)}],
+            ) from exc
 
     return birth.id, birth.version, operation
+
+
+def _auditar_alta(author, ranch, registro, campos):
+    """API-055: evento CREATE en el mismo bloque atómico que el alta, sin motivo inventado."""
+    registrar_auditoria(
+        ambito=ambito_rancho(ranch),
+        recurso=registro,
+        accion="CREATE",
+        actor=author,
+        version_despues=registro.version,
+        antes={},
+        despues={campo: getattr(registro, campo + "_id" if registro._meta.get_field(campo).is_relation else campo)
+                 for campo in campos},
+    )
 
 
 def create_folio_for_stay(*, author, stay, ranch, folio, **kwargs):
@@ -507,16 +536,19 @@ def create_folio_for_stay(*, author, stay, ranch, folio, **kwargs):
             [{"field": "ranch_id", "code": "INVALID_VALUE", "message": "El rancho no coincide con la estancia."}],
         )
     normalized = normalize_folio(folio)
-    return FolioEstancia.objects.create(
-        estancia=stay,
-        ranch=ranch,
-        folio=str(folio).strip(),
-        folio_normalizado=normalized,
-        created_by=author,
-        created_by_type="USER",
-        updated_by=author,
-        **kwargs,
-    )
+    with transaction.atomic():  # API-055: el folio y su auditoría juntos.
+        creado = FolioEstancia.objects.create(
+            estancia=stay,
+            ranch=ranch,
+            folio=str(folio).strip(),
+            folio_normalizado=normalized,
+            created_by=author,
+            created_by_type="USER",
+            updated_by=author,
+            **kwargs,
+        )
+        _auditar_alta(author, ranch, creado, ("estancia", "folio", "folio_normalizado", "status", "valid_from"))
+    return creado
 
 
 def create_measurement(*, author, animal, stay, **kwargs):
@@ -528,14 +560,17 @@ def create_measurement(*, author, animal, stay, **kwargs):
             "El animal no coincide con la estancia.",
             [{"field": "animal_id", "code": "INVALID_VALUE", "message": "La medición no pertenece a ese animal."}],
         )
-    return Medicion.objects.create(
-        animal=animal,
-        stay=stay,
-        created_by=author,
-        created_by_type="USER",
-        updated_by=author,
-        **kwargs,
-    )
+    with transaction.atomic():  # API-055: la medición y su auditoría juntas.
+        creada = Medicion.objects.create(
+            animal=animal,
+            stay=stay,
+            created_by=author,
+            created_by_type="USER",
+            updated_by=author,
+            **kwargs,
+        )
+        _auditar_alta(author, stay.ranch_id, creada, ("animal", "stay", "type", "value", "unit", "effective_date", "responsible"))
+    return creada
 
 
 def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs):
@@ -565,7 +600,7 @@ def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs
                     if reserved.status == "RETIRED":
                         if reserved.animal_id != animal.pk:
                             raise IdentifierConflictError("El identificador está reservado para otro animal.", [{"field": "valor", "code": "ALREADY_EXISTS", "message": "El identificador retirado no puede asignarse a otra ficha."}])
-            return IdentificadorAnimal.objects.create(
+            creado = IdentificadorAnimal.objects.create(
                 animal=animal,
                 ranch=ranch,
                 tipo=tipo,
@@ -576,5 +611,7 @@ def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs
                 updated_by=author,
                 **kwargs,
             )
+            _auditar_alta(author, ranch, creado, ("animal", "tipo", "valor", "emisor", "status", "valid_from"))
+            return creado
     except IntegrityError as exc:
         _raise_integrity_error(exc)

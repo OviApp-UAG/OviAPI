@@ -479,6 +479,275 @@ la configuración normal y no hay atajo en `accounts/`.
   como debe. Por eso la corrida en Docker que monta el repositorio usa
   `PYTHON_DOTENV_DISABLED=1`, y el ensayo de concurrencia nunca lee `.env`.
 
+## API-055: auditoría inmutable
+
+Implementa el historial de negocio de RF-19 y RNF-08 según DOC-003 §1.7.18: cada
+cambio sensible y cada resolución deja un evento con actor, ámbito, versión,
+motivo y tiempos, que los permisos de captura no pueden modificar. No incluye el
+registro de seguridad (accesos y fallos), que es otro conjunto (DOC-003 §1.7.18).
+
+### Qué se guarda
+
+`core.models.Auditoria`, una fila por evento:
+
+| Dato | Campo | Regla |
+|---|---|---|
+| Recurso exacto | `resource_type`, `resource_id` | Nombre del modelo y UUID; un `Usuario` se identifica por `public_id`, nunca por la llave interna |
+| Ámbito | `scope` | `ranch:<uuid>`, `association:<uuid>` o `account:<uuid>`, armado por el servidor a partir de un registro que existe |
+| Acción | `action` | Del conjunto publicado `core.audit.ACCIONES` |
+| Actor | `actor_type`, `actor`, `system_rule` | `USER` con un usuario real y sin regla, o `SYSTEM` sin usuario y con una regla declarada en `core.audit.REGLAS_SISTEMA` |
+| Responsable del hecho | `responsable` | Solo si difiere de quien lo transcribe |
+| Versiones | `before_version`, `after_version` | Un alta (`CREATE`, `BIRTH_CREATED`) no tiene versión anterior y sí resultante; una acción de cambio (`UPDATE`, `CORRECT`, `ANNUL`, `REVOKE`, `CLOSE`, `REOPEN`, `CANCEL`, `WITHDRAW`, `CHANGE_PERMISSIONS` y las de verificación) exige ambas; si hay ambas, la nueva es mayor |
+| Cambios | `changes` | Lista `{field, before, after}` con la nulabilidad original, o `{field, changed: true, redacted: "SENSITIVE"}` para un campo sensible |
+| Motivo | `reason` | Recortado, hasta 1,000 caracteres; obligatorio donde la regla lo exige (abajo) |
+| Resolución causante | `resolution_id` | UUID sin llave foránea: el modelo de resoluciones aún no existe |
+| Fecha y hora efectivas | `effective_date`, `effective_time` | Solo si se conocen; no se inventa una hora |
+| Registro central | `recorded_at` | Lo fija la base en cada alta, aunque se envíe otro valor |
+| Operación y petición | `operation`, `request_id` | Intención estable (ADR-005) y la petición HTTP que confirmó el acto |
+| Compensación | `compensates` | Evento anterior del mismo recurso y ámbito que una corrección, reversión o anulación afecta; ambos se conservan y cada acto se compensa a lo sumo una vez |
+
+Los datos de `BaseRegistro` de la fila (`created_by`, `created_by_type`,
+`created_by_rule`, `updated_by`) repiten el actor de la auditoría. En las filas
+de usuario `created_by_rule` queda vacío: la regla solo identifica a un actor de
+sistema.
+
+**Acciones que exigen motivo** (10 a 1,000 caracteres) cuando las hace una
+persona: `CORRECT`, `ANNUL`, `RESOLVE`, `REVOKE`, `CLOSE`, `REOPEN`, `VALIDATE`,
+`CANCEL`, `WITHDRAW` y `CHANGE_PERMISSIONS`; y toda compensación, también de una
+regla de sistema. La base aplica la misma regla. Viene de CONTRATOS_API §1.6.2
+(«Motivo»: correcciones, anulaciones, resoluciones y revocaciones), de las rutas
+que lo piden (cierre, reapertura, validación, cancelaciones, salida de
+afiliación, `PATCH R/members/{id}/permissions/`) y de REGLAS 3.4 y 7.2. Un
+rechazo es un `RESOLVE` con su motivo (A-13).
+
+- `CORRECT` es la corrección de un hecho confirmado; `UPDATE`, la edición
+  ordinaria de un dato mutable, no exige motivo, aunque un servicio puede pedirlo
+  con `exigir_motivo=True`.
+- **Cambio de permisos.** El servicio futuro de `PATCH R/members/{id}/permissions/`
+  debe registrar `CHANGE_PERMISSIONS` (no `UPDATE`) con el motivo recibido, en el
+  mismo bloque atómico que el cambio del `Vinculo` y su `access_revision`; así la
+  base exige el motivo. La concesión inicial es `GRANT` y el retiro, `REVOKE`.
+- En una captura factual ordinaria (`CREATE`, `BIRTH_CREATED`, `PAYMENT`…) no se
+  inventa un motivo: va vacío salvo que la persona haya escrito uno. Una regla de
+  sistema se identifica por `system_rule` y no recibe texto inventado.
+
+La base solo restringe la **forma** de la acción, no una lista cerrada: cada
+módulo publicará acciones nuevas en `core.audit.ACCIONES`, y una lista cerrada en
+una `CHECK` obligaría a una migración por cada una. Las que tienen reglas
+propias (altas, cambios y motivo) sí están en la base.
+
+### Secretos y binarios
+
+`core.audit.es_campo_sensible(nombre)` decide qué campo es sensible. El nombre se
+separa en palabras (por `_`, `-`, `.` y mayúsculas, sin acentos):
+
+- **Siempre sensibles**, aunque formen parte de una palabra: `password`,
+  `passwd`, `passphrase`, `passcode`, `contrasena`/`contraseña`, `secret`,
+  `token`, `apikey`, `authorization`, `bearer`, `credential`/`credencial`,
+  `cookie`, `signature`, `privatekey` (así `password1`, `newpassword`,
+  `refreshToken`).
+- **Sensibles como palabra completa**: `pwd`, `otp`, `totp`, `hotp`, `mfa`,
+  `seed`, `salt`, `hash`, `digest`, `hmac`, `sha1`, `sha256`, `sha512`, `md5`,
+  `jwt`, `cvv`, `cvc`, `firma`, `nonce`, `pem` (`mfa_seed`, `code_sha256`).
+- **Sensibles solo con calificador de credencial**: `key`, `clave`, `llave`,
+  `pin`, `nip`, `pass`, `refresh`, `code`, `codigo` cuentan si van solos o junto
+  a `api`, `secret`, `private`, `access`/`acceso`, `signing`, `cifrado`,
+  `verification`, `recovery`, `reset`, `auth`, `login`, `mfa`, `otp`, `session`,
+  `s3`, `client`, `master` y equivalentes (`api_key`, `clave_s3`,
+  `verification_code`). Así no se ocultan datos de negocio como `clave_upp`,
+  `sort_key`, `breed_code` o `categoria_codigo`.
+- **No sensibles** cuando la última palabra describe un metadato del secreto y no
+  el secreto: `tokens_used`, `password_changed_at`, `token_type`,
+  `refresh_interval`. Y palabras de negocio como `secretaria`.
+- Ante la duda, el servicio declara sus campos con `sensibles=`.
+
+La regla se aplica a los campos de primer nivel y, a cualquier profundidad, a las
+llaves de objetos y listas (por ejemplo `Vinculo.permissions` o
+`EventoReproductivo.data`): de un campo sensible se guarda
+`{field, changed: true, redacted: "SENSITIVE"}` y de una llave anidada sensible,
+`{"redacted": "SENSITIVE"}` en lugar de su valor; ni valores ni huella. Una
+entrada ya redactada por `calcular_cambios(sensibles=…)` se acepta al registrar
+aunque no se repita `sensibles`. Como red de seguridad, la base rechaza valores
+bajo nombres inequívocos (`password`, `passphrase`, `api_key`, `bearer`,
+`client_secret`, `access_token`, `refresh_token`…), también anidados.
+
+Un binario se guarda como `{omitido: "BINARIO", tamano_bytes, huella}`; un texto
+de más de 2,000 caracteres o un objeto o lista de más de 4,000 en JSON, a
+cualquier profundidad, como `{omitido: "DEMASIADO_GRANDE", tamano_bytes,
+huella}`. La huella es HMAC-SHA256 con una clave derivada de `DJANGO_SECRET_KEY`
+(como las huellas de `accounts/services.py`): un código de 6 dígitos no se
+recupera por fuerza bruta sin la clave. Cambiar la clave cambia las huellas
+nuevas, no las guardadas. Toda la lista `changes` está acotada a 100 campos y
+60,000 caracteres en el servicio y a 100,000 en la base. El motivo está acotado a
+1,000. Fechas e instantes se guardan en ISO 8601 (instantes en UTC), decimales
+como texto con su escala y UUID como texto.
+
+### Cómo se escribe
+
+Siempre con `core.audit.registrar_auditoria(...)`, en el **mismo bloque atómico**
+que el hecho. Es la única vía del ORM: el modelo rechaza `save()` y
+`save_base()`, y su queryset (también `_base_manager` y las variantes
+asíncronas) rechaza `create()`, `get_or_create()`, `update_or_create()`,
+`bulk_create()`, `bulk_update()`, `update()` y `delete()`.
+
+- Fuera de `transaction.atomic()` es un error de programación
+  (`AuditoriaFueraDeTransaccion`).
+- Si la auditoría no puede guardarse, el servicio marca para revertirse el bloque
+  atómico en curso, aunque quien llama capture la excepción. **Límite:**
+  `set_rollback` solo alcanza el bloque más interno. Si quien llama envuelve solo
+  la auditoría en un `atomic()` propio y captura el error, ese bloque interno se
+  revierte y el exterior confirma el hecho sin rastro. Django no ofrece un gancho
+  previo a la confirmación para impedirlo sin trucos frágiles, así que es una
+  regla de uso, fijada con una prueba: el hecho y su auditoría van en el mismo
+  bloque, como hace `update_versioned`.
+- Con `operacion`, un segundo registro del mismo recurso y acción con el mismo
+  contenido (sin contar `request_id`) devuelve el evento existente; con otro
+  actor, versiones, cambios o motivo es una anomalía y se rechaza. La alta usa
+  `INSERT … ON CONFLICT DO NOTHING`: si otra transacción ya insertó el mismo
+  evento, se espera a que confirme y se reutiliza, sin `IntegrityError`.
+- El ámbito se construye con `ambito_rancho`, `ambito_asociacion` o
+  `ambito_cuenta` desde una instancia guardada o un UUID que existe.
+
+Quién lo usa hoy:
+
+- `core.services.create_birth_atomic`: `BIRTH_CREATED` con la operación, la fecha
+  efectiva, el responsable si difiere del autor y, en `changes`, madre, fecha,
+  tipo de registro, estado, gestación y crías. Guarda solo el motivo que mandó la
+  persona (ya no «Registro de parto»). La hora efectiva, cuando se conoce, es el
+  mismo instante con zona que quedó en el parto (ya validado por el servicio) y
+  aparece también en `changes`; si no se conoce, queda ausente en los dos.
+- `create_folio_for_stay`, `create_measurement` y `create_identifier`: un
+  `CREATE` con los campos del alta, en su misma transacción.
+- `accounts.services`: el alta de la cuenta (estado, indicadores de verificado,
+  versión y fecha del aviso) y cada verificación (el indicador y su instante),
+  sin teléfono ni correo. Una confirmación retenida porque otra cuenta conserva
+  el contacto deja `PHONE_VERIFICATION_WITHHELD` o `EMAIL_VERIFICATION_WITHHELD`
+  en la cuenta que lo intentó, sin versiones ni cambios: la cuenta no cambió.
+  Las acciones `*_VERIFICATION_REVOKED` y la regla
+  `contacto_verificado_por_otra_cuenta` ya no las emite ningún servicio; siguen
+  publicadas por los eventos que una base anterior pueda conservar.
+- `core.versioning.update_versioned(..., auditoria=ContextoAuditoria(...))`:
+  solo si hubo cambios efectivos, el evento con valores antes/después y
+  versiones; además actualiza `updated_by` y `updated_at`. Sin contexto se
+  comporta igual que antes. El contexto se valida al construirse y los cambios se
+  calculan dentro del bloque protegido del servicio.
+
+### Migración de filas previas
+
+`core.0003_auditoria_inmutable` altera filas existentes solo en dos puntos, antes
+de crear las restricciones:
+
+1. **Regla del actor.** En las filas de sistema la regla pasa de
+   `created_by_rule` a `system_rule`; en las de usuario `created_by_rule` queda
+   vacío. Al revertir se restaura.
+2. **Motivo.** Se le quitan los espacios en blanco de los extremos
+   (`str.strip()`), porque los servicios anteriores lo guardaban sin recortar.
+   Al revertir esos espacios **no** se restauran.
+
+Las demás restricciones se revisaron contra todo lo que el código anterior podía
+escribir (acciones, ámbitos, versiones y actor de `create_birth_atomic` y
+`accounts.services`) y lo admiten tal cual; la prueba de migración lo comprueba
+con esas filas. «Registro de parto» se conserva en las filas antiguas.
+
+### Qué impide modificarla y qué no
+
+- **Base de datos.** Los disparadores rechazan todo `UPDATE` y `DELETE` de
+  cualquier fila (SQLSTATE `42501`, mensaje `core_auditoria_inmutable`), también
+  por SQL directo y en `INSERT … ON CONFLICT DO UPDATE`. Están en modo
+  `ENABLE ALWAYS`: actúan también con `session_replication_role = replica`. Otro
+  disparador fija `recorded_at` y exige que una compensación refiera al mismo
+  recurso y ámbito. Las restricciones `CHECK` protegen el actor y `BaseRegistro`,
+  las versiones, la forma de acción, ámbito, tipo y `changes`, el motivo
+  recortado (sin ningún espacio en blanco de `[[:space:]]` en los extremos, no
+  solo el espacio que quita `TRIM`) y obligatorio, el tamaño de `changes`, los
+  valores bajo nombres de secreto y la versión fija; dos índices únicos, un
+  evento por operación y una compensación por acto.
+- **Aplicación.** Ver «Cómo se escribe»: el ORM no tiene vía de escritura fuera
+  del servicio.
+- **Referencias.** Todas las llaves de la tabla son `PROTECT` en Django y
+  `NO ACTION` en PostgreSQL: borrar el usuario, la operación o el evento
+  compensado falla y la auditoría queda intacta.
+- **Rutas.** Ninguna ruta del producto crea, edita ni borra auditoría, ningún
+  módulo del producto fuera del servicio escribe en ella, y el administrador de
+  Django no la registra.
+
+**Lo que no impide.** La revisión independiente de API-055 confirmó, con la cuenta
+de desarrollo y de CI (superusuario y dueña de las tablas), que funcionan todas
+estas vías; desde entonces solo el modo réplica dejó de servir:
+
+| Vía | Qué exige |
+|---|---|
+| `ALTER TABLE core_auditoria DISABLE TRIGGER …` y luego `UPDATE`/`DELETE` | Ser dueño de la tabla |
+| `DROP TRIGGER …` | Ser dueño de la tabla |
+| `CREATE OR REPLACE FUNCTION core_auditoria_inmutable()` con un cuerpo vacío | Ser dueño de la función |
+| `ALTER TABLE … DROP CONSTRAINT …` o `DROP TABLE` | Ser dueño de la tabla |
+| `TRUNCATE core_auditoria` | Ser dueño o tener el privilegio `TRUNCATE` sobre ella |
+| `TRUNCATE accounts_user CASCADE` (u otra tabla referenciada), que vacía también la auditoría | Ser dueño o tener `TRUNCATE` sobre la tabla y las alcanzadas por la cascada |
+| `SET session_replication_role = replica` | Superusuario (o el permiso `SET` sobre ese parámetro, PostgreSQL 15+). Ya no desactiva estos disparadores (`ENABLE ALWAYS`), pero sí los de otras tablas |
+| Cualquier otra cosa | Un superusuario puede todo lo anterior y más |
+
+Ninguna de estas vías está al alcance de una cuenta que no sea dueña ni
+superusuario y no tenga `TRUNCATE`. Conforme a DOC-003 §1.7.18 no se promete
+inmutabilidad criptográfica ni frente a administradores de infraestructura. El
+ensayo de concurrencia informa (sin fallar) con qué privilegios corre su cuenta.
+
+**Pendiente de OPS**, para que la protección valga en el despliegue:
+
+- Un rol de migración, dueño de las tablas y de las funciones, distinto del rol
+  de ejecución con el que corre la API.
+- El rol de ejecución sin ser superusuario, sin propiedad sobre `core_auditoria`
+  ni sobre `core_auditoria_inmutable()` y `core_auditoria_alta()`, y sin
+  `TRUNCATE` sobre ninguna tabla que referencie a `core_auditoria` o sea
+  referenciada por ella (directa o en cascada: usuarios, operaciones y la propia
+  auditoría).
+- `manage.py migrate` con el rol de migración; la aplicación, con el de
+  ejecución.
+
+### Cómo se prueba
+
+`core/test_audit.py`, contra PostgreSQL: cada restricción y el disparador de
+compensación provocados con SQL directo; inmutabilidad por todas las vías del
+ORM (incluidos `_base_manager`, `save_base`, `acreate`,
+`bulk_create(update_conflicts=True)`), por `UPDATE`, `DELETE` e
+`INSERT … ON CONFLICT DO UPDATE` directos, en modo réplica y al borrar usuario u
+operación referenciados, comparando la fila completa antes y después; criterio
+de sensibles en los dos sentidos, secretos anidados, binarios, huella HMAC y
+topes de tamaño; atomicidad (si falla la auditoría no queda el cambio, ni el
+parto, ni la medición) y el límite del `atomic()` interno; idempotencia con
+contenido distinto y un reintento simultáneo real (`TransactionTestCase`, dos
+conexiones); ediciones simultáneas con hilos reales; migración con filas previas
+(motivos con espacios, tabuladores y vacíos), su reversión y que `flush` siga
+funcionando. El rastro de **corrección** (con su compensación y el rechazo de una
+compensación ajena), **permiso** (concesión, cambio de permisos y revocación de
+un `Vinculo`), **resolución** (aprobación con `resolution_id`, rechazo y
+cancelación con motivo) y **anulación** (sin anular dos veces) se prueba con los
+modelos reales, `update_versioned` y el servicio: esas pruebas ejercitan el
+rastro, no los servicios de dominio, que no existen.
+
+El ensayo de concurrencia agrega tres comprobaciones bajo el servidor real y un
+informe de privilegios (ver `docs/VERIFICACIONES.md`).
+
+### Límites y pendientes
+
+- **Lectura.** `GET R/audit-events/` y `GET A/history/` no existen: exigen sesión
+  (API-006) y permisos por ámbito y por campo (API-009). No se implementaron.
+- **Servicios de dominio.** Concesión, cambio y revocación de permisos,
+  solicitudes y resoluciones de corrección, cancelaciones y anulación de fichas o
+  muertes son de otros issues. Cuando existan deben escribir su evento con este
+  servicio y en su mismo bloque atómico; las acciones y su motivo ya están
+  declarados.
+- **Atomic interno.** Ver «Cómo se escribe»: es una regla de uso, no una garantía
+  técnica.
+- **OPS.** Ver «Pendiente de OPS» arriba.
+- **Mantenimiento excepcional y disociación** (REGLAS 7.1): no hay vía para
+  saltarse los disparadores. Retirar datos personales del historial requerirá un
+  procedimiento propio, autorizado y con su propio rastro.
+- `resolution_id` no tiene llave foránea hasta que exista el modelo de
+  resoluciones.
+- Espacios distintos de `[[:space:]]` (por ejemplo, el espacio duro U+00A0) los
+  quita el servicio pero la `CHECK` de la base depende de la configuración de
+  caracteres de PostgreSQL.
+
 ## Estructura
 
 ```text

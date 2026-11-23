@@ -35,7 +35,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 RUTAS_ENSAYO = (
     '/api/ensayo/identidad/', '/api/ensayo/partos/', f'/api/ensayo/animales/{D.ANIMAL_VERSION_A}/',
     '/api/ensayo/conteos/', '/api/ensayo/configuracion/', '/api/ensayo/canario/identidad-global/',
-    '/api/ensayo/canario/alta-unica/', '/api/ensayo/verificacion/',
+    '/api/ensayo/canario/alta-unica/', '/api/ensayo/verificacion/', '/api/ensayo/auditoria/inmutable/',
 )
 CLASE_AUTH_VERIFICACION = 'ensayo.autenticacion.AutenticacionEnsayoVerificacion'
 MIDDLEWARE_ENSAYO = 'ensayo.middleware.ProcesoEnsayoMiddleware'
@@ -381,6 +381,52 @@ class RutasEnsayoTests(APIAssertions, TestCase):
         )
         self.assertEqual(self.pedir('get', ruta, D.CUENTA_W).json()['data']['color_code'], 'BLANCO')
 
+    def eventos(self, recurso):
+        return self.pedir('get', f'/api/ensayo/conteos/?auditoria_recurso={recurso}', D.CUENTA_A).json()['data']['auditoria']
+
+    def test_edicion_audita_una_vez_y_sin_cambio_no_audita(self):
+        ruta = f'/api/ensayo/animales/{D.ANIMAL_VERSION_A}/'
+        ok = self.pedir('patch', ruta, D.CUENTA_A, {'base_version': 1, 'observations': 'Primera edición'})
+        self.pedir('patch', ruta, D.CUENTA_W, {'base_version': 1, 'observations': 'Perdedora'})
+        self.pedir('patch', ruta, D.CUENTA_A, {'base_version': 2, 'observations': 'Primera edición'})
+        eventos = self.eventos(D.ANIMAL_VERSION_A)
+        self.assertEqual(len(eventos), 1)
+        evento = eventos[0]
+        self.assertEqual((evento['action'], evento['actor'], evento['before_version'], evento['after_version']),
+                         ('UPDATE', D.CUENTA_A, 1, 2))
+        self.assertEqual(evento['changes'], [{'field': 'observations', 'before': '', 'after': 'Primera edición'}])
+        self.assertEqual(evento['request_id'], ok['X-Request-ID'])
+        self.assertEqual((evento['scope'], evento['reason']), (f'ranch:{D.RANCHO_A}', ''))
+        resultado = E.evaluar_auditoria_version(eventos, 1, '', 'Primera edición', D.CUENTA_A, 'observations')
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+
+    def test_parto_audita_una_vez_y_la_ruta_de_inmutabilidad_no_cambia_nada(self):
+        primera = self.pedir('post', '/api/ensayo/partos/', D.CUENTA_W, self.cuerpo()).json()['data']
+        self.pedir('post', '/api/ensayo/partos/', D.CUENTA_W, self.cuerpo())
+        eventos = self.eventos(primera['parto_id'])
+        hecho = self.pedir(
+            'get', f"/api/ensayo/conteos/?auditoria_recurso={primera['parto_id']}", D.CUENTA_A,
+        ).json()['data']['parto']
+        # Este cuerpo no lleva hora: debe quedar ausente en el parto y en su evento.
+        self.assertEqual(hecho, {'effective_date': '2026-11-10', 'effective_time': None})
+        self.assertEqual((eventos[0]['effective_date'], eventos[0]['effective_time']), ('2026-11-10', None))
+        resultado = E.evaluar_auditoria_parto(
+            eventos, primera['parto_id'], D.OPERACION_A06, D.CUENTA_W, self.cuerpo()['reason'],
+            hecho=hecho, instante_esperado=None,
+        )
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+        respuesta = self.pedir('post', '/api/ensayo/auditoria/inmutable/', D.CUENTA_W, {'evento': eventos[0]['id']})
+        self.assertEqual(respuesta.status_code, 200)
+        normalizada = {'estado_http': 200, 'cuerpo': respuesta.json()}
+        resultado = E.evaluar_auditoria_inmutable(normalizada, self.eventos(primera['parto_id']))
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+        self.assertEqual(self.eventos(primera['parto_id']), eventos)
+        # Otra cuenta de otro rancho no puede siquiera intentarlo sobre ese evento.
+        self.assert_api_error(
+            self.pedir('post', '/api/ensayo/auditoria/inmutable/', D.CUENTA_B, {'evento': eventos[0]['id']}),
+            404, 'NOT_FOUND',
+        )
+
 
 # ------------------------------------------------------------------ lógica de decisión
 
@@ -503,6 +549,74 @@ class EvaluacionIntegridadTests(SimpleTestCase):
         self.assertEqual(E.evaluar_version(dos, valores, 1, {'version': 3, 'observations': 'v1'}).estado, E.FALLO)
         mal_codigo = [resp(200, {}), resp(409, codigo='CONFLICT'), resp(409, codigo='VERSION_CONFLICT')]
         self.assertEqual(E.evaluar_version(mal_codigo, valores, 1, {'version': 2, 'observations': 'v0'}).estado, E.FALLO)
+
+    def test_auditoria_de_version(self):
+        bien = {'action': 'UPDATE', 'actor_type': 'USER', 'actor': 'a', 'before_version': 1, 'after_version': 2,
+                'changes': [{'field': 'observations', 'before': '', 'after': 'v1'}], 'reason': '',
+                'request_id': 'r', 'scope': 'ranch:x'}
+
+        def evaluar(eventos):
+            return E.evaluar_auditoria_version(eventos, 1, '', 'v1', 'a', 'observations')
+
+        self.assertEqual(evaluar([bien]).estado, E.PASO)
+        for malos, texto in (
+            ([bien, {**bien, 'before_version': 2, 'after_version': 3}], 'exactamente 1'),
+            ([], 'exactamente 1'),
+            ([{**bien, 'after_version': 3}], 'versiones'),
+            ([{**bien, 'changes': [{'field': 'observations', 'before': '', 'after': 'v2'}]}], 'cambios'),
+            ([{**bien, 'actor': 'b'}], 'actor'),
+            ([{**bien, 'reason': 'Registro de edición'}], 'motivo'),
+            ([{**bien, 'request_id': None}], 'request_id'),
+        ):
+            with self.subTest(texto=texto):
+                resultado = evaluar(malos)
+                self.assertEqual(resultado.estado, E.FALLO)
+                self.assertTrue(any(texto in d for d in resultado.defectos), resultado.defectos)
+
+    def test_auditoria_de_parto(self):
+        instante = '2026-11-10T18:00:00Z'
+        bien = {'action': 'BIRTH_CREATED', 'actor_type': 'USER', 'actor': 'w', 'resource_id': 'p',
+                'before_version': None, 'after_version': 1, 'operation_id': 'o', 'reason': 'Motivo escrito',
+                'effective_date': '2026-11-10', 'effective_time': instante}
+        parto = {'effective_date': '2026-11-10', 'effective_time': instante}
+
+        def evaluar(eventos, hecho=parto, esperado=instante):
+            return E.evaluar_auditoria_parto(eventos, 'p', 'o', 'w', 'Motivo escrito', hecho=hecho, instante_esperado=esperado)
+
+        self.assertEqual(evaluar([bien]).estado, E.PASO)
+        for malos in ([bien, bien], [], [{**bien, 'operation_id': 'otra'}], [{**bien, 'reason': 'Registro de parto'}],
+                      [{**bien, 'before_version': 1, 'after_version': 2}], [{**bien, 'actor': 'a'}]):
+            with self.subTest(malos=malos):
+                self.assertEqual(evaluar(malos).estado, E.FALLO)
+        # Sin hora en los dos lados también es correcto: no se completa una hora desconocida.
+        sin_hora = {**parto, 'effective_time': None}
+        self.assertEqual(evaluar([{**bien, 'effective_time': None}], sin_hora, None).estado, E.PASO)
+        casos = {
+            'el evento perdió la hora del parto': ([{**bien, 'effective_time': None}], parto, instante),
+            'el evento lleva una hora que el parto no tiene': ([bien], sin_hora, None),
+            'otro instante': ([{**bien, 'effective_time': '2026-11-10T12:00:00Z'}], parto, instante),
+            'otra fecha': ([{**bien, 'effective_date': '2026-11-11'}], parto, instante),
+            'el parto no guardó la hora enviada': ([{**bien, 'effective_time': None}], sin_hora, instante),
+            'evento sin el campo': ([{k: v for k, v in bien.items() if k != 'effective_time'}], sin_hora, None),
+            'parto ilegible': ([bien], None, instante),
+        }
+        for nombre, (eventos, hecho, esperado) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(evaluar(eventos, hecho, esperado).estado, E.FALLO)
+
+    def test_auditoria_inmutable(self):
+        rechazo_sql = {'rechazado': True, 'sqlstate': '42501', 'disparador': True}
+        intentos = {n: (rechazo_sql if n.startswith('sql_') else {'rechazado': True}) for n in E.INTENTOS_INMUTABLES}
+        bien = resp(200, {'intentos': intentos, 'existe': True, 'intacta': True})
+        self.assertEqual(E.evaluar_auditoria_inmutable(bien, [{}]).estado, E.PASO)
+        aceptado = resp(200, {'intentos': {**intentos, 'sql_update': {'rechazado': False, 'filas': 1}},
+                              'existe': True, 'intacta': False})
+        self.assertEqual(E.evaluar_auditoria_inmutable(aceptado, [{}]).estado, E.FALLO)
+        otro_error = resp(200, {'intentos': {**intentos, 'sql_delete': {'rechazado': True, 'sqlstate': '23503', 'disparador': False}},
+                                'existe': True, 'intacta': True})
+        self.assertEqual(E.evaluar_auditoria_inmutable(otro_error, [{}]).estado, E.FALLO)
+        borrada = resp(200, {'intentos': intentos, 'existe': False, 'intacta': False})
+        self.assertEqual(E.evaluar_auditoria_inmutable(borrada, []).estado, E.FALLO)
 
     def test_unicidad(self):
         una = [resp(200, {}), resp(409, codigo='ANIMAL_FOLIO_CONFLICT')]
