@@ -19,3 +19,8 @@ class User(AbstractUser):
     email_verified_at = models.DateTimeField(null=True, blank=True)
     suspended_at = models.DateTimeField(null=True, blank=True)
     closed_at = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def allows_protected_access(self):
+        """Django activation and the global account state must both allow access."""
+        return self.is_active and self.status == "ACTIVE"

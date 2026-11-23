@@ -238,6 +238,14 @@ El modelo accounts.User se configura desde la primera migración para permitir s
 
 ## Integración y límites
 
+### API-010 · Retiro de vínculos y estado de cuenta
+
+El servicio interno `accounts.account_lifecycle.revoke_ranch_link` aplica el retiro de un vínculo de rancho según SRS §§2.2, 2.5, 4.3 y 7.1. Serializa el cambio sobre la fila del rancho en PostgreSQL y registra la fecha de corte, revisión y auditoría en la misma transacción. Solo el dueño oficial puede retirar a un codueño y debe pasar la política de MFA y autenticación reciente de API-008. El servicio conserva al dueño oficial, los demás vínculos y la autoría previa.
+
+El adaptador pendiente debe obtener la sesión viva de API-006, resolver su identidad canónica a la PK de Django y comprobar `members.manage` con el perfil versionado y la concesión efectiva de API-009. Ninguna de esas señales se toma de la petición del cliente. Otros escritores que afecten la propiedad deberán coordinarse con el mismo bloqueo por rancho. La auditoría usa el modelo existente y queda pendiente su integración con API-055.
+
+El backend de Django aplica el estado de cuenta tanto al iniciar sesión como al recuperar al usuario de una sesión. Las sesiones emitidas con la ruta anterior del backend de Django requieren un nuevo inicio. La suspensión global por soporte, la continuidad del último dueño, el cierre de cuenta y el expediente verificable de privacidad requieren sus flujos autorizados y auditables. La cancelación y la disposición de datos personales son trámites distintos. Este servicio no ejecuta supresión ni disociación. Para A-22 y A-23 siguen pendientes las sesiones de API-006, la entrega restringida y el acuse de API-028, y la conservación y purga local por parte del cliente.
+
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.
