@@ -1,11 +1,14 @@
-from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 
-@api_view(['GET'])
-@authentication_classes([])
-@permission_classes([AllowAny])
-def health(request):
+class HealthView(APIView):
     """Estado del proceso. No comprueba disponibilidad de PostgreSQL ni S3."""
-    return Response({'status': 'ok', 'service': 'OviAPI'})
+
+    http_method_names = ['get', 'options']
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response({'status': 'ok', 'service': 'OviAPI'})
