@@ -98,7 +98,7 @@ class Command(BaseCommand):
                 "mother_id": str(mother_id),
                 "ranch_id": str(ranch_id),
                 "effective_date": "2026-11-10",
-                "effective_time": "2026-11-10T18:00:00Z",
+                "effective_time": "18:00:00Z",
                 "registration_kind": "HISTORICAL",
                 "pregnancy_id": None,
                 "evidence_pending": True,

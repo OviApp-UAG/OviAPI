@@ -68,7 +68,7 @@ class BirthTransactionTests(TestCase):
             "mother_id": str(self.mother.id),
             "ranch_id": str(self.ranch.id),
             "effective_date": "2026-11-10",
-            "effective_time": "2026-11-10T18:00:00Z",
+            "effective_time": "18:00:00Z",
             "registration_kind": "HISTORICAL",
             "evidence_pending": True,
             "reason": "Gestación previa no documentada en el ensayo",
@@ -113,6 +113,14 @@ class BirthTransactionTests(TestCase):
         operation = Operacion.objects.get()
         self.assertEqual(operation.operation_id, self.operation_id)
         self.assertEqual(operation.operation_id, self.operation_id)
+
+    def test_invalid_effective_time_is_rejected_without_writes(self):
+        for invalid in (True, 1800, [], "18:00", "18:00:00", "25:00", "18:00:99", "18"):
+            payload = self.payload()
+            payload["effective_time"] = invalid
+            with self.assertRaises(ValidationError):
+                create_birth_atomic(author=self.worker, device_id=self.device_id, ranch=self.ranch, mother=self.mother, payload=payload, operation_id=uuid.uuid4())
+        self.assertEqual(Parto.objects.count(), 0)
 
     def test_registry_status_is_calculated_by_server(self):
         payload = self.payload()

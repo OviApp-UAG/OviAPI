@@ -30,9 +30,10 @@ class User(AbstractUser):
     Teléfono y correo sin verificar son solo una declaración. La unicidad se
     exige únicamente entre contactos verificados (restricciones condicionales
     abajo). Así el registro nunca revela si un número o correo ya tiene cuenta y
-    quien recibe un número reciclado puede registrarlo; el acceso nunca se
-    transfiere, porque verificar un contacto solo afecta a la cuenta que lo
-    verifica y retira la marca a la cuenta anterior sin moverle nada.
+    quien recibe un número reciclado puede registrarlo. Verificar un contacto
+    solo afecta a la cuenta que lo verifica: si otra cuenta ya lo tiene
+    verificado, lo conserva y la confirmación ordinaria no lo reasigna (el
+    cambio de titular de un contacto es un procedimiento aparte, API-007).
     """
 
     STATUS_CHOICES = (
@@ -103,6 +104,9 @@ class DesafioVerificacion(models.Model):
         ("VERIFIED", "Verificado"),
         ("SUPERSEDED", "Sustituido"),
         ("LOCKED", "Bloqueado por intentos"),
+        # Código correcto y gastado, sin marcar el contacto: otra cuenta lo
+        # conserva verificado.
+        ("WITHHELD", "Posesión probada, verificación retenida"),
     )
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

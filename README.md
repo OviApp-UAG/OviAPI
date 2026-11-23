@@ -211,7 +211,7 @@ Carga el escenario sintético D4-PARTO de desarrollo de forma idempotente. El co
 docker compose exec api python manage.py test
 ```
 
-Ejecuta la suite de 33 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
+Ejecuta la suite de 36 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, validación de horas, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
 
 ## API-005: registro y verificación
 
@@ -263,10 +263,16 @@ representación válida de UUID, mayúsculas incluidas; lo demás es `404 NOT_FO
   contacto sin verificar es solo una declaración: la base exige unicidad solo
   entre teléfonos verificados (`uniq_verified_phone`) y correos verificados sin
   distinguir mayúsculas (`uniq_verified_email`).
-- **Número reciclado.** Al confirmar un desafío, en la misma transacción se
-  retira la marca de verificado a cualquier otra cuenta que tuviera ese contacto
-  verificado. Esa cuenta conserva identidad, vínculos y ranchos; nada se
-  transfiere ni se revela a quien verifica. Ambos cambios quedan en `Auditoria`.
+- **Contacto ya verificado en otra cuenta.** La confirmación ordinaria nunca
+  cambia a otra cuenta: quien ya tiene el contacto verificado lo conserva, con
+  su fecha y su versión, y no se le bloquea, modifica ni audita. A quien
+  confirma con el código correcto se le gasta el código (desafío `WITHHELD`), su
+  contacto sigue sin verificar y recibe `409 STATE_CONFLICT` sin detalles: la
+  respuesta no dice qué cuenta es ni da datos suyos. El intento queda en
+  `Auditoria` solo en la cuenta que confirma (`PHONE_VERIFICATION_WITHHELD` o
+  `EMAIL_VERIFICATION_WITHHELD`). Antes del código correcto todo responde igual
+  exista o no otra cuenta. Reasignar un contacto exige un procedimiento propio
+  con autorización, aviso y trazabilidad, que no existe todavía (API-007).
 - **Contraseñas.** 15 a 128 caracteres, sin recortar ni normalizar, con los
   validadores de Django (similitud, mínimo 15, máximo 128 propio, no formada
   solo por espacios, comunes y solo numéricas) y hash PBKDF2. Nunca se devuelven
@@ -304,7 +310,8 @@ representación válida de UUID, mayúsculas incluidas; lo demás es `404 NOT_FO
   otra cuenta devuelve `404 NOT_FOUND` igual que uno inexistente. El valor
   enviado debe coincidir con el contacto declarado (si no, `400`); un contacto
   ya verificado devuelve `409 STATE_CONFLICT`. Una cuenta suspendida o cerrada
-  recibe `403 PERMISSION_DENIED`.
+  recibe `403 PERMISSION_DENIED`. El código correcto de un contacto que otra
+  cuenta conserva verificado devuelve `409 STATE_CONFLICT` sin detalles.
 - **Origen.** IPv4 completa; IPv6 agrupada por su prefijo /64 (una conexión
   doméstica suele recibir un /64 completo). Con `TRUSTED_PROXY_COUNT=0` se usa
   solo `REMOTE_ADDR`. Con N > 0 se toma la N-ésima dirección de
@@ -319,10 +326,10 @@ representación válida de UUID, mayúsculas incluidas; lo demás es `404 NOT_FO
   código.
 - **Concurrencia.** Los límites usan la base, no la memoria del proceso. Orden
   fijo de bloqueo en todas las operaciones: primero bloqueos consultivos de
-  PostgreSQL (origen → destino), después filas de cuentas en orden de llave
-  primaria y al final filas de desafíos. Registro: origen. Solicitud: origen →
-  destino → cuenta → desafíos. Confirmación: destino → cuentas implicadas →
-  desafío. Varios workers de Gunicorn comparten los mismos límites.
+  PostgreSQL (origen → destino), después la fila de la cuenta propia y al final
+  filas de desafíos. Registro: origen. Solicitud: origen → destino → cuenta →
+  desafíos. Confirmación: destino → cuenta propia → desafío; las demás cuentas
+  con ese contacto verificado solo se consultan, nunca se bloquean. Varios workers de Gunicorn comparten los mismos límites.
 
 #### El 429 por destino y la enumeración
 
@@ -366,12 +373,14 @@ Las pruebas corren contra PostgreSQL. Cubren la forma exacta de cada respuesta,
 campos ausentes y extra, tipos, normalización, longitudes de contraseña, el
 registro duplicado sin revelar existencia, límites con `Retry-After`, la huella
 del origen, los límites y fronteras de los desafíos con un reloj controlado
-(`unittest.mock.patch` sobre `accounts.services.now`), el número reciclado con
-rancho y vínculo, las restricciones de base, la migración de `public_id` y
-concurrencia real con hilos y conexiones separadas (confirmaciones
-simultáneas, solicitudes simultáneas por cuenta, origen y destino, intentos
-fallidos simultáneos, registros simultáneos, varias cuentas confirmando el mismo
-contacto y confirmaciones cruzadas sin interbloqueo). También cubren el límite
+(`unittest.mock.patch` sobre `accounts.services.now`), el contacto ya
+verificado en otra cuenta con rancho y vínculo (lo conserva, sin cambios),
+las restricciones de base, la migración de `public_id` y concurrencia real con
+hilos y conexiones separadas (confirmaciones simultáneas, solicitudes
+simultáneas por cuenta, origen y destino, intentos fallidos simultáneos,
+registros simultáneos, varias cuentas confirmando el mismo contacto y dos
+cuentas que piden a la vez el contacto que la otra conserva; esta última ya no
+compite por ningún bloqueo, porque no se bloquean filas ajenas). También cubren el límite
 por destino, el origen IPv6 /64 y los proxies de confianza, correos Unicode
 equivalentes, JSON anidado o con sustitutos, variantes de formato del código,
 `no-store` en 404/400/500, la configuración de desarrollo rechazada sin DEBUG,
@@ -400,9 +409,9 @@ destino entre cuentas y orígenes distintos y los 5 desafíos por hora por orige
 (exactamente los aceptados que corresponden y los mismos códigos entregados);
 confirmaciones simultáneas del mismo desafío (una sola 200, `version` +1, una
 auditoría); el tope de 5 intentos con confirmaciones incorrectas simultáneas
-(después el código correcto también se rechaza); el contacto reciclado
-confirmado a la vez por dos cuentas (sin 5xx, exactamente una verificada al
-final), y en todo el bloque cero 5xx, `Cache-Control: no-store` y `X-Request-ID`
+(después el código correcto también se rechaza); el mismo teléfono confirmado
+a la vez por dos cuentas (sin 5xx, una 200 y una 409 de cuentas distintas; la
+primera lo conserva y la otra queda sin cambios), y en todo el bloque cero 5xx, `Cache-Control: no-store` y `X-Request-ID`
 igual a `meta.request_id`. Solo con `config.settings_ensayo`, las rutas de
 verificación aceptan una cuenta sintética de ensayo (no hay inicio de sesión) y
 los códigos se entregan a un buzón en la base de ensayo; nada de eso existe en
@@ -421,9 +430,19 @@ la configuración normal y no hay atajo en `accounts/`.
 - **Contraseñas comprometidas.** La regla 2.5 exige bloquearlas; requiere un
   servicio externo y no está implementado. `CommonPasswordValidator` solo usa la
   lista local de Django.
-- **Sin aviso a la cuenta que pierde un contacto verificado.** No hay proveedor
-  de SMS ni correo, así que esa cuenta no recibe aviso; queda solo el rastro en
-  `Auditoria`.
+- **Sin procedimiento para reasignar un contacto.** Quien recibe un número
+  reciclado que la cuenta anterior dejó verificado puede registrarse y pedir
+  códigos, pero no verificarlo: la confirmación responde 409 y la cuenta
+  anterior lo conserva. Liberarlo o reasignarlo corresponde al cambio seguro de
+  contactos y a la recuperación (API-007), con su autorización, su aviso a los
+  canales previos y su rastro. Hasta entonces no hay salida para ese caso.
+- **Quien demuestra la posesión sabe que otra cuenta lo tiene verificado.** El
+  409 no dice cuál ni da datos suyos, y solo lo recibe quien presentó el código
+  correcto enviado a ese contacto. Ocultarlo también exigiría responder 200 sin
+  verificar, que sería afirmar algo falso.
+- **Sin aviso a la cuenta que conserva el contacto.** No se le avisa de que otra
+  persona demostró tener su teléfono o correo (no hay proveedor de SMS ni
+  correo); el rastro queda solo en la cuenta que lo intentó.
 - **Agotar el cupo de un destino retrasa a su dueño.** Un atacante que declare
   el número de otra persona puede consumir el cupo de envíos de ese destino
   (10 al día) y retrasar a su dueño legítimo mientras dure el ataque. Es
@@ -453,7 +472,8 @@ la configuración normal y no hay atajo en `accounts/`.
 - **Bloqueo del desafío redundante hoy.** Al confirmar, el `select_for_update`
   del desafío está cubierto por el bloqueo del destino y el de la fila de la
   cuenta: quitarlo solo no hace fallar ninguna prueba ni el ensayo. Quitar el
-  bloqueo del destino sí lo detecta el ensayo (contacto reciclado con `409`).
+  bloqueo del destino sí lo detecta el ensayo (el mismo teléfono en disputa
+  recibe dos `409` en lugar de uno).
 - **`.env` de desarrollo con `DJANGO_DEBUG=false`.** El `.env` que trae
   `PRIVACY_NOTICE_VERSION=dev-provisional-0` impide arrancar con DEBUG falso,
   como debe. Por eso la corrida en Docker que monta el repositorio usa
@@ -593,13 +613,19 @@ Quién lo usa hoy:
 - `core.services.create_birth_atomic`: `BIRTH_CREATED` con la operación, la fecha
   efectiva, el responsable si difiere del autor y, en `changes`, madre, fecha,
   tipo de registro, estado, gestación y crías. Guarda solo el motivo que mandó la
-  persona (ya no «Registro de parto»). La hora efectiva no se copia: el servicio
-  la recibe como texto sin validar (ver `docs/VERIFICACIONES.md`, defectos).
+  persona (ya no «Registro de parto»). La hora efectiva, cuando se conoce, es el
+  mismo instante con zona que quedó en el parto (ya validado por el servicio) y
+  aparece también en `changes`; si no se conoce, queda ausente en los dos.
 - `create_folio_for_stay`, `create_measurement` y `create_identifier`: un
   `CREATE` con los campos del alta, en su misma transacción.
 - `accounts.services`: el alta de la cuenta (estado, indicadores de verificado,
-  versión y fecha del aviso) y cada verificación o retiro (el indicador y su
-  instante), sin teléfono ni correo.
+  versión y fecha del aviso) y cada verificación (el indicador y su instante),
+  sin teléfono ni correo. Una confirmación retenida porque otra cuenta conserva
+  el contacto deja `PHONE_VERIFICATION_WITHHELD` o `EMAIL_VERIFICATION_WITHHELD`
+  en la cuenta que lo intentó, sin versiones ni cambios: la cuenta no cambió.
+  Las acciones `*_VERIFICATION_REVOKED` y la regla
+  `contacto_verificado_por_otra_cuenta` ya no las emite ningún servicio; siguen
+  publicadas por los eventos que una base anterior pueda conservar.
 - `core.versioning.update_versioned(..., auditoria=ContextoAuditoria(...))`:
   solo si hubo cambios efectivos, el evento con valores antes/después y
   versiones; además actualiza `updated_by` y `updated_at`. Sin contexto se
@@ -716,8 +742,6 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
 - **Mantenimiento excepcional y disociación** (REGLAS 7.1): no hay vía para
   saltarse los disparadores. Retirar datos personales del historial requerirá un
   procedimiento propio, autorizado y con su propio rastro.
-- **Hora efectiva del parto** sin copiar hasta que `create_birth_atomic` la
-  valide.
 - `resolution_id` no tiene llave foránea hasta que exista el modelo de
   resoluciones.
 - Espacios distintos de `[[:space:]]` (por ejemplo, el espacio duro U+00A0) los

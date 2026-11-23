@@ -111,7 +111,7 @@ class Vinculo(BaseRegistro):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="ACTIVE")
     valid_from = models.DateTimeField()
     valid_until = models.DateTimeField(null=True, blank=True)
-    revocation_reason = models.CharField(max_length=500, blank=True, default="")
+    revocation_reason = models.CharField(max_length=1000, blank=True, default="")
     access_revision = models.PositiveIntegerField(default=1)
     principal = models.BooleanField(default=False)
 
@@ -249,7 +249,7 @@ class FolioEstancia(BaseRegistro):
     valid_from = models.DateTimeField()
     valid_until = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="EFFECTIVE")
-    motivo = models.CharField(max_length=500, blank=True, default="")
+    motivo = models.CharField(max_length=1000, blank=True, default="")
 
     class Meta:
         constraints = [
@@ -397,7 +397,7 @@ class Parto(BaseRegistro):
 class CriaParto(BaseRegistro):
     CONDITION_CHOICES = (("LIVE", "Nacido vivo"), ("STILLBORN", "Mortinato"))
 
-    birth = models.ForeignKey(Parto, on_delete=models.CASCADE, related_name="crias")
+    birth = models.ForeignKey(Parto, on_delete=models.PROTECT, related_name="crias")
     animal = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name="nacimiento")
     client_ref = models.UUIDField()
     birth_condition = models.CharField(max_length=20, choices=CONDITION_CHOICES)

@@ -711,9 +711,12 @@ class VerificationTests(APIAssertions, TestCase):
         self.assertTrue(user.email_verified)
         self.assertEqual(user.version, 3)
 
-    def test_recycled_phone_moves_only_the_verification_mark(self):
+    def test_contact_verified_in_another_account_is_kept_by_that_account(self):
+        verified_since = T0 - timedelta(days=400)
         owner_a = make_user(nombre='Dueña anterior', email='anterior@ejemplo.mx')
-        User.objects.filter(pk=owner_a.pk).update(phone_verified=True, phone_verified_at=T0 - timedelta(days=400))
+        User.objects.filter(pk=owner_a.pk).update(phone_verified=True, phone_verified_at=verified_since)
+        owner_a.refresh_from_db()
+        updated_at_a = owner_a.updated_at
         ranch = Ranch.objects.create(
             name='Rancho QA anterior', country='México', state='Jalisco', municipality='Municipio QA',
             locality='Localidad QA', descriptive_location='Instalación ficticia', official_owner=owner_a,
@@ -729,39 +732,96 @@ class VerificationTests(APIAssertions, TestCase):
         new_b = User.objects.get(public_id=registration.json()['data']['id'])
         self.assertNotEqual(new_b.pk, owner_a.pk)
 
-        response = self.verify(new_b)
-        self.assertEqual(response.status_code, 200)
-        for leaked in (str(owner_a.public_id), 'Dueña anterior', 'anterior@ejemplo.mx', str(ranch.pk), 'Rancho QA'):
-            self.assertNotContains(response, leaked)
+        self.clock.advance(minutes=1)
+        client = self.client_for(new_b)
+        requested = client.post(PHONE_URL, {'telefono': PHONE}, format='json')
+        # Pedir el código responde igual exista o no otra cuenta con ese contacto.
+        self.assertEqual(requested.status_code, 202, requested.content)
+        self.assertEqual(set(requested.json()['data']), {'challenge_id', 'status', 'expires_at'})
+        challenge_id = requested.json()['data']['challenge_id']
+        code = EntregaMemoria.last_code()
 
+        response = client.post(confirm_url(challenge_id), {'code': code}, format='json')
+        # Respuesta pública: conflicto genérico, sin detalles ni datos de la otra cuenta.
+        self.assertEqual(self.assert_api_error(response, 409, 'STATE_CONFLICT')['details'], [])
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        for leaked in (str(owner_a.public_id), 'Dueña anterior', 'anterior@ejemplo.mx', str(ranch.pk), 'Rancho QA', PHONE):
+            self.assertNotContains(response, leaked, status_code=409)
+
+        # A conserva la cuenta y el medio, sin ningún cambio ni rastro propio.
         owner_a.refresh_from_db()
-        new_b.refresh_from_db()
-        self.assertTrue(new_b.phone_verified)
-        self.assertFalse(owner_a.phone_verified)
-        self.assertIsNone(owner_a.phone_verified_at)
+        self.assertTrue(owner_a.phone_verified)
+        self.assertEqual(owner_a.phone_verified_at, verified_since)
         self.assertEqual(owner_a.phone, PHONE)
-        self.assertEqual(owner_a.version, 2)
+        self.assertEqual(owner_a.version, 1)
+        self.assertEqual(owner_a.updated_at, updated_at_a)
         self.assertEqual(owner_a.status, 'ACTIVE')
-        # A conserva identidad, vínculo y rancho; B no obtiene nada de A.
+        self.assertFalse(Auditoria.objects.filter(resource_id=owner_a.public_id).exists())
         link.refresh_from_db()
         ranch.refresh_from_db()
         self.assertEqual((link.user_id, link.status), (owner_a.pk, 'ACTIVE'))
         self.assertEqual(ranch.official_owner_id, owner_a.pk)
+
+        # B sigue sin verificar y sin nada de A; su intento queda en su propio rastro.
+        new_b.refresh_from_db()
+        self.assertFalse(new_b.phone_verified)
+        self.assertIsNone(new_b.phone_verified_at)
+        self.assertEqual(new_b.version, 1)
+        self.assertEqual(new_b.nombre, 'Nueva titular')
         self.assertFalse(Vinculo.objects.filter(user=new_b).exists())
         self.assertFalse(Ranch.objects.filter(official_owner=new_b).exists())
-        self.assertEqual(new_b.nombre, 'Nueva titular')
-        audit = Auditoria.objects.get(resource_id=owner_a.public_id, action='PHONE_VERIFICATION_REVOKED')
-        self.assertEqual((audit.actor_type, audit.actor_id), ('SYSTEM', None))
+        self.assertFalse(Auditoria.objects.filter(action__in=('PHONE_VERIFIED', 'PHONE_VERIFICATION_REVOKED')).exists())
+        audit = Auditoria.objects.get(action='PHONE_VERIFICATION_WITHHELD')
+        self.assertEqual((audit.resource_id, audit.actor_type, audit.actor_id), (new_b.public_id, 'USER', new_b.pk))
+        self.assertEqual((audit.before_version, audit.after_version), (None, None))
 
-    def test_recycled_email_is_compared_without_case(self):
+        # El código correcto se gastó: repetirlo ya es el rechazo genérico.
+        challenge = DesafioVerificacion.objects.get(pk=challenge_id)
+        self.assertEqual((challenge.status, challenge.verified_at, challenge.attempts), ('WITHHELD', None, 0))
+        again = client.post(confirm_url(challenge_id), {'code': code}, format='json')
+        self.assert_api_error(again, 400, 'VALIDATION_ERROR')
+        self.assertEqual(Auditoria.objects.filter(action='PHONE_VERIFICATION_WITHHELD').count(), 1)
+
+    def test_wrong_code_answers_the_same_with_or_without_another_holder(self):
+        holder = make_user(email='titular@ejemplo.mx', phone_verified=True)
+        with_holder = make_user(email='con-titular@ejemplo.mx')
+        without_holder = make_user(phone=OTHER_PHONE, email='sin-titular@ejemplo.mx')
+        bodies = []
+        for user in (with_holder, without_holder):
+            challenge = make_challenge(user, created=self.clock())
+            response = self.client_for(user).post(confirm_url(challenge.id), {'code': '654321'}, format='json')
+            error = self.assert_api_error(response, 400, 'VALIDATION_ERROR')
+            bodies.append((error['message'], error['details']))
+            challenge.refresh_from_db()
+            self.assertEqual((challenge.status, challenge.attempts), ('PENDING', 1))
+        self.assertEqual(bodies[0], bodies[1])
+        holder.refresh_from_db()
+        self.assertTrue(holder.phone_verified)
+        self.assertFalse(Auditoria.objects.filter(action='PHONE_VERIFICATION_WITHHELD').exists())
+
+    def test_email_verified_in_another_account_is_compared_without_case(self):
         owner_a = make_user(phone=OTHER_PHONE, email='Compartido@ejemplo.mx')
         User.objects.filter(pk=owner_a.pk).update(email_verified=True, email_verified_at=T0)
         new_b = make_user(email='compartido@ejemplo.mx')
-        self.assertEqual(self.verify(new_b, 'EMAIL').status_code, 200)
+        self.assert_api_error(self.verify(new_b, 'EMAIL'), 409, 'STATE_CONFLICT')
         owner_a.refresh_from_db()
         new_b.refresh_from_db()
-        self.assertTrue(new_b.email_verified)
-        self.assertFalse(owner_a.email_verified)
+        self.assertFalse(new_b.email_verified)
+        self.assertTrue(owner_a.email_verified)
+        self.assertEqual(owner_a.email_verified_at, T0)
+        self.assertEqual(owner_a.version, 1)
+
+    def test_contact_can_be_verified_once_the_other_account_no_longer_holds_it(self):
+        # Sin procedimiento de reasignación todavía: aquí solo se comprueba que la
+        # retención depende del estado vigente y no deja a la cuenta bloqueada.
+        owner_a = make_user(email='anterior@ejemplo.mx', phone_verified=True)
+        new_b = make_user(email='nueva@ejemplo.mx')
+        self.assert_api_error(self.verify(new_b), 409, 'STATE_CONFLICT')
+        User.objects.filter(pk=owner_a.pk).update(phone_verified=False, phone_verified_at=None)
+        self.clock.advance(minutes=2)
+        self.assertEqual(self.verify(new_b).status_code, 200)
+        new_b.refresh_from_db()
+        self.assertTrue(new_b.phone_verified)
 
 
 class ConstraintTests(TestCase):
@@ -936,7 +996,7 @@ class ConcurrencyTests(TransactionTestCase):
         self.assertEqual(sorted(r.status_code for r in responses), [202] + [429] * 11)
         self.assertEqual(len(EntregaMemoria.outbox), 1)
 
-    def test_many_accounts_confirming_the_same_contact_leave_one_holder(self):
+    def test_many_accounts_confirming_the_same_contact_leave_the_first_holder(self):
         users = [make_user(email=f'titular{index}@ejemplo.mx') for index in range(4)]
         challenges = [make_challenge(user) for user in users]
         with capture_logs() as records:
@@ -946,12 +1006,25 @@ class ConcurrencyTests(TransactionTestCase):
                 ))
                 for user, challenge in zip(users, challenges)
             ])
-        self.assertEqual([r.status_code for r in responses], [200] * 4)
-        self.assertEqual(User.objects.filter(phone=PHONE, phone_verified=True).count(), 1)
-        self.assertEqual(Auditoria.objects.filter(action='PHONE_VERIFICATION_REVOKED').count(), 3)
-        self.assertNotIn(PHONE, '\n'.join(records))
+        # La primera queda verificada y nadie se la quita; las demás gastan su código.
+        self.assertEqual(sorted(r.status_code for r in responses), [200] + [409] * 3)
+        winner = users[[r.status_code for r in responses].index(200)]
+        self.assertEqual(
+            list(User.objects.filter(phone=PHONE, phone_verified=True).values_list('pk', 'version')), [(winner.pk, 2)],
+        )
+        self.assertEqual(User.objects.filter(phone=PHONE, version=1).count(), 3)
+        self.assertEqual(Auditoria.objects.filter(action='PHONE_VERIFIED').count(), 1)
+        self.assertEqual(Auditoria.objects.filter(action='PHONE_VERIFICATION_WITHHELD').count(), 3)
+        self.assertFalse(Auditoria.objects.filter(action='PHONE_VERIFICATION_REVOKED').exists())
+        self.assertEqual(
+            sorted(DesafioVerificacion.objects.values_list('status', flat=True)), ['VERIFIED'] + ['WITHHELD'] * 3,
+        )
+        output = '\n'.join(records)
+        self.assertNotIn(PHONE, output)
+        # Ninguna llegó a chocar con la restricción: el bloqueo del destino las ordenó.
+        self.assertNotIn('uniq_verified_phone', output)
 
-    def test_cross_confirmations_do_not_deadlock(self):
+    def test_cross_confirmations_keep_each_holder(self):
         for round_number in range(3):
             with self.subTest(round=round_number):
                 user_a = make_user(phone=phone_number(2 * round_number), email=f'cruce-a{round_number}@ejemplo.mx')
@@ -967,11 +1040,13 @@ class ConcurrencyTests(TransactionTestCase):
                     lambda: self.client_for(user_a).post(confirm_url(challenge_a.id), {'code': '123456'}, format='json'),
                     lambda: self.client_for(user_b).post(confirm_url(challenge_b.id), {'code': '123456'}, format='json'),
                 ])
-                self.assertEqual([r.status_code for r in responses], [200, 200])
+                # Cada una pide el contacto que la otra conserva: ninguna lo obtiene
+                # y ninguna espera a la otra (ya no se bloquean filas ajenas).
+                self.assertEqual([r.status_code for r in responses], [409, 409])
                 user_a.refresh_from_db()
                 user_b.refresh_from_db()
-                self.assertEqual((user_a.phone_verified, user_a.email_verified), (False, True))
-                self.assertEqual((user_b.phone_verified, user_b.email_verified), (True, False))
+                self.assertEqual((user_a.phone_verified, user_a.email_verified), (True, False))
+                self.assertEqual((user_b.phone_verified, user_b.email_verified), (False, True))
 
 
 @override_settings(VERIFICATION_DELIVERY_BACKEND=MEMORY)

@@ -438,6 +438,10 @@ def conteos(cliente, **parametros):
     return cliente.datos('GET', ruta('conteos', **parametros))
 
 
+# El instante UTC de la fecha y hora efectivas que envía ``cuerpo_parto``.
+INSTANTE_PARTO = '2026-11-10T18:00:00Z'
+
+
 def cuerpo_parto(madre, rancho, operacion, crias, dispositivo=D.DISPOSITIVO_A06):
     return {
         'operation_id': operacion,
@@ -445,7 +449,7 @@ def cuerpo_parto(madre, rancho, operacion, crias, dispositivo=D.DISPOSITIVO_A06)
         'mother_id': madre,
         'ranch_id': rancho,
         'effective_date': '2026-11-10',
-        'effective_time': '2026-11-10T18:00:00Z',
+        'effective_time': '18:00:00Z',
         'registration_kind': 'HISTORICAL',
         'pregnancy_id': None,
         'evidence_pending': True,
@@ -691,11 +695,17 @@ class Ensayo:
 
     def auditoria_parto(self, primera, cuerpo, envios):
         parto_id = (primera or {}).get('parto_id')
-        eventos = self.eventos(parto_id) if parto_id else []
-        self.registrar(E.evaluar_auditoria_parto(eventos, parto_id, D.OPERACION_A06, D.CUENTA_W, cuerpo['reason'], {
-            'envios': f'{envios} simultáneos + {envios} simultáneos + 10 con otro contenido + 1',
-            'operation_id': D.OPERACION_A06,
-        }))
+        leido = conteos(self.cliente, auditoria_recurso=parto_id) if parto_id else {}
+        eventos = leido.get('auditoria', [])
+        self.registrar(E.evaluar_auditoria_parto(
+            eventos, parto_id, D.OPERACION_A06, D.CUENTA_W, cuerpo['reason'],
+            {
+                'envios': f'{envios} simultáneos + {envios} simultáneos + 10 con otro contenido + 1',
+                'operation_id': D.OPERACION_A06,
+                'hora_enviada': f"{cuerpo['effective_date']} {cuerpo['effective_time']}",
+            },
+            hecho=leido.get('parto'), instante_esperado=INSTANTE_PARTO,
+        ))
         if not eventos:
             return
         respuesta = self.cliente.pedir('POST', ruta('auditoria/inmutable'), D.CUENTA_W, {'evento': eventos[0]['id']})
@@ -813,7 +823,7 @@ class Ensayo:
         return datos['challenge_id'], self.ultimo_codigo(canal, destino)
 
     def api005_preparar(self):
-        """Primer desafío del contacto reciclado: el segundo debe esperar el intervalo por destino."""
+        """Primer desafío del contacto en disputa: el segundo debe esperar el intervalo por destino."""
         self.verificar_configuracion_api005()
         self.reciclado_inicio = time.monotonic()
         self.reciclado_primero = self.desafio_preparado(D.VF_RECICLADO[0], 'PHONE', '203.0.113.90')
@@ -827,7 +837,7 @@ class Ensayo:
         self.codigo_limite_origen()
         self.confirmacion_simultanea()
         self.tope_intentos()
-        self.contacto_reciclado()
+        self.contacto_en_disputa()
         self.registrar(E.evaluar_auth_transversal(self.respuestas_auth, {
             'rutas': 'auth/register, auth/phone-verifications, auth/email-verifications, auth/verifications/{id}/confirm',
         }))
@@ -985,12 +995,12 @@ class Ensayo:
              'despues': '1 confirmación con el código correcto'},
         ))
 
-    def contacto_reciclado(self, por_cuenta=4):
+    def contacto_en_disputa(self, por_cuenta=4):
         primera, segunda = D.VF_RECICLADO
         # El intervalo por destino (60 s) impide un segundo desafío antes: se espera lo que falte.
         espera = INTERVALO_DESTINO_S + 1.5 - (time.monotonic() - self.reciclado_inicio)
         if espera > 0:
-            print(f'  (esperando {espera:.0f} s el intervalo por destino del contacto reciclado)', flush=True)
+            print(f'  (esperando {espera:.0f} s el intervalo por destino del contacto en disputa)', flush=True)
             time.sleep(espera)
         desafio_1, codigo_1 = self.reciclado_primero
         desafio_2, codigo_2 = self.desafio_preparado(segunda, 'PHONE', '203.0.113.91')
@@ -999,15 +1009,17 @@ class Ensayo:
             for usuario, desafio, codigo in ((primera, desafio_1, codigo_1), (segunda, desafio_2, codigo_2)):
                 tareas.append(lambda u=usuario, d=desafio, c=codigo: self.auth(ruta_confirmar(d), {'code': c}, u, '203.0.113.92'))
                 etiquetas.append(usuario)
-        respuestas = self.rafaga('reciclado', tareas)
+        respuestas = self.rafaga('contacto_en_disputa', tareas)
         por_cuenta_resp = {primera: [], segunda: []}
         for usuario, respuesta in zip(etiquetas, respuestas):
             por_cuenta_resp[usuario].append(respuesta)
         finales = self.verif(usuarios=f'{primera},{segunda}')['cuentas']
-        self.registrar(E.evaluar_reciclado(por_cuenta_resp, finales, 'phone_verified', 'PHONE_VERIFICATION_REVOKED', {
-            'confirmaciones_simultaneas': len(tareas), 'cuentas': [primera, segunda],
-            'por_cuenta': por_cuenta, 'mismo_telefono': True, 'codigo': 'correcto (cada una el suyo)',
-        }))
+        self.registrar(E.evaluar_contacto_en_disputa(
+            por_cuenta_resp, finales, 'phone_verified', 'PHONE_VERIFIED', 'PHONE_VERIFICATION_WITHHELD', {
+                'confirmaciones_simultaneas': len(tareas), 'cuentas': [primera, segunda],
+                'por_cuenta': por_cuenta, 'mismo_telefono': True, 'codigo': 'correcto (cada una el suyo)',
+            },
+        ))
 
     # --- pendientes
 

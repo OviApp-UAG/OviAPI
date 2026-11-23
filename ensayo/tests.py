@@ -404,8 +404,15 @@ class RutasEnsayoTests(APIAssertions, TestCase):
         primera = self.pedir('post', '/api/ensayo/partos/', D.CUENTA_W, self.cuerpo()).json()['data']
         self.pedir('post', '/api/ensayo/partos/', D.CUENTA_W, self.cuerpo())
         eventos = self.eventos(primera['parto_id'])
+        hecho = self.pedir(
+            'get', f"/api/ensayo/conteos/?auditoria_recurso={primera['parto_id']}", D.CUENTA_A,
+        ).json()['data']['parto']
+        # Este cuerpo no lleva hora: debe quedar ausente en el parto y en su evento.
+        self.assertEqual(hecho, {'effective_date': '2026-11-10', 'effective_time': None})
+        self.assertEqual((eventos[0]['effective_date'], eventos[0]['effective_time']), ('2026-11-10', None))
         resultado = E.evaluar_auditoria_parto(
             eventos, primera['parto_id'], D.OPERACION_A06, D.CUENTA_W, self.cuerpo()['reason'],
+            hecho=hecho, instante_esperado=None,
         )
         self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
         respuesta = self.pedir('post', '/api/ensayo/auditoria/inmutable/', D.CUENTA_W, {'evento': eventos[0]['id']})
@@ -567,17 +574,35 @@ class EvaluacionIntegridadTests(SimpleTestCase):
                 self.assertTrue(any(texto in d for d in resultado.defectos), resultado.defectos)
 
     def test_auditoria_de_parto(self):
+        instante = '2026-11-10T18:00:00Z'
         bien = {'action': 'BIRTH_CREATED', 'actor_type': 'USER', 'actor': 'w', 'resource_id': 'p',
-                'before_version': None, 'after_version': 1, 'operation_id': 'o', 'reason': 'Motivo escrito'}
+                'before_version': None, 'after_version': 1, 'operation_id': 'o', 'reason': 'Motivo escrito',
+                'effective_date': '2026-11-10', 'effective_time': instante}
+        parto = {'effective_date': '2026-11-10', 'effective_time': instante}
 
-        def evaluar(eventos):
-            return E.evaluar_auditoria_parto(eventos, 'p', 'o', 'w', 'Motivo escrito')
+        def evaluar(eventos, hecho=parto, esperado=instante):
+            return E.evaluar_auditoria_parto(eventos, 'p', 'o', 'w', 'Motivo escrito', hecho=hecho, instante_esperado=esperado)
 
         self.assertEqual(evaluar([bien]).estado, E.PASO)
         for malos in ([bien, bien], [], [{**bien, 'operation_id': 'otra'}], [{**bien, 'reason': 'Registro de parto'}],
                       [{**bien, 'before_version': 1, 'after_version': 2}], [{**bien, 'actor': 'a'}]):
             with self.subTest(malos=malos):
                 self.assertEqual(evaluar(malos).estado, E.FALLO)
+        # Sin hora en los dos lados también es correcto: no se completa una hora desconocida.
+        sin_hora = {**parto, 'effective_time': None}
+        self.assertEqual(evaluar([{**bien, 'effective_time': None}], sin_hora, None).estado, E.PASO)
+        casos = {
+            'el evento perdió la hora del parto': ([{**bien, 'effective_time': None}], parto, instante),
+            'el evento lleva una hora que el parto no tiene': ([bien], sin_hora, None),
+            'otro instante': ([{**bien, 'effective_time': '2026-11-10T12:00:00Z'}], parto, instante),
+            'otra fecha': ([{**bien, 'effective_date': '2026-11-11'}], parto, instante),
+            'el parto no guardó la hora enviada': ([{**bien, 'effective_time': None}], sin_hora, instante),
+            'evento sin el campo': ([{k: v for k, v in bien.items() if k != 'effective_time'}], sin_hora, None),
+            'parto ilegible': ([bien], None, instante),
+        }
+        for nombre, (eventos, hecho, esperado) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(evaluar(eventos, hecho, esperado).estado, E.FALLO)
 
     def test_auditoria_inmutable(self):
         rechazo_sql = {'rechazado': True, 'sqlstate': '42501', 'disparador': True}
@@ -839,25 +864,55 @@ class EvaluacionApi005Tests(SimpleTestCase):
         self.assertEqual(E.evaluar_tope_intentos(incorrectas, rechazo(), bloqueado, {'email_verified': True},
                                                  'email_verified').estado, E.FALLO)
 
-    def test_contacto_reciclado(self):
+    def test_contacto_en_disputa(self):
         def rechazo():
             return auth(400, codigo='VALIDATION_ERROR')
 
-        por_cuenta = {'a': [auth(200, {}), rechazo()], 'b': [rechazo(), auth(200, {})]}
-        finales = {'a': {'phone_verified': False, 'auditoria': {'PHONE_VERIFICATION_REVOKED': 1}},
-                   'b': {'phone_verified': True, 'auditoria': {}}}
-        args = ('phone_verified', 'PHONE_VERIFICATION_REVOKED')
-        self.assertEqual(E.evaluar_reciclado(por_cuenta, finales, *args).estado, E.PASO)
+        def retenida(detalles=None):
+            return auth(409, codigo='STATE_CONFLICT', detalles=[] if detalles is None else detalles)
+
+        def evaluar(por_cuenta, finales):
+            return E.evaluar_contacto_en_disputa(
+                por_cuenta, finales, 'phone_verified', 'PHONE_VERIFIED', 'PHONE_VERIFICATION_WITHHELD',
+            )
+
+        por_cuenta = {'a': [auth(200, {}), rechazo()], 'b': [rechazo(), retenida()]}
+        titular = {'version': 2, 'phone_verified': True, 'auditoria': {'CREATE': 1, 'PHONE_VERIFIED': 1}}
+        otra = {'version': 1, 'phone_verified': False, 'auditoria': {'CREATE': 1, 'PHONE_VERIFICATION_WITHHELD': 1}}
+        finales = {'a': titular, 'b': otra}
+        self.assertEqual(evaluar(por_cuenta, finales).estado, E.PASO)
+
         con_500 = {'a': [auth(200, {}), auth(500, codigo='INTERNAL_ERROR')], 'b': por_cuenta['b']}
-        resultado = E.evaluar_reciclado(con_500, finales, *args)
+        resultado = evaluar(con_500, finales)
         self.assertEqual(resultado.estado, E.FALLO)
         self.assertTrue(any('ninguna debía fallar' in d for d in resultado.defectos))
-        ambas = {'a': {'phone_verified': True, 'auditoria': {}}, 'b': {'phone_verified': True, 'auditoria': {}}}
-        self.assertEqual(E.evaluar_reciclado(por_cuenta, ambas, *args).estado, E.FALLO)
-        conflicto = {'a': [auth(200, {}), auth(409, codigo='STATE_CONFLICT')], 'b': por_cuenta['b']}
-        self.assertEqual(E.evaluar_reciclado(conflicto, finales, *args).estado, E.FALLO)
-        sin_200 = {'a': [rechazo(), rechazo()], 'b': por_cuenta['b']}
-        self.assertEqual(E.evaluar_reciclado(sin_200, finales, *args).estado, E.FALLO)
+
+        # El comportamiento anterior: las dos reciben 200 y la primera pierde el contacto.
+        reasignado = {'a': [auth(200, {}), rechazo()], 'b': [rechazo(), auth(200, {})]}
+        despojada = {'version': 3, 'phone_verified': False,
+                     'auditoria': {'CREATE': 1, 'PHONE_VERIFIED': 1, 'PHONE_VERIFICATION_REVOKED': 1}}
+        resultado = evaluar(reasignado, {'a': despojada, 'b': titular})
+        self.assertEqual(resultado.estado, E.FALLO)
+        self.assertTrue(any('PHONE_VERIFICATION_REVOKED' in d for d in resultado.defectos))
+
+        casos = {
+            'ambas verificadas': (por_cuenta, {'a': titular, 'b': dict(titular)}),
+            'ninguna verificada': (por_cuenta, {'a': dict(otra), 'b': otra}),
+            'verificada la que recibió 409': (por_cuenta, {'a': otra, 'b': titular}),
+            'dos 409 de la misma cuenta': ({'a': por_cuenta['a'], 'b': [retenida(), retenida()]}, finales),
+            'sin 409': ({'a': por_cuenta['a'], 'b': [rechazo(), rechazo()]}, finales),
+            'sin 200': ({'a': [rechazo(), rechazo()], 'b': por_cuenta['b']}, finales),
+            '200 y 409 de la misma cuenta': ({'a': [auth(200, {}), retenida()], 'b': [rechazo(), rechazo()]}, finales),
+            '409 con detalles': ({'a': por_cuenta['a'], 'b': [rechazo(), retenida([{'field': 'telefono'}])]}, finales),
+            '409 con otro código': (
+                {'a': por_cuenta['a'], 'b': [rechazo(), auth(409, codigo='VERSION_CONFLICT', detalles=[])]}, finales,
+            ),
+            'retención sin auditoría': (por_cuenta, {'a': titular, 'b': {**otra, 'auditoria': {'CREATE': 1}}}),
+            'la otra cuenta cambió de versión': (por_cuenta, {'a': titular, 'b': {**otra, 'version': 2}}),
+        }
+        for nombre, (respuestas, estados) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(evaluar(respuestas, estados).estado, E.FALLO)
 
     def test_transversal_detecta_5xx_cache_y_request_id(self):
         bien = [auth(201, {}), auth(429, codigo=LIMITADO), auth(400, codigo='VALIDATION_ERROR')]

@@ -606,12 +606,60 @@ class PartoYAltasAuditadasTests(BaseAuditoria):
         self.assertEqual((evento.actor_id, evento.responsable_id, evento.effective_date, evento.effective_time),
                          (self.trabajadora.pk, self.duena.pk, date(2026, 11, 10), None))
         self.assertEqual(evento.reason, '')
+        self.assertIsNone(Parto.objects.get(pk=parto_id).effective_time)
+        self.assertIsNone(json.loads(fila_cruda(evento.pk))['effective_time'])
         cria = Parto.objects.get(pk=parto_id).crias.get().animal_id
         self.assertEqual({c['field']: c['after'] for c in evento.changes}, {
             'mother': str(self.animal.pk), 'effective_date': '2026-11-10', 'registration_kind': 'CURRENT',
             'status': 'CONFIRMED', 'crias': [str(cria)],
         })
         self.assertNotIn('Registro de parto', todas_las_filas())
+
+    def test_hora_efectiva_conocida_es_el_mismo_instante_en_el_parto_y_en_la_bitacora(self):
+        # 18:30 de Ciudad de México del 10 de noviembre: el instante cae en el día 11 en UTC.
+        instante = datetime(2026, 11, 11, 0, 30, tzinfo=dt_timezone.utc)
+        operacion_id = uuid.uuid4()
+        for _ in range(3):
+            parto_id, _version, _operacion = create_birth_atomic(
+                author=self.trabajadora, device_id=uuid.uuid4(), ranch=self.rancho, mother=self.animal,
+                payload=self.payload(effective_time='18:30:00-06:00'), operation_id=operacion_id,
+            )
+        parto = Parto.objects.get(pk=parto_id)
+        evento = Auditoria.objects.get()
+        self.assertEqual(parto.effective_time, instante)
+        self.assertEqual(evento.effective_time, parto.effective_time)
+        self.assertIsNotNone(evento.effective_time.utcoffset())
+        self.assertEqual((evento.effective_date, parto.effective_date), (date(2026, 11, 10), date(2026, 11, 10)))
+        # Lo guardado en la base, no solo lo que quedó en memoria.
+        self.assertEqual(json.loads(fila_cruda(evento.pk))['effective_time'], '2026-11-11T00:30:00+00:00')
+        cambio = {c['field']: c for c in evento.changes}['effective_time']
+        self.assertIsNone(cambio['before'])
+        self.assertEqual(datetime.fromisoformat(cambio['after'].replace('Z', '+00:00')), instante)
+
+    def test_hora_efectiva_desconocida_queda_ausente_en_el_parto_y_en_la_bitacora(self):
+        # Hora nula explícita; la clave omitida la cubre la prueba del alta factual.
+        parto_id, _version, _operacion = create_birth_atomic(
+            author=self.trabajadora, device_id=uuid.uuid4(), ranch=self.rancho, mother=self.animal,
+            payload=self.payload(effective_time=None), operation_id=uuid.uuid4(),
+        )
+        parto = Parto.objects.get(pk=parto_id)
+        evento = Auditoria.objects.get()
+        self.assertIsNone(parto.effective_time)
+        self.assertIsNone(evento.effective_time)
+        self.assertIsNone(json.loads(fila_cruda(evento.pk))['effective_time'])
+        self.assertEqual(evento.effective_date, date(2026, 11, 10))
+        self.assertNotIn('effective_time', {c['field'] for c in evento.changes})
+
+    def test_hora_efectiva_invalida_no_deja_parto_ni_evento(self):
+        from .services import ValidationError as BirthValidationError
+
+        for invalida in ('18:30', '18:30:00', '2026-11-10T18:30:00Z', 1830):
+            with self.subTest(hora=invalida), self.assertRaises(BirthValidationError):
+                create_birth_atomic(
+                    author=self.trabajadora, device_id=uuid.uuid4(), ranch=self.rancho, mother=self.animal,
+                    payload=self.payload(effective_time=invalida), operation_id=uuid.uuid4(),
+                )
+        self.assertEqual((Parto.objects.count(), Auditoria.objects.count()), (0, 0))
 
     def test_motivo_escrito_se_conserva_y_motivo_invalido_rechaza_sin_escrituras(self):
         create_birth_atomic(author=self.trabajadora, device_id=uuid.uuid4(), ranch=self.rancho, mother=self.animal,

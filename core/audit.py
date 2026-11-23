@@ -92,6 +92,13 @@ ACCIONES = frozenset({
     # Específicas ya publicadas por servicios existentes.
     'BIRTH_CREATED',                                    # core.services.create_birth_atomic
     'PHONE_VERIFIED', 'EMAIL_VERIFIED',                 # accounts.services (API-005)
+    # Posesión probada sin marcar el contacto, porque otra cuenta lo conserva verificado.
+    # No cambia la cuenta: el evento no lleva versiones.
+    'PHONE_VERIFICATION_WITHHELD', 'EMAIL_VERIFICATION_WITHHELD',
+    # Ya no las emite ningún servicio: la confirmación ordinaria dejó de retirar el contacto
+    # a otra cuenta (revisión del PR de API-005). Siguen publicadas porque una base que
+    # corrió la versión anterior puede conservar estos eventos, que no se reescriben, y
+    # porque el retiro autorizado de un contacto (API-007) las necesitará.
     'PHONE_VERIFICATION_REVOKED', 'EMAIL_VERIFICATION_REVOKED',
 })
 
@@ -107,7 +114,9 @@ ACCIONES_DE_CAMBIO = frozenset(AUDIT_CHANGE_ACTIONS)
 #: Reglas internas que pueden actuar como actor de sistema. Un código que no esté aquí se
 #: rechaza: nadie puede convertir un texto arbitrario en «sistema».
 REGLAS_SISTEMA = frozenset({
-    'contacto_verificado_por_otra_cuenta',   # accounts.services._confirm (API-005)
+    # La usó accounts.services._confirm (API-005) al retirar un contacto; hoy ningún servicio
+    # la emite. Se conserva por los eventos históricos, igual que sus acciones.
+    'contacto_verificado_por_otra_cuenta',
 })
 
 TIPOS_AMBITO = {'RANCH': 'ranch', 'ASSOCIATION': 'association', 'ACCOUNT': 'account'}

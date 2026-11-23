@@ -6,6 +6,7 @@ errores de dominio a HTTP es propia del ensayo porque el producto aún no expone
 No se crean hilos propios: los hilos son los del servidor (Gunicorn gthread o el de ensayo).
 """
 
+import datetime
 import logging
 import os
 import platform
@@ -240,6 +241,13 @@ class AnimalView(VistaEnsayo):
         return Response(animal_a_dict(animal))
 
 
+def instante_utc(valor):
+    """Instante en UTC con sufijo Z, o None si no se conoce."""
+    if valor is None:
+        return None
+    return valor.astimezone(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
 def evento_a_dict(evento):
     return {
         'id': str(evento.pk),
@@ -254,6 +262,8 @@ def evento_a_dict(evento):
         'after_version': evento.after_version,
         'changes': evento.changes,
         'reason': evento.reason,
+        'effective_date': evento.effective_date.isoformat() if evento.effective_date else None,
+        'effective_time': instante_utc(evento.effective_time),
         'operation_id': str(evento.operation.operation_id) if evento.operation_id else None,
         'request_id': str(evento.request_id) if evento.request_id else None,
         'compensates': str(evento.compensates_id) if evento.compensates_id else None,
@@ -361,6 +371,13 @@ class ConteosView(VistaEnsayo):
         if recurso is not None:
             eventos = Auditoria.objects.filter(resource_id=recurso).select_related('actor', 'operation')
             datos['auditoria'] = [evento_a_dict(e) for e in eventos.order_by('recorded_at', 'id')]
+            # El hecho tal como quedó en la base, para compararlo con su evento.
+            parto = Parto.objects.filter(pk=recurso).values('effective_date', 'effective_time').first()
+            if parto is not None:
+                datos['parto'] = {
+                    'effective_date': parto['effective_date'].isoformat(),
+                    'effective_time': instante_utc(parto['effective_time']),
+                }
         if parametros.get('clave_canario'):
             from .models import AltaCanario  # Solo existe con la app instalada (settings_ensayo).
 
