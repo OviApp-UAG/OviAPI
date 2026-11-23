@@ -7,7 +7,7 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from accounts.models import User
-from .models import Animal, Corral, EstanciaAnimal, FolioEstancia, IdentificadorAnimal, Medicion, Ranch
+from .models import Animal, Corral, CriaParto, EstanciaAnimal, FolioEstancia, IdentificadorAnimal, Medicion, Ranch, Vinculo
 from .services import IdentifierConflictError, ValidationError, create_measurement, create_folio_for_stay, create_identifier
 
 
@@ -214,6 +214,20 @@ class FolioEstanciaTests(TestCase):
         self.assertEqual(IdentificadorAnimal.objects.filter(tipo="SINIIGA", valor="000777", emisor="SINIIGA").count(), 2)
         self.assertEqual(IdentificadorAnimal.objects.filter(animal=animal_a, status="ACTIVE").count(), 1)
         self.assertEqual(replacement.animal_id, animal_a.pk)
+
+    def test_service_created_records_have_created_by_type_user(self):
+        animal, stay = self._animal_and_stay(self.ranch_a)
+        folio = create_folio_for_stay(author=self.owner_a, stay=stay, ranch=self.ranch_a, folio="CREATED-USER", valid_from=timezone.now())
+        measurement = create_measurement(author=self.owner_a, animal=animal, stay=stay, type="WEIGHT", value="3.50", unit="kg", effective_date="2026-11-10", responsible=self.owner_a)
+        identifier = create_identifier(author=self.owner_a, animal=animal, ranch=self.ranch_a, tipo="TAG", valor="TAG-USER", emisor="RANCHO", valid_from=timezone.now())
+        self.assertEqual(folio.created_by_type, "USER")
+        self.assertEqual(measurement.created_by_type, "USER")
+        self.assertEqual(identifier.created_by_type, "USER")
+
+    def test_model_length_limits_and_birth_protection(self):
+        self.assertEqual(FolioEstancia._meta.get_field("motivo").max_length, 1000)
+        self.assertEqual(Vinculo._meta.get_field("revocation_reason").max_length, 1000)
+        self.assertEqual(CriaParto._meta.get_field("birth").remote_field.on_delete, __import__("django.db.models", fromlist=["PROTECT"]).PROTECT)
 
     def test_folio_and_identifier_reject_invalid_types_and_preserve_leading_zeroes(self):
         animal, stay = self._animal_and_stay(self.ranch_a)
