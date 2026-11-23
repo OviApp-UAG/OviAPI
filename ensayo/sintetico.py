@@ -29,6 +29,16 @@ def cargar_base_sintetica():
                 cuenta.save(update_fields=['password'])
             cuentas[usuario] = cuenta
 
+        # Cuentas de verificación (API-005): contacto declarado y sin verificar, sin vínculos.
+        for usuario, info in datos.CUENTAS_VERIFICACION.items():
+            cuenta, creada = User.objects.get_or_create(
+                username=usuario,
+                defaults={'nombre': info['nombre'], 'phone': info['telefono'], 'email': info['correo']},
+            )
+            if creada:
+                cuenta.set_unusable_password()
+                cuenta.save(update_fields=['password'])
+
         ranchos = {}
         for rancho_id, letra, duena in (
             (datos.RANCHO_A, 'A', datos.CUENTA_A),
@@ -110,4 +120,7 @@ def cargar_base_sintetica():
                     'updated_by': responsable,
                 },
             )
-    return {'cuentas': len(cuentas), 'ranchos': len(ranchos), 'animales': len(datos.ANIMALES)}
+    return {
+        'cuentas': len(cuentas), 'cuentas_verificacion': len(datos.CUENTAS_VERIFICACION),
+        'ranchos': len(ranchos), 'animales': len(datos.ANIMALES),
+    }

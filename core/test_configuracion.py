@@ -220,13 +220,22 @@ modulos = sorted(m for m in sys.modules if m.split('.')[0] == 'ensayo' or 'setti
 print(json.dumps({
     'DEBUG': settings.DEBUG, 'INSTALLED_APPS': list(settings.INSTALLED_APPS),
     'MIDDLEWARE': list(settings.MIDDLEWARE), 'rutas': rutas, 'vistas': vistas,
+    'AUTENTICACION': list(settings.REST_FRAMEWORK.get('DEFAULT_AUTHENTICATION_CLASSES', [])),
+    'ENTREGA': [settings.VERIFICATION_DELIVERY_BACKEND],
     'urlconfs': urlconfs, 'modulos_ensayo': modulos,
 }))
 '''
 
 
 def cargar_configuracion(**variables):
-    entorno = {k: v for k, v in os.environ.items() if not k.startswith(('DJANGO_', 'DB_'))}
+    # El proceso de pruebas ya cargó el .env de quien desarrolla, así que su
+    # entorno trae esos valores. Se quita toda variable que settings.py lee,
+    # sea cual sea su nombre: la carga simulada solo ve lo que pasa la prueba.
+    leidas = variables_leidas_por_settings()
+    entorno = {
+        k: v for k, v in os.environ.items()
+        if k not in leidas and not k.startswith(('DJANGO_', 'DB_'))
+    }
     entorno.update(variables)
     resultado = subprocess.run(
         [sys.executable, '-c', CARGAR_CONFIGURACION], cwd=RAIZ, env=entorno,
@@ -282,7 +291,7 @@ class CargaConfiguracionTests(SimpleTestCase):
             palabras = re.split(r'[^a-z0-9]+', texto.lower())
             return any(p.startswith(('test', 'ensayo', 'prueba')) for p in palabras)
 
-        for grupo in ('INSTALLED_APPS', 'MIDDLEWARE', 'rutas', 'vistas', 'urlconfs'):
+        for grupo in ('INSTALLED_APPS', 'MIDDLEWARE', 'AUTENTICACION', 'ENTREGA', 'rutas', 'vistas', 'urlconfs'):
             for valor in datos[grupo]:
                 with self.subTest(grupo=grupo, valor=valor):
                     self.assertFalse(sospechoso(valor), f'{grupo} incluye material de ensayo o prueba.')

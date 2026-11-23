@@ -14,3 +14,23 @@ class AltaCanario(models.Model):
     pid = models.PositiveIntegerField()
     hilo = models.CharField(max_length=32)
     creada = models.DateTimeField(auto_now_add=True)
+
+
+class CodigoEnsayo(models.Model):
+    """Buzón de ENSAYO de la entrega de códigos (``ensayo.entrega.EntregaEnsayo``).
+
+    Solo existe en la base ``*_ensayo`` que crea y borra el conductor. Guarda el código que
+    generó ``accounts.services`` para el destino declarado (ficticio) y lo hace dentro de la
+    misma transacción del desafío: si el desafío se revierte, el código también. El conductor
+    lo lee por ``/api/ensayo/verificacion/``. No es un atajo: el código lo genera el servicio
+    real con ``secrets`` y la confirmación usa la ruta real del producto.
+    """
+
+    canal = models.CharField(max_length=10)
+    destino = models.CharField(max_length=254)
+    codigo = models.CharField(max_length=6)
+    pid = models.PositiveIntegerField()
+    creado = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['canal', 'destino', 'id'], name='codigo_ensayo_destino_idx')]

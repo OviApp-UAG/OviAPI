@@ -17,10 +17,15 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import include, path
 
+from accounts.urls import urlpatterns as accounts_v1_urlpatterns
 from core.urls import legacy_urlpatterns
+from core.urls import urlpatterns as core_v1_urlpatterns
+
+# Un solo espacio de nombres por versión: NamespaceVersioning lo usa como request.version.
+v1_urlpatterns = [*core_v1_urlpatterns, *accounts_v1_urlpatterns]
 
 urlpatterns = [
     path('admin/', admin.site.urls),
-    path('api/v1/', include('core.urls', namespace='v1')),
+    path('api/v1/', include((v1_urlpatterns, 'core'), namespace='v1')),
     path('api/', include((legacy_urlpatterns, 'core'))),
 ]

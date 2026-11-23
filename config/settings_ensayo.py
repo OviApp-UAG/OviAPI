@@ -17,6 +17,8 @@ verificar_bandera(os.environ)
 from config.settings import *  # noqa: E402,F401,F403
 from config.settings import DATABASES as _DATABASES_NORMALES  # noqa: E402
 from config.settings import INSTALLED_APPS as _APPS_NORMALES  # noqa: E402
+from config.settings import MIDDLEWARE as _MIDDLEWARE_NORMAL  # noqa: E402
+from config.settings import REST_FRAMEWORK as _REST_FRAMEWORK_NORMAL  # noqa: E402
 
 DATABASES = {
     alias: {**conf, 'OPTIONS': {**conf.get('OPTIONS', {})}}
@@ -36,3 +38,22 @@ DEBUG = False
 
 # Habilita la autenticación de ensayo (defensa adicional a no instalar la app).
 OVIAPI_ENSAYO_ACTIVO = True
+
+# API-005 sin inicio de sesión (API-006 no existe): las rutas reales de verificación aceptan,
+# además de la sesión, la cuenta sintética de ensayo. La clase solo actúa en esas tres rutas
+# y solo con cuentas qa-ensayo-vf-NN (ver ensayo/autenticacion.py).
+REST_FRAMEWORK = {
+    **_REST_FRAMEWORK_NORMAL,
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        *_REST_FRAMEWORK_NORMAL['DEFAULT_AUTHENTICATION_CLASSES'],
+        'ensayo.autenticacion.AutenticacionEnsayoVerificacion',
+    ],
+}
+
+# Marca cada respuesta con el proceso y el hilo que la atendió, para medir el reparto
+# también en las rutas del producto. Va primero para cubrir también los errores.
+MIDDLEWARE = ['ensayo.middleware.ProcesoEnsayoMiddleware', *_MIDDLEWARE_NORMAL]
+
+# La entrega de códigos, la versión del aviso, los límites y TRUSTED_PROXY_COUNT llegan por el
+# entorno que fija tools/ensayo_concurrencia.py (sin leer .env); el conductor comprueba los
+# valores efectivos en /api/ensayo/configuracion/ antes de empezar.
