@@ -135,11 +135,6 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
         bearer_claims = self._bearer_claims(request)
-        try:
-            authenticated = super().authenticate(request)
-        except AuthenticationFailed:
-            authenticated = None
-
         raw_refresh = request.COOKIES.get("ovi_refresh_token")
         resolved_cookie = None
         if raw_refresh:
@@ -149,20 +144,27 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
 
         if bearer_claims is not None and resolved_cookie is not None:
             user_id, session_id = bearer_claims
-            cookie_user, cookie_session = resolved_cookie
+            cookie_user, cookie_session, _ = resolved_cookie
             if cookie_session.pk != session_id or cookie_user.public_id != user_id:
                 raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
-        if authenticated is not None:
-            return authenticated
-        if bearer_claims is not None:
-            return self._authenticate_claims(*bearer_claims)
         if resolved_cookie is not None:
-            user, session = resolved_cookie
+            _, _, token_record = resolved_cookie
+            request.reauthentication_refresh_token_id = token_record.pk
+
+        if bearer_claims is not None:
+            try:
+                return self._authenticate_claims(*bearer_claims)
+            except AuthenticationFailed:
+                if resolved_cookie is None:
+                    raise
+
+        if resolved_cookie is not None:
+            user, session, _ = resolved_cookie
             if not user.phone_verified and not user.email_verified:
                 raise PermissionDenied()
             return user, session
-        return self._authenticate_ignoring_expiration(request)
+        raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
     @classmethod
     def _bearer_claims(cls, request):
@@ -211,20 +213,6 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
         ):
             raise TokenError("Missing or invalid required claims")
         return payload
-
-    @staticmethod
-    def _authenticate_ignoring_expiration(request):
-        header = request.META.get("HTTP_AUTHORIZATION")
-        parts = header.split() if header else []
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            raise AuthenticationFailed(AUTHENTICATION_ERROR)
-        try:
-            payload = OviReauthenticationJWTAuthentication._decode_access_payload(parts[1])
-        except (jwt.PyJWTError, TokenBackendError, TokenError, TypeError, ValueError, KeyError):
-            raise AuthenticationFailed(AUTHENTICATION_ERROR) from None
-        user_id = _uuid_claim(payload.get(api_settings.USER_ID_CLAIM))
-        session_id = _uuid_claim(payload.get("session_id"))
-        return OviReauthenticationJWTAuthentication._authenticate_claims(user_id, session_id)
 
     @staticmethod
     def _authenticate_claims(user_id, session_id):

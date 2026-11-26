@@ -34,7 +34,14 @@ from django.contrib.auth.hashers import check_password, make_password
 from django.db import IntegrityError, connection, transaction
 from django.db.models.functions import Lower
 from django.utils import timezone
-from rest_framework.exceptions import ErrorDetail, NotFound, PermissionDenied, Throttled, ValidationError
+from rest_framework.exceptions import (
+    AuthenticationFailed,
+    ErrorDetail,
+    NotFound,
+    PermissionDenied,
+    Throttled,
+    ValidationError,
+)
 from rest_framework_simplejwt.backends import TokenBackendError
 from rest_framework_simplejwt.exceptions import TokenError as JWTTokenError
 from rest_framework_simplejwt.settings import api_settings as jwt_api_settings
@@ -604,7 +611,7 @@ def resolve_reauthentication_refresh(raw_token):
         or current >= record.expires_at
     ):
         return None
-    return user, session
+    return user, session, record
 
 
 def refresh_session_id(raw_token):
@@ -791,15 +798,33 @@ def revoke_user_sessions(*, user, acting_session, origin_fingerprint_value, reas
     return current
 
 
-def reauthenticate_session(*, session, password, origin_fingerprint_value):
-    """Revalida contraseña, actualiza actividad y evidencia reciente sin ampliar la sesión."""
+def reauthenticate_session(
+    *, session, password, origin_fingerprint_value, refresh_token_id=None,
+):
+    """Revalida credenciales bajo bloqueo sin ampliar la vigencia de la sesión."""
     with transaction.atomic():
+        # Mantener el mismo orden de bloqueo que rotate_refresh_token: sesión y luego token.
         locked = SesionDispositivo.objects.select_for_update().select_related("user").filter(
             pk=session.pk, status="ACTIVE",
         ).first()
         if locked is None:
             return None
+
+        token_record = None
+        if refresh_token_id is not None:
+            token_record = TokenRenovacion.objects.select_for_update().filter(
+                pk=refresh_token_id, session=locked,
+            ).first()
+            if token_record is None:
+                raise AuthenticationFailed("Se requieren credenciales válidas.")
+
         current = now()
+        if token_record is not None and (
+            token_record.consumed_at is not None
+            or token_record.revoked_at is not None
+            or current >= token_record.expires_at
+        ):
+            raise AuthenticationFailed("Se requieren credenciales válidas.")
         if (
             locked.absolute_expires_at <= current
             or locked.user.status != "ACTIVE"

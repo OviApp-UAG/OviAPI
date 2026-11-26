@@ -514,6 +514,57 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         self.assertEqual(session.reauthenticated_at, locked_time)
         self.assertEqual(session.last_user_activity_at, locked_time)
 
+    def test_reauthenticate_rejects_refresh_consumed_after_authentication(self):
+        web_client = APIClient(enforce_csrf_checks=True)
+        csrf_headers = self.csrf(web_client)
+        with patch("accounts.services.now", return_value=self.current):
+            login_response = self.login(client_type="WEB", client=web_client, **csrf_headers)
+        self.assertEqual(login_response.status_code, 200, login_response.content)
+        session = SesionDispositivo.objects.get(pk=self.data(login_response)["session_id"])
+        refresh_token = web_client.cookies["ovi_refresh_token"].value
+        previous_reauthenticated_at = session.reauthenticated_at
+
+        auth_completed = Event()
+        allow_reauthentication = Event()
+        real_reauthenticate = services.reauthenticate_session
+
+        def delay_before_reauthentication_lock(**kwargs):
+            connections.close_all()
+            try:
+                auth_completed.set()
+                if not allow_reauthentication.wait(timeout=10):
+                    raise TimeoutError("No se permitió continuar la reautenticación.")
+                return real_reauthenticate(**kwargs)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with patch(
+                "accounts.views.services.reauthenticate_session",
+                side_effect=delay_before_reauthentication_lock,
+            ):
+                reauthentication = executor.submit(
+                    web_client.post,
+                    "/api/v1/auth/reauthenticate/",
+                    {"password": self.password},
+                    format="json",
+                    **csrf_headers,
+                )
+                try:
+                    self.assertTrue(auth_completed.wait(timeout=10))
+                    rotated = services.rotate_refresh_token(
+                        raw_token=refresh_token,
+                        origin_fingerprint_value="c" * 64,
+                    )
+                    self.assertIsNotNone(rotated)
+                finally:
+                    allow_reauthentication.set()
+                response = reauthentication.result(timeout=15)
+
+        self.assert_api_error(response, 401, "AUTHENTICATION_REQUIRED")
+        session.refresh_from_db()
+        self.assertEqual(session.reauthenticated_at, previous_reauthenticated_at)
+
     def test_reauthenticate_rejects_expired_bearer_when_cookie_is_another_session(self):
         client_a = APIClient(enforce_csrf_checks=True)
         csrf_a = self.csrf(client_a)
@@ -759,11 +810,15 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         user_locked = Event()
         release_user = Event()
         advisory_acquired = Event()
+        backend_pids = {}
 
         def suspend_account():
             connections.close_all()
             try:
                 with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT pg_backend_pid()")
+                        backend_pids["suspender"] = cursor.fetchone()[0]
                     User.objects.select_for_update().get(pk=self.user.pk)
                     user_locked.set()
                     if not release_user.wait(timeout=10):
@@ -776,6 +831,9 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
 
         def observe_advisory_lock(namespace, value):
             real_advisory_lock(namespace, value)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                backend_pids["revoker"] = cursor.fetchone()[0]
             advisory_acquired.set()
 
         def revoke_all():
@@ -801,8 +859,32 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
             suspender = executor.submit(suspend_account)
             self.assertTrue(user_locked.wait(timeout=10))
             revoker = executor.submit(revoke_all)
-            self.assertTrue(advisory_acquired.wait(timeout=10))
-            release_user.set()
+            try:
+                self.assertTrue(advisory_acquired.wait(timeout=10))
+                deadline = time.monotonic() + 10
+                waiting_for_user_lock = False
+                while time.monotonic() < deadline:
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "SELECT wait_event_type, pg_blocking_pids(pid) "
+                            "FROM pg_stat_activity WHERE pid = %s",
+                            [backend_pids["revoker"]],
+                        )
+                        activity = cursor.fetchone()
+                    if (
+                        activity is not None
+                        and activity[0] == "Lock"
+                        and backend_pids["suspender"] in activity[1]
+                    ):
+                        waiting_for_user_lock = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(
+                    waiting_for_user_lock,
+                    "La conexión revocadora no esperó el bloqueo de la fila de usuario en PostgreSQL.",
+                )
+            finally:
+                release_user.set()
             suspender.result(timeout=15)
             result = revoker.result(timeout=15)
 

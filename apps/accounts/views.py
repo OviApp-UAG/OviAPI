@@ -414,6 +414,7 @@ class ReauthenticateView(JWTAuthAPIView):
             session=session,
             password=serializer.validated_data["password"],
             origin_fingerprint_value=client_origin(request),
+            refresh_token_id=getattr(request, "reauthentication_refresh_token_id", None),
         )
         if current is None:
             raise AuthenticationFailed(BEARER_ERROR)
