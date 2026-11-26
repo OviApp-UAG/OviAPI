@@ -655,12 +655,14 @@ class ChallengeTests(APIAssertions, TestCase):
         challenge = DesafioVerificacion.objects.get(pk=challenge_id)
         self.assertEqual((challenge.status, challenge.attempts), ('PENDING', 0))
 
-    def test_unauthenticated_requests_are_rejected(self):
-        # Con SessionAuthentication DRF responde 403 (no hay WWW-Authenticate);
-        # el 401 del contrato llega con el autenticador de API-006.
+    def test_unauthenticated_requests_are_rejected_with_bearer_challenge(self):
         anonymous = APIClient()
-        self.assert_api_error(self.request_phone(anonymous), 403, 'PERMISSION_DENIED')
-        self.assert_api_error(self.confirm(uuid.uuid4(), '123456', anonymous), 403, 'PERMISSION_DENIED')
+        phone_response = self.request_phone(anonymous)
+        self.assert_api_error(phone_response, 401, 'AUTHENTICATION_REQUIRED')
+        self.assertEqual(phone_response['WWW-Authenticate'], 'Bearer')
+        confirm_response = self.confirm(uuid.uuid4(), '123456', anonymous)
+        self.assert_api_error(confirm_response, 401, 'AUTHENTICATION_REQUIRED')
+        self.assertEqual(confirm_response['WWW-Authenticate'], 'Bearer')
         self.assertEqual(DesafioVerificacion.objects.count(), 0)
 
 

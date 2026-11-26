@@ -39,8 +39,8 @@ DEBUG = False
 # Habilita la autenticación de ensayo (defensa adicional a no instalar la app).
 OVIAPI_ENSAYO_ACTIVO = True
 
-# API-005 sin inicio de sesión (API-006 no existe): las rutas reales de verificación aceptan,
-# además de la sesión, la cuenta sintética de ensayo. La clase solo actúa en esas tres rutas
+# El ensayo conserva una cuenta sintética adicional para las rutas reales de API-005.
+# API-006 sigue disponible como autenticación normal; esta clase solo actúa en esas tres rutas
 # y solo con cuentas qa-ensayo-vf-NN (ver ensayo/autenticacion.py).
 REST_FRAMEWORK = {
     **_REST_FRAMEWORK_NORMAL,

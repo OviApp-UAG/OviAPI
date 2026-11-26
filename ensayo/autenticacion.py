@@ -8,7 +8,7 @@ Garantías de aislamiento:
 - solo la usan las vistas de ``ensayo.views``, montadas únicamente por ``config.settings_ensayo``;
 - además exige ``settings.OVIAPI_ENSAYO_ACTIVO`` (solo lo define ``settings_ensayo``);
 - solo acepta los usuarios sintéticos listados, nunca una cuenta arbitraria.
-La autenticación del producto (ADR-004) no existe aún y no debe derivarse de esta clase.
+La autenticación del producto (ADR-004) se implementa en accounts.authentication; no debe derivarse de esta clase.
 """
 
 from django.conf import settings
@@ -52,8 +52,8 @@ class AutenticacionEnsayo(BaseAuthentication):
 class AutenticacionEnsayoVerificacion(AutenticacionEnsayo):
     """Autenticación de ENSAYO para las rutas reales de verificación de API-005.
 
-    El inicio de sesión del producto (API-006) aún no existe. ``config.settings_ensayo`` agrega
-    esta clase al final de ``DEFAULT_AUTHENTICATION_CLASSES`` para que el conductor ejercite
+    ``config.settings_ensayo`` agrega esta clase al final de ``DEFAULT_AUTHENTICATION_CLASSES``
+    para que el conductor ejercite
     las rutas reales ``auth/phone-verifications/``, ``auth/email-verifications/`` y
     ``auth/verifications/{id}/confirm/`` sin copiarlas. Además de las garantías de la clase
     base:

@@ -1,0 +1,92 @@
+from datetime import timedelta
+from uuid import UUID
+
+from django.db import transaction
+from rest_framework.authentication import BaseAuthentication
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.settings import api_settings
+from rest_framework_simplejwt.tokens import AccessToken
+
+from .models import SesionDispositivo, TokenRenovacion, User
+
+
+AUTHENTICATION_ERROR = "Se requieren credenciales válidas."
+WEB_IDLE_TTL = timedelta(minutes=30)
+
+
+def _uuid_claim(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return UUID(value)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+class OviJWTAuthentication(BaseAuthentication):
+    """Autenticación JWT con consulta en línea de cuenta y sesión por dispositivo."""
+
+    def authenticate_header(self, request):
+        return "Bearer"
+
+    def authenticate(self, request):
+        header = request.META.get("HTTP_AUTHORIZATION")
+        if not header:
+            return None
+        parts = header.split()
+        if not parts or parts[0].lower() != "bearer":
+            return None
+        if len(parts) != 2:
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+        raw_token = parts[1]
+
+        try:
+            token = AccessToken(raw_token)
+            if token.get("token_type") != "access":
+                raise TokenError("Wrong token type")
+            user_id = _uuid_claim(token.get(api_settings.USER_ID_CLAIM))
+            session_id = _uuid_claim(token.get("session_id"))
+            jti = token.get(api_settings.JTI_CLAIM)
+            if user_id is None or session_id is None or not isinstance(jti, str) or not jti:
+                raise TokenError("Missing required claims")
+        except (TokenError, TypeError, ValueError, KeyError):
+            raise AuthenticationFailed(AUTHENTICATION_ERROR) from None
+
+        user = User.objects.filter(public_id=user_id, status="ACTIVE", is_active=True).first()
+        if user is None:
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+        session = SesionDispositivo.objects.select_related("user").filter(
+            pk=session_id, user=user, status="ACTIVE",
+        ).first()
+        if session is None:
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        from .services import now
+
+        current = now()
+        if current >= session.absolute_expires_at:
+            with transaction.atomic():
+                SesionDispositivo.objects.filter(pk=session.pk, status="ACTIVE").update(status="EXPIRED")
+                TokenRenovacion.objects.filter(session=session, revoked_at__isnull=True).update(revoked_at=current)
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        blocked = (
+            session.client_type == "WEB"
+            and current - session.last_user_activity_at >= WEB_IDLE_TTL
+        )
+        route = request.path_info
+        allowed_while_blocked = (
+            request.method == "POST"
+            and route in {
+                "/api/v1/auth/reauthenticate/",
+                "/api/v1/auth/logout/",
+            }
+        )
+        if blocked and not allowed_while_blocked:
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        if not blocked and route != "/api/v1/auth/refresh/":
+            session.last_user_activity_at = current
+            session.save(update_fields=["last_user_activity_at"])
+        return user, session

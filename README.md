@@ -7,10 +7,10 @@ API REST compartida de OviApp para el móvil y el portal de asociación. Base in
 - Proyecto Django en config y aplicación core con GET /api/health/.
 - Modelo de usuario extensible en accounts y su migración inicial; administrador de Django.
 - Configuración mediante .env, zona America/Mexico_City y español de México.
-- CORS limitado a los orígenes locales del portal. Los endpoints futuros requieren autenticación por defecto.
+- CORS limitado a los orígenes locales del portal. La autenticación JWT consulta cuenta y sesión en línea; los endpoints nuevos requieren autenticación por defecto.
 - Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
 
-Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación». La autenticación del producto, el RBAC, los módulos del rancho, S3 y la sincronización se implementarán según el SRS. La sesión del administrador no representa el flujo de acceso definitivo del móvil.
+Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. La sesión del administrador no representa el flujo de acceso del móvil.
 
 ## Arranque con Docker Desktop
 
@@ -425,11 +425,10 @@ la configuración normal y no hay atajo en `accounts/`.
 - **Sin proveedor de SMS ni correo no hay verificación real.** Por omisión pedir
   un código responde 503. Conforme a SRS §1.1 la demostración no afirma
   identidades verificadas.
-- **Sin API-006 no hay forma de autenticarse** contra las rutas de verificación
-  fuera de las pruebas (`force_authenticate`) y del ensayo de concurrencia (cuenta
-  sintética de ensayo, solo con `config.settings_ensayo`). Hoy la autenticación configurada
-  es `SessionAuthentication`, que responde 403 en lugar del 401 del contrato a
-  una petición anónima; el autenticador de API-006 debe corregirlo.
+- **Sesiones del producto.** API-006 agrega autenticación JWT con consulta en
+  línea de cuenta/sesión; las rutas de verificación aceptan el Bearer de una sesión
+  activa. `config.settings_ensayo` conserva su autenticador sintético aislado para
+  las pruebas de concurrencia.
 - **Contraseñas comprometidas.** La regla 2.5 exige bloquearlas; requiere un
   servicio externo y no está implementado. `CommonPasswordValidator` solo usa la
   lista local de Django.
@@ -462,8 +461,8 @@ la configuración normal y no hay atajo en `accounts/`.
   proveedor.
 - **Dominios internacionalizados** (correo con dominio no ASCII) se rechazan;
   admitirlos requiere convertirlos a punycode de forma correcta.
-- `GET`/`PATCH auth/me/`, inicio de sesión, recuperación y cambios de contacto
-  pertenecen a otros issues.
+- Recuperación de cuenta, cambios/reasignación de contacto y MFA pertenecen a
+  issues posteriores; el prototipo no integra proveedores ni códigos OTP/TOTP.
 - **Lo que el ensayo bajo Gunicorn aún no comprueba.** La verificación con la
   sesión real del producto (se usa la autenticación de ensayo), la entrega por
   un proveedor real (latencia y fallos con los bloqueos tomados), el escenario
@@ -481,6 +480,69 @@ la configuración normal y no hay atajo en `accounts/`.
   `PRIVACY_NOTICE_VERSION=dev-provisional-0` impide arrancar con DEBUG falso,
   como debe. Por eso la corrida en Docker que monta el repositorio usa
   `PYTHON_DOTENV_DISABLED=1`, y el ensayo de concurrencia nunca lee `.env`.
+
+## API-006: sesiones por dispositivo
+
+Implementa el acceso por identificador verificado, sesiones centralizadas por dispositivo,
+renovación rotatoria y revocable, bloqueo web por inactividad, reautenticación y perfil propio
+(RF-01, RNF-02, ADR-004 v1.0 y DOC-002 §1.6.3). No implementa verificación OTP/SMS ni TOTP/MFA;
+`django-otp` queda fuera del prototipo.
+
+Todas las rutas usan `SafeJSONParser`, `StrictSerializer` para cuerpos y el envoltorio común.
+Las respuestas bajo `/api/v1/auth/` llevan `Cache-Control: no-store`.
+
+### Rutas
+
+| Ruta | Acceso | Entrada | Resultado |
+|---|---|---|---|
+| `POST /api/v1/auth/login/` | Público; WEB protegido por CSRF | `identifier`, `password`, `client_type`, `device_id`, `device_name?` | 200 con Bearer (15 min), `session_id` y usuario. Móvil recibe `refresh_token` JSON; WEB recibe cookie HttpOnly |
+| `POST /api/v1/auth/refresh/` | Refresh actual; WEB/cookie requiere CSRF | `refresh_token` móvil o cookie | 200: nuevo acceso y renovación del mismo canal; nunca extiende el máximo absoluto de 30 días |
+| `POST /api/v1/auth/logout/` | Bearer válido o refresh actual | `{}` o `refresh_token` móvil | 204, revoca esta sesión y limpia cookie web |
+| `POST /api/v1/auth/logout-all/` | Bearer y reautenticación ≤5 min | `{}` | 204, revoca todas las sesiones de la cuenta |
+| `GET /api/v1/auth/me/` | Bearer válido | Sin cuerpo | 200 perfil propio y vínculos activos/vigentes |
+| `PATCH /api/v1/auth/me/` | Bearer válido; WEB/cookie requiere CSRF | `nombre`, `base_version` | 200 perfil/versionado; versión obsoleta devuelve 409 `VERSION_CONFLICT` |
+| `POST /api/v1/auth/reauthenticate/` | Bearer válido; disponible con bloqueo web | `password` | 200 `authenticated_at` y `valid_until` (5 min); no extiende sesión absoluta |
+
+### Reglas de sesión y credenciales
+
+- El login normaliza teléfono o correo y busca solo contactos verificados. Siempre comprueba
+  contraseña contra un hash real o señuelo; cuenta inexistente, contacto no verificado,
+  contraseña incorrecta, cuenta suspendida/cerrada o inactiva reciben el mismo 401
+  `AUTHENTICATION_REQUIRED` y `WWW-Authenticate: Bearer`.
+- Access JWT usa `public_id` en `user_id`, `session_id`, `jti` y `token_type`; la API valida firma,
+  expiración, cuenta y sesión en base de datos en cada solicitud. No confía en roles/permisos
+  dentro del JWT. `SessionAuthentication` se conserva después del autenticador Ovi JWT.
+- `SesionDispositivo.absolute_expires_at` es `started_at + 30 días` e inmutable. Cada renovación
+  bloquea en PostgreSQL el token y la sesión, consume una sola vez el `jti` y registra el nuevo
+  `jti` sin guardar credenciales en claro. Reutilizar un token consumido revoca toda la sesión
+  con motivo `REFRESH_REUSE_DETECTED`; los registros consumidos se conservan hasta el límite
+  absoluto. La revocación se comprueba en línea.
+- WEB se bloquea al alcanzar 30 minutos sin actividad. Renovar no cambia el reloj de actividad;
+  mientras está bloqueada solo se permite reautenticar o cerrar sesión. Una contraseña correcta
+  reinicia actividad y concede una ventana de 5 minutos, sin ampliar la sesión absoluta.
+- WEB recibe renovación únicamente en `ovi_refresh_token` (`HttpOnly`, `SameSite=Lax`, sin
+  `Domain`, ruta `/api/v1/auth/`, `Secure` si `DEBUG=False`). Login WEB, cookie presente y las
+  acciones WEB protegidas validan CSRF incluso si el cuerpo se etiqueta como MOBILE. Móvil
+  recibe su renovación en JSON.
+- `RegistroSeguridadSesion` conserva solo eventos, usuario/sesión opcionales, hora y huella HMAC
+  del origen; no registra IP cruda, contraseñas, códigos ni tokens. Los adaptadores de
+  `accounts/session_adapters.py` derivan sesión y frescura desde el servidor. Como no hay MFA,
+  password reciente no se presenta como TOTP y la política sensible de API-008 sigue denegando
+  hasta que una implementación posterior verifique el factor independiente.
+
+### Verificación
+
+```powershell
+docker compose exec api python manage.py makemigrations --check
+docker compose exec api python manage.py migrate
+docker compose exec api python manage.py check
+docker compose exec api python manage.py test accounts.test_sessions
+```
+
+`accounts/test_sessions.py` comprueba login por teléfono/correo verificados, JWT de 15 minutos,
+rotación y reutilización concurrente, expiración absoluta, cookies/CSRF, bloqueo web, reautenticación,
+logout/logout-all, perfil versionado y adaptadores contra PostgreSQL. La suite completa se ejecuta
+con `docker compose exec api python manage.py test`.
 
 ## API-055: auditoría inmutable
 

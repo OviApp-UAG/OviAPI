@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import logging
 import math
+import re
 import secrets
 import struct
 import uuid
@@ -28,17 +29,28 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
 from django.db import IntegrityError, connection, transaction
 from django.db.models.functions import Lower
 from django.utils import timezone
 from rest_framework.exceptions import ErrorDetail, NotFound, PermissionDenied, Throttled, ValidationError
+from rest_framework_simplejwt.exceptions import TokenError as JWTTokenError
+from rest_framework_simplejwt.settings import api_settings as jwt_api_settings
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.core.exceptions import ServiceUnavailable, StateConflict
 from apps.auditing.services import ambito_cuenta, registrar_auditoria
 
-from .contacts import canonical_contact, same_contact
+from .contacts import ContactFormatError, canonical_contact, normalize_email, normalize_phone, same_contact
 from .delivery import DeliveryUnavailable, get_delivery_backend
-from .models import DesafioVerificacion, RegistroOrigen, User
+from .models import (
+    DesafioVerificacion,
+    RegistroOrigen,
+    RegistroSeguridadSesion,
+    SesionDispositivo,
+    TokenRenovacion,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -369,3 +381,286 @@ def confirm_challenge(*, user, challenge_id, code):
     if not result.ok:
         raise ValidationError({'code': [ErrorDetail('El código no es válido.', code='invalid')]})
     return result.challenge
+
+
+# --- Acceso y sesiones de dispositivo (API-006) --------------------------------------------
+
+SESSION_TTL = timedelta(days=30)
+ACCESS_TTL = timedelta(minutes=15)
+WEB_IDLE_TTL = timedelta(minutes=30)
+REAUTHENTICATION_TTL = timedelta(minutes=5)
+_DUMMY_PASSWORD_HASH = make_password(secrets.token_urlsafe(32))
+
+
+def _security_event(*, event, origin_fingerprint_value, user=None, session=None, created_at=None):
+    """Guarda únicamente tipo de evento, identidad opcional y huella HMAC de origen."""
+    return RegistroSeguridadSesion.objects.create(
+        event=event,
+        origin_fingerprint=origin_fingerprint_value,
+        user=user,
+        session=session,
+        created_at=created_at or now(),
+    )
+
+
+def _login_candidate(identifier):
+    phone_like = identifier.startswith("+") or bool(re.fullmatch(r"[0-9()\s-]+", identifier))
+    if phone_like:
+        return "PHONE", normalize_phone(identifier)
+    return "EMAIL", normalize_email(identifier).lower()
+
+
+def login_account(*, identifier, password, client_type, device_id, device_name, origin_fingerprint_value):
+    """Comprueba contacto verificado y contraseña sin revelar cuál comprobación falló."""
+    try:
+        channel, canonical = _login_candidate(identifier)
+    except ContactFormatError:
+        check_password(password, _DUMMY_PASSWORD_HASH)
+        _security_event(event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value)
+        return None
+
+    if channel == "PHONE":
+        user = User.objects.filter(phone=canonical, phone_verified=True).first()
+    else:
+        user = User.objects.annotate(email_canonical=Lower("email")).filter(
+            email_canonical=canonical, email_verified=True,
+        ).first()
+
+    password_ok = check_password(password, user.password if user is not None else _DUMMY_PASSWORD_HASH)
+    if user is None or not password_ok:
+        _security_event(
+            event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value, user=user,
+        )
+        return None
+
+    with transaction.atomic():
+        user = User.objects.select_for_update().filter(pk=user.pk).first()
+        if user is None or user.status != "ACTIVE" or not user.is_active:
+            _security_event(
+                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value, user=user,
+            )
+            return None
+        current = now()
+        session = SesionDispositivo.objects.create(
+            user=user,
+            device_id=device_id,
+            device_name=device_name,
+            client_type=client_type,
+            started_at=current,
+            absolute_expires_at=current + SESSION_TTL,
+            last_user_activity_at=current,
+            reauthenticated_at=current,
+        )
+        access_token, refresh_token, _ = _issue_session_tokens(session, current)
+        _security_event(
+            event="LOGIN_SUCCESS", origin_fingerprint_value=origin_fingerprint_value,
+            user=user, session=session, created_at=current,
+        )
+    return session, access_token, refresh_token
+
+
+def _issue_session_tokens(session, current):
+    """Emite tokens Simple JWT y registra solamente el jti de renovación."""
+    refresh = RefreshToken.for_user(session.user)
+    refresh["session_id"] = str(session.pk)
+    refresh["iat"] = int(current.timestamp())
+    refresh_expiry = min(current + SESSION_TTL, session.absolute_expires_at)
+    refresh["exp"] = int(refresh_expiry.timestamp())
+
+    access = refresh.access_token
+    access["session_id"] = str(session.pk)
+    access["iat"] = int(current.timestamp())
+    access["exp"] = int((current + ACCESS_TTL).timestamp())
+
+    TokenRenovacion.objects.create(
+        session=session,
+        jti=refresh[jwt_api_settings.JTI_CLAIM],
+        issued_at=current,
+        expires_at=refresh_expiry,
+    )
+    return str(access), str(refresh), refresh_expiry
+
+
+def _decode_refresh(raw_token):
+    try:
+        token = RefreshToken(raw_token)
+        user_id = uuid.UUID(str(token.get(jwt_api_settings.USER_ID_CLAIM)))
+        session_id = uuid.UUID(str(token.get("session_id")))
+        jti = token.get(jwt_api_settings.JTI_CLAIM)
+        if token.get("token_type") != "refresh" or not isinstance(jti, str) or not jti:
+            return None
+        return token, user_id, session_id, jti
+    except (JWTTokenError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _revoke_locked_session(session, *, current, reason, event, origin_fingerprint_value):
+    if session.status == "ACTIVE":
+        session.status = "REVOKED"
+        session.revoked_at = current
+        session.revocation_reason = reason
+        session.save(update_fields=["status", "revoked_at", "revocation_reason"])
+        TokenRenovacion.objects.filter(session=session, revoked_at__isnull=True).update(revoked_at=current)
+        _security_event(
+            event=event, origin_fingerprint_value=origin_fingerprint_value,
+            user=session.user, session=session, created_at=current,
+        )
+
+
+def refresh_client_type(raw_token):
+    decoded = _decode_refresh(raw_token)
+    if decoded is None:
+        return None
+    _, user_id, session_id, jti = decoded
+    record = TokenRenovacion.objects.select_related("session__user").filter(
+        jti=jti, session_id=session_id, session__user__public_id=user_id,
+    ).first()
+    return record.session.client_type if record is not None else None
+
+
+def rotate_refresh_token(*, raw_token, origin_fingerprint_value):
+    """Consume exactamente una vez el refresh; en reutilización revoca toda la sesión."""
+    decoded = _decode_refresh(raw_token)
+    if decoded is None:
+        return None
+    _, user_id, session_id, jti = decoded
+    reused = False
+    result = None
+    with transaction.atomic():
+        session = SesionDispositivo.objects.select_for_update().select_related("user").filter(
+            pk=session_id,
+        ).first()
+        if session is None:
+            return None
+        token_record = TokenRenovacion.objects.select_for_update().filter(
+            jti=jti, session=session,
+        ).first()
+        if token_record is None:
+            return None
+        current = now()
+        if session.status == "ACTIVE" and current >= session.absolute_expires_at:
+            session.status = "EXPIRED"
+            session.save(update_fields=["status"])
+            TokenRenovacion.objects.filter(session=session, revoked_at__isnull=True).update(revoked_at=current)
+            return None
+        if token_record.consumed_at is not None:
+            reused = True
+            _revoke_locked_session(
+                session, current=current, reason="REFRESH_REUSE_DETECTED",
+                event="REFRESH_REUSE_DETECTED", origin_fingerprint_value=origin_fingerprint_value,
+            )
+        elif (
+            token_record.revoked_at is not None
+            or current >= token_record.expires_at
+            or session.status != "ACTIVE"
+            or current >= session.absolute_expires_at
+            or session.user.public_id != user_id
+            or session.user.status != "ACTIVE"
+            or not session.user.is_active
+            or (
+                session.client_type == "WEB"
+                and current - session.last_user_activity_at >= WEB_IDLE_TTL
+            )
+        ):
+            return None
+        else:
+            token_record.consumed_at = current
+            token_record.save(update_fields=["consumed_at"])
+            access_token, refresh_token, _ = _issue_session_tokens(session, current)
+            _security_event(
+                event="REFRESH_ROTATED", origin_fingerprint_value=origin_fingerprint_value,
+                user=session.user, session=session, created_at=current,
+            )
+            result = session, access_token, refresh_token
+    if reused:
+        return "REUSE_DETECTED"
+    return result
+
+
+def resolve_refresh_session(*, raw_token, origin_fingerprint_value):
+    """Resuelve únicamente el refresh actual, para logout sin credencial Bearer."""
+    decoded = _decode_refresh(raw_token)
+    if decoded is None:
+        return None
+    _, user_id, session_id, jti = decoded
+    with transaction.atomic():
+        session = SesionDispositivo.objects.select_for_update().select_related("user").filter(
+            pk=session_id,
+        ).first()
+        if session is None:
+            return None
+        token_record = TokenRenovacion.objects.select_for_update().filter(
+            jti=jti, session=session,
+        ).first()
+        if token_record is None or token_record.consumed_at is not None or token_record.revoked_at is not None:
+            return None
+        current = now()
+        if (
+            token_record.session_id != session.pk
+            or token_record.expires_at <= current
+            or session.absolute_expires_at <= current
+            or session.status != "ACTIVE"
+            or session.user.public_id != user_id
+            or session.user.status != "ACTIVE"
+            or not session.user.is_active
+        ):
+            return None
+        _revoke_locked_session(
+            session, current=current, reason="LOGOUT", event="SESSION_REVOKED",
+            origin_fingerprint_value=origin_fingerprint_value,
+        )
+        return session
+
+
+def revoke_device_session(*, session, origin_fingerprint_value, reason="LOGOUT"):
+    current = now()
+    with transaction.atomic():
+        locked = SesionDispositivo.objects.select_for_update().filter(
+            pk=session.pk, status="ACTIVE",
+        ).first()
+        if locked is not None:
+            _revoke_locked_session(
+                locked, current=current, reason=reason, event="SESSION_REVOKED",
+                origin_fingerprint_value=origin_fingerprint_value,
+            )
+    return current
+
+
+def revoke_user_sessions(*, user, origin_fingerprint_value, reason="LOGOUT_ALL"):
+    current = now()
+    with transaction.atomic():
+        sessions = list(
+            SesionDispositivo.objects.select_for_update().filter(user=user, status="ACTIVE").order_by("id")
+        )
+        for session in sessions:
+            _revoke_locked_session(
+                session, current=current, reason=reason, event="SESSION_REVOKED",
+                origin_fingerprint_value=origin_fingerprint_value,
+            )
+    return current
+
+
+def reauthenticate_session(*, session, password, origin_fingerprint_value):
+    """Revalida contraseña, actualiza actividad y evidencia reciente sin ampliar la sesión."""
+    with transaction.atomic():
+        locked = SesionDispositivo.objects.select_for_update().select_related("user").filter(
+            pk=session.pk, status="ACTIVE",
+        ).first()
+        if locked is None:
+            return None
+        current = now()
+        if (
+            locked.absolute_expires_at <= current
+            or locked.user.status != "ACTIVE"
+            or not locked.user.is_active
+            or not check_password(password, locked.user.password)
+        ):
+            return None
+        locked.reauthenticated_at = current
+        locked.last_user_activity_at = current
+        locked.save(update_fields=["reauthenticated_at", "last_user_activity_at"])
+        _security_event(
+            event="REAUTHENTICATED", origin_fingerprint_value=origin_fingerprint_value,
+            user=locked.user, session=locked, created_at=current,
+        )
+        return current

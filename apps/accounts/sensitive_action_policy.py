@@ -72,6 +72,7 @@ class OperationGrant:
 class Factor(Enum):
     AUTHENTICATOR_TOTP = auto()
     SMS = auto()
+    PASSWORD = auto()
 
 
 class EvidenceOrigin(Enum):

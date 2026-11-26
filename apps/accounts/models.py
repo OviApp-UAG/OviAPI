@@ -1,4 +1,5 @@
 import uuid
+from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser, UserManager
@@ -155,3 +156,82 @@ class RegistroOrigen(models.Model):
 
     class Meta:
         indexes = [models.Index(fields=["origin_hash", "created_at"], name="registro_origin_created_idx")]
+
+
+class SesionDispositivo(models.Model):
+    CLIENT_TYPES = (("WEB", "Web"), ("MOBILE", "Móvil"))
+    STATUS_CHOICES = (("ACTIVE", "Activa"), ("REVOKED", "Revocada"), ("EXPIRED", "Vencida"))
+    ABSOLUTE_TTL = timedelta(days=30)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="device_sessions")
+    device_id = models.UUIDField()
+    device_name = models.CharField(max_length=120, blank=True, default="")
+    client_type = models.CharField(max_length=10, choices=CLIENT_TYPES)
+    started_at = models.DateTimeField()
+    absolute_expires_at = models.DateTimeField()
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="ACTIVE")
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revocation_reason = models.CharField(max_length=64, blank=True, default="")
+    last_user_activity_at = models.DateTimeField()
+    reauthenticated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["user", "status"], name="sesion_user_status_idx")]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(absolute_expires_at__gt=models.F("started_at")),
+                name="session_expiry_after_start",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            self.absolute_expires_at = self.started_at + self.ABSOLUTE_TTL
+        else:
+            original = type(self).objects.only("started_at", "absolute_expires_at").get(pk=self.pk)
+            if (self.started_at, self.absolute_expires_at) != (original.started_at, original.absolute_expires_at):
+                raise ValueError("El inicio y vencimiento absoluto de una sesión son inmutables.")
+        super().save(*args, **kwargs)
+
+
+class TokenRenovacion(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    session = models.ForeignKey(SesionDispositivo, on_delete=models.CASCADE, related_name="refresh_tokens")
+    jti = models.CharField(max_length=64, unique=True)
+    issued_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    def save(self, *args, **kwargs):
+        if self.expires_at > self.session.absolute_expires_at:
+            raise ValueError("Un token de renovación no puede sobrevivir a su sesión.")
+        super().save(*args, **kwargs)
+
+
+class RegistroSeguridadSesion(models.Model):
+    EVENT_CHOICES = (
+        ("LOGIN_SUCCESS", "Inicio correcto"),
+        ("LOGIN_FAILURE", "Inicio fallido"),
+        ("REFRESH_ROTATED", "Renovación rotada"),
+        ("REFRESH_REUSE_DETECTED", "Reutilización detectada"),
+        ("SESSION_REVOKED", "Sesión revocada"),
+        ("REAUTHENTICATED", "Reautenticación correcta"),
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="session_security_events",
+    )
+    session = models.ForeignKey(
+        SesionDispositivo, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="security_events",
+    )
+    event = models.CharField(max_length=32, choices=EVENT_CHOICES)
+    origin_fingerprint = models.CharField(max_length=64)
+    created_at = models.DateTimeField()
+
+    class Meta:
+        indexes = [models.Index(fields=["user", "created_at"], name="session_event_user_time_idx")]

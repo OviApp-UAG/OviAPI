@@ -1,21 +1,44 @@
+from datetime import timedelta
+
+from django.conf import settings
+from django.db.models import Q
+from django.middleware.csrf import CsrfViewMiddleware
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.auditing.services import ContextoAuditoria, ambito_cuenta
 from apps.core.exceptions import ServiceUnavailable
+from apps.core.versioning import update_versioned
+from apps.ranches.models import Vinculo
 
 from . import services
+from .authentication import OviJWTAuthentication
+from .models import SesionDispositivo, User
 from .origin import origin_key
 from .parsers import SafeJSONParser
 from .serializers import (
     ConfirmVerificationSerializer,
     EmailVerificationSerializer,
+    LoginSerializer,
+    LogoutSerializer,
+    MePatchSerializer,
     PhoneVerificationSerializer,
+    ReauthenticateSerializer,
+    RefreshSerializer,
     RegisterSerializer,
     challenge_data,
     confirmation_data,
+    instant,
     own_user_data,
 )
+
+
+AUTH_COOKIE = "ovi_refresh_token"
+AUTH_COOKIE_PATH = "/api/v1/auth/"
+BEARER_ERROR = "Se requieren credenciales válidas."
+REAUTHENTICATION_TTL = timedelta(minutes=5)
 
 
 def client_origin(request):
@@ -23,15 +46,93 @@ def client_origin(request):
     return services.origin_fingerprint(origin_key(request))
 
 
-class AuthAPIView(APIView):
-    """Base de las rutas auth/: solo POST y JSON interpretado de forma segura.
+def enforce_csrf(request):
+    """Ejecuta CsrfViewMiddleware expresamente para una vista DRF (normalmente exempt)."""
+    raw_request = getattr(request, "_request", request)
+    middleware = CsrfViewMiddleware(lambda req: None)
+    middleware.process_request(raw_request)
+    reason = middleware.process_view(raw_request, lambda req: None, (), {})
+    if reason:
+        raise PermissionDenied("La protección CSRF es obligatoria.")
 
-    ``Cache-Control: no-store`` lo agrega ``apps.accounts.middleware.AuthNoStoreMiddleware``
-    a toda respuesta bajo /api/v1/auth/, incluidos errores fuera de la vista.
+
+def _must_check_csrf(request, session=None):
+    cookie_present = AUTH_COOKIE in request.COOKIES
+    return cookie_present or (session is not None and session.client_type == "WEB")
+
+
+def _set_refresh_cookie(response, value):
+    response.set_cookie(
+        AUTH_COOKIE,
+        value,
+        max_age=30 * 86400,
+        httponly=True,
+        secure=not settings.DEBUG,
+        samesite="Lax",
+        domain=None,
+        path=AUTH_COOKIE_PATH,
+    )
+
+
+def _clear_refresh_cookie(response):
+    response.set_cookie(
+        AUTH_COOKIE,
+        "",
+        max_age=0,
+        httponly=True,
+        secure=not settings.DEBUG,
+        samesite="Lax",
+        domain=None,
+        path=AUTH_COOKIE_PATH,
+    )
+
+
+def _session_required(request):
+    if not isinstance(request.auth, SesionDispositivo):
+        raise AuthenticationFailed(BEARER_ERROR)
+    return request.auth
+
+
+def _authentication_failure_response(*, clear_cookie=False):
+    response = Response(status=401)
+    response["WWW-Authenticate"] = "Bearer"
+    if clear_cookie:
+        _clear_refresh_cookie(response)
+    return response
+
+
+def _login_response(session, access_token, refresh_token):
+    data = {
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": 900,
+        "session_id": str(session.pk),
+        "user": own_user_data(session.user),
+    }
+    if session.client_type == "MOBILE":
+        data["refresh_token"] = refresh_token
+    response = Response(data, status=200)
+    if session.client_type == "WEB":
+        _set_refresh_cookie(response, refresh_token)
+    return response
+
+
+class AuthAPIView(APIView):
+    """Rutas auth/: JSON seguro y Cache-Control no-store en middleware."""
+
+    """Base de las rutas auth/: JSON seguro y Cache-Control no-store.
+
+    ``AuthNoStoreMiddleware`` aplica no-store a toda respuesta de autenticación,
+    incluidos errores fuera de la vista.
     """
 
-    http_method_names = ['post', 'options']
+    http_method_names = ["post", "options"]
     parser_classes = [SafeJSONParser]
+
+
+class JWTAuthAPIView(AuthAPIView):
+    authentication_classes = [OviJWTAuthentication]
+    permission_classes = [IsAuthenticated]
 
 
 class RegisterView(AuthAPIView):
@@ -42,17 +143,16 @@ class RegisterView(AuthAPIView):
 
     def post(self, request):
         if not services.current_privacy_notice_version():
-            # Sin aviso vigente publicado no se crean cuentas.
             raise ServiceUnavailable()
         serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         user = services.register_account(
-            nombre=data['nombre'],
-            telefono=data['telefono'],
-            email=data['email'],
-            password=data['password'],
-            privacy_notice_version=data['privacy_notice_version'],
+            nombre=data["nombre"],
+            telefono=data["telefono"],
+            email=data["email"],
+            password=data["password"],
+            privacy_notice_version=data["privacy_notice_version"],
             origin_hash=client_origin(request),
         )
         return Response(own_user_data(user), status=201)
@@ -60,6 +160,7 @@ class RegisterView(AuthAPIView):
 
 class ContactVerificationView(AuthAPIView):
     permission_classes = [IsAuthenticated]
+    parser_classes = [SafeJSONParser]
     serializer_class = None
     channel = None
     field = None
@@ -78,23 +179,229 @@ class ContactVerificationView(AuthAPIView):
 
 class PhoneVerificationView(ContactVerificationView):
     serializer_class = PhoneVerificationSerializer
-    channel = 'PHONE'
-    field = 'telefono'
+    channel = "PHONE"
+    field = "telefono"
 
 
 class EmailVerificationView(ContactVerificationView):
     serializer_class = EmailVerificationSerializer
-    channel = 'EMAIL'
-    field = 'email'
+    channel = "EMAIL"
+    field = "email"
 
 
 class ConfirmVerificationView(AuthAPIView):
     permission_classes = [IsAuthenticated]
+    parser_classes = [SafeJSONParser]
 
     def post(self, request, challenge_id):
         serializer = ConfirmVerificationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         challenge = services.confirm_challenge(
-            user=request.user, challenge_id=challenge_id, code=serializer.validated_data['code'],
+            user=request.user, challenge_id=challenge_id, code=serializer.validated_data["code"],
         )
         return Response(confirmation_data(challenge), status=200)
+
+
+class LoginView(AuthAPIView):
+    authentication_classes = [OviJWTAuthentication]
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        cookie_present = AUTH_COOKIE in request.COOKIES
+        if cookie_present:
+            enforce_csrf(request)
+        incoming = request.data
+        if isinstance(incoming, dict) and incoming.get("client_type") == "WEB":
+            enforce_csrf(request)
+        serializer = LoginSerializer(data=incoming)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if data["client_type"] == "WEB":
+            enforce_csrf(request)
+
+        result = services.login_account(
+            identifier=data["identifier"],
+            password=data["password"],
+            client_type=data["client_type"],
+            device_id=data["device_id"],
+            device_name=data["device_name"],
+            origin_fingerprint_value=client_origin(request),
+        )
+        if result is None:
+            raise AuthenticationFailed(BEARER_ERROR)
+        return _login_response(*result)
+
+
+class RefreshView(AuthAPIView):
+    authentication_classes = [OviJWTAuthentication]
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        cookie_present = AUTH_COOKIE in request.COOKIES
+        if cookie_present:
+            enforce_csrf(request)
+        serializer = RefreshSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        body_token = serializer.validated_data.get("refresh_token")
+        raw_token = request.COOKIES.get(AUTH_COOKIE) if cookie_present else body_token
+        if not raw_token:
+            raise AuthenticationFailed(BEARER_ERROR)
+
+        client_type = services.refresh_client_type(raw_token)
+        if client_type == "WEB" and not cookie_present:
+            enforce_csrf(request)
+        result = services.rotate_refresh_token(
+            raw_token=raw_token,
+            origin_fingerprint_value=client_origin(request),
+        )
+        if result == "REUSE_DETECTED":
+            return _authentication_failure_response(clear_cookie=cookie_present or client_type == "WEB")
+        if result is None:
+            return _authentication_failure_response(clear_cookie=cookie_present)
+
+        session, access_token, refresh_token = result
+        response = _login_response(session, access_token, refresh_token)
+        return response
+
+
+class LogoutView(AuthAPIView):
+    authentication_classes = [OviJWTAuthentication]
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        cookie_present = AUTH_COOKIE in request.COOKIES
+        if cookie_present:
+            enforce_csrf(request)
+
+        session = request.auth if isinstance(request.auth, SesionDispositivo) else None
+        serializer = LogoutSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        body_token = serializer.validated_data.get("refresh_token")
+        if session is not None:
+            if _must_check_csrf(request, session):
+                enforce_csrf(request)
+            services.revoke_device_session(
+                session=session,
+                origin_fingerprint_value=client_origin(request),
+            )
+            was_web = session.client_type == "WEB"
+        else:
+            raw_token = request.COOKIES.get(AUTH_COOKIE) if cookie_present else body_token
+            if not raw_token:
+                raise AuthenticationFailed(BEARER_ERROR)
+            client_type = services.refresh_client_type(raw_token)
+            if client_type == "WEB" and not cookie_present:
+                enforce_csrf(request)
+            session = services.resolve_refresh_session(
+                raw_token=raw_token,
+                origin_fingerprint_value=client_origin(request),
+            )
+            if session is None:
+                raise AuthenticationFailed(BEARER_ERROR)
+            was_web = session.client_type == "WEB"
+
+        response = Response(status=204)
+        if cookie_present or was_web:
+            _clear_refresh_cookie(response)
+        return response
+
+
+class LogoutAllView(JWTAuthAPIView):
+    def post(self, request):
+        session = _session_required(request)
+        if _must_check_csrf(request, session):
+            enforce_csrf(request)
+        current = services.now()
+        if (
+            session.reauthenticated_at is None
+            or current < session.reauthenticated_at
+            or current - session.reauthenticated_at > REAUTHENTICATION_TTL
+        ):
+            raise PermissionDenied()
+        services.revoke_user_sessions(
+            user=request.user,
+            origin_fingerprint_value=client_origin(request),
+        )
+        response = Response(status=204)
+        if session.client_type == "WEB" or AUTH_COOKIE in request.COOKIES:
+            _clear_refresh_cookie(response)
+        return response
+
+
+class MeView(APIView):
+    authentication_classes = [OviJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+    parser_classes = [SafeJSONParser]
+    http_method_names = ["get", "patch", "options"]
+
+    @staticmethod
+    def _memberships(user, current):
+        result = []
+        links = Vinculo.objects.filter(
+            user=user,
+            status="ACTIVE",
+            valid_from__lte=current,
+        ).filter(
+            Q(valid_until__isnull=True) | Q(valid_until__gt=current),
+        ).select_related("ranch", "association").order_by("id")
+        for link in links:
+            scope = link.ranch if link.scope_type == "RANCH" else link.association
+            if scope is None:
+                continue
+            result.append({
+                "id": str(link.pk),
+                "scope_type": link.scope_type,
+                "scope_id": str(scope.pk),
+                "scope_name": scope.name,
+                "profile": link.profile,
+                "permissions": link.permissions,
+                "principal": link.principal,
+            })
+        return result
+
+    def _response_data(self, user):
+        current = services.now()
+        return own_user_data(user, memberships=self._memberships(user, current))
+
+    def get(self, request):
+        _session_required(request)
+        return Response(self._response_data(request.user), status=200)
+
+    def patch(self, request):
+        session = _session_required(request)
+        if _must_check_csrf(request, session):
+            enforce_csrf(request)
+        serializer = MePatchSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        nombre = data.pop("nombre")
+        base_version = data["base_version"]
+        user = update_versioned(
+            User.objects.all(), request.user.pk,
+            base_version=base_version,
+            changes={"nombre": nombre},
+            auditoria=ContextoAuditoria(
+                ambito=ambito_cuenta(request.user), actor=request.user, accion="UPDATE",
+            ),
+        )
+        return Response(self._response_data(user), status=200)
+
+
+class ReauthenticateView(JWTAuthAPIView):
+    def post(self, request):
+        session = _session_required(request)
+        if _must_check_csrf(request, session):
+            enforce_csrf(request)
+        serializer = ReauthenticateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        current = services.reauthenticate_session(
+            session=session,
+            password=serializer.validated_data["password"],
+            origin_fingerprint_value=client_origin(request),
+        )
+        if current is None:
+            raise AuthenticationFailed(BEARER_ERROR)
+        return Response({
+            "authenticated_at": instant(current),
+            "valid_until": instant(current + REAUTHENTICATION_TTL),
+        }, status=200)

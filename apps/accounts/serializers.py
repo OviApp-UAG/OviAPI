@@ -8,6 +8,8 @@ from rest_framework import serializers
 from rest_framework.exceptions import ErrorDetail, ValidationError
 
 from .contacts import ContactFormatError, normalize_email, normalize_phone
+from core.versioning import BaseVersionField
+
 from .services import CODE_DIGITS, current_privacy_notice_version
 
 
@@ -104,6 +106,31 @@ class StrictBooleanField(serializers.BooleanField):
         return data
 
 
+class LoginSerializer(StrictSerializer):
+    identifier = StrictCharField(trim_whitespace=False, min_length=1, max_length=254)
+    password = StrictCharField(trim_whitespace=False, min_length=1, max_length=128, write_only=True)
+    client_type = serializers.ChoiceField(choices=("WEB", "MOBILE"))
+    device_id = serializers.UUIDField()
+    device_name = StrictCharField(max_length=120, required=False, allow_blank=True, default="")
+
+
+class RefreshSerializer(StrictSerializer):
+    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=8192, required=False)
+
+
+class LogoutSerializer(StrictSerializer):
+    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=8192, required=False)
+
+
+class ReauthenticateSerializer(StrictSerializer):
+    password = StrictCharField(trim_whitespace=False, min_length=1, max_length=128, write_only=True)
+
+
+class MePatchSerializer(StrictSerializer):
+    nombre = NameField(min_length=2, max_length=120)
+    base_version = BaseVersionField()
+
+
 class RegisterSerializer(StrictSerializer):
     nombre = NameField(min_length=2, max_length=120)
     telefono = PhoneField()
@@ -148,7 +175,7 @@ class ConfirmVerificationSerializer(StrictSerializer):
     code = CodeField()
 
 
-def own_user_data(user):
+def own_user_data(user, memberships=None):
     """Usuario propio (DOC-002 §1.6.2.F). Nunca incluye contraseña ni hash."""
     return {
         'id': str(user.public_id),
@@ -160,8 +187,7 @@ def own_user_data(user):
         'email': user.email,
         'phone_verified': user.phone_verified,
         'email_verified': user.email_verified,
-        # API-005 no crea vínculos; los ámbitos llegan por invitación (RF-04).
-        'memberships': [],
+        'memberships': memberships or [],
     }
 
 
