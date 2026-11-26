@@ -309,6 +309,32 @@ def evaluate_access(
 
     from core.models import Vinculo, Afiliacion
 
+    archive_requested = permission in (
+        PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
+        PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE.value,
+    )
+
+    def afiliaciones_para(ranch_id, association_id=None, event_at=None):
+        afiliaciones = Afiliacion.objects.filter(ranch_id=ranch_id)
+        if association_id is not None:
+            afiliaciones = afiliaciones.filter(association_id=association_id)
+        activa = afiliaciones.filter(
+            status__in=("ACTIVE", "WITHDRAWAL_PENDING"),
+        ).first()
+        historica = afiliaciones.filter(
+            status="ENDED",
+            ended_at__isnull=False,
+        )
+        if event_at is None:
+            historica = historica.none()
+        else:
+            historica = historica.filter(
+                ended_at__gte=event_at,
+            ).filter(
+                Q(active_from__isnull=True) | Q(active_from__lte=event_at),
+            )
+        return activa, historica.order_by("-ended_at", "pk").first()
+
     if scope.kind is ScopeKind.RANCH:
         direct_vinculos = Vinculo.objects.filter(user=actor, scope_type="RANCH", ranch_id=scope.id)
         vinculo = None
@@ -327,28 +353,45 @@ def evaluate_access(
 
         afiliacion = None
         if vinculo is None:
-            institutional = Vinculo.objects.filter(
-                user=actor, scope_type="ASSOCIATION", status="ACTIVE",
-            )
-            for candidate in institutional:
-                if offline_capture is None and not _vinculo_is_active(candidate, now):
-                    continue
-                affiliation = Afiliacion.objects.filter(
-                    association_id=candidate.association_id,
-                    ranch_id=scope.id,
-                    status__in=("ACTIVE", "WITHDRAWAL_PENDING"),
-                ).first()
-                if affiliation is None:
-                    affiliation = Afiliacion.objects.filter(
-                        association_id=candidate.association_id,
+            institutional = [
+                candidate for candidate in Vinculo.objects.filter(
+                    user=actor,
+                    scope_type="ASSOCIATION",
+                    status="ACTIVE",
+                ).order_by("pk")
+                if offline_capture is not None or _vinculo_is_active(candidate, now)
+            ]
+            if archive_requested and event_effective_at is not None:
+                for candidate in institutional:
+                    _, historical_affiliation = afiliaciones_para(
+                        scope.id,
+                        candidate.association_id,
+                        event_effective_at,
+                    )
+                    if historical_affiliation is not None:
+                        vinculo = candidate
+                        afiliacion = historical_affiliation
+                        break
+
+            if vinculo is None and not archive_requested:
+                for candidate in institutional:
+                    active_affiliation, _ = afiliaciones_para(scope.id, candidate.association_id)
+                    if active_affiliation is not None:
+                        vinculo = candidate
+                        afiliacion = active_affiliation
+                        break
+
+            if vinculo is None and not archive_requested:
+                has_ended_affiliation = any(
+                    Afiliacion.objects.filter(
                         ranch_id=scope.id,
+                        association_id=candidate.association_id,
                         status="ENDED",
-                        ended_at__isnull=False,
-                    ).order_by("-ended_at").first()
-                if affiliation is not None:
-                    vinculo = candidate
-                    afiliacion = affiliation
-                    break
+                    ).exists()
+                    for candidate in institutional
+                )
+                if has_ended_affiliation:
+                    return _decision(False, 403, "PERMISSION_DENIED", "affiliation_ended")
     elif scope.kind is ScopeKind.ASSOCIATION:
         vinculos = Vinculo.objects.filter(user=actor, scope_type="ASSOCIATION", association_id=scope.id)
         vinculo = next((v for v in vinculos if _vinculo_is_active(v, now)), None)
@@ -394,19 +437,7 @@ def evaluate_access(
     afiliacion_activa = None
     afiliacion_historica = None
     if scope.kind is ScopeKind.RANCH:
-        def afiliaciones_para(association_id=None):
-            afiliaciones = Afiliacion.objects.filter(ranch_id=ranch_id)
-            if association_id is not None:
-                afiliaciones = afiliaciones.filter(association_id=association_id)
-            activa = afiliaciones.filter(
-                status__in=("ACTIVE", "WITHDRAWAL_PENDING"),
-            ).first()
-            historica = afiliaciones.filter(
-                status="ENDED",
-                ended_at__isnull=False,
-            ).order_by("-ended_at").first()
-            return activa, historica
-
+        event_at = event_effective_at if archive_requested else None
         if vinculo.profile == ProfileCode.ASSOCIATION_VET.value:
             direct = next((
                 candidate for candidate in Vinculo.objects.filter(
@@ -420,37 +451,52 @@ def evaluate_access(
             if direct is None:
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_reachable", effective, vinculo.access_revision)
 
-            institutional_candidates = Vinculo.objects.filter(
-                user=actor,
-                scope_type="ASSOCIATION",
-                profile=ProfileCode.ASSOCIATION_VET.value,
-                status="ACTIVE",
-            )
-            historical_match = None
+            institutional_candidates = [
+                candidate for candidate in Vinculo.objects.filter(
+                    user=actor,
+                    scope_type="ASSOCIATION",
+                    profile=ProfileCode.ASSOCIATION_VET.value,
+                    status="ACTIVE",
+                ).order_by("pk")
+                if _vinculo_is_active(candidate, now)
+            ]
             for candidate in institutional_candidates:
-                if not _vinculo_is_active(candidate, now):
-                    continue
-                active_affiliation, ended_affiliation = afiliaciones_para(candidate.association_id)
-                if active_affiliation is not None:
+                active_affiliation, historical_affiliation = afiliaciones_para(
+                    ranch_id,
+                    candidate.association_id,
+                    event_at,
+                )
+                if afiliacion_activa is None and active_affiliation is not None:
                     afiliacion_activa = active_affiliation
-                    afiliacion_historica = ended_affiliation
-                    break
-                if ended_affiliation is not None and historical_match is None:
-                    historical_match = ended_affiliation
-            if afiliacion_activa is None:
-                afiliacion_historica = historical_match
-            if afiliacion_activa is None and afiliacion_historica is None:
+                if afiliacion_historica is None and historical_affiliation is not None:
+                    afiliacion_historica = historical_affiliation
+            if archive_requested:
+                afiliacion = afiliacion_historica
+            else:
+                afiliacion = afiliacion_activa
+            if afiliacion is None:
+                ended_exists = any(
+                    Afiliacion.objects.filter(
+                        ranch_id=ranch_id,
+                        association_id=candidate.association_id,
+                        status="ENDED",
+                    ).exists()
+                    for candidate in institutional_candidates
+                )
+                if ended_exists and not archive_requested:
+                    return _decision(False, 403, "PERMISSION_DENIED", "affiliation_ended", effective, vinculo.access_revision)
                 return _decision(False, 404, "NOT_FOUND", "affiliation_not_active", effective, vinculo.access_revision)
-        elif vinculo.scope_type == "ASSOCIATION":
-            afiliacion_activa, afiliacion_historica = afiliaciones_para(vinculo.association_id)
         else:
-            afiliacion_activa, afiliacion_historica = afiliaciones_para()
+            association_id = vinculo.association_id if vinculo.scope_type == "ASSOCIATION" else None
+            afiliacion_activa, afiliacion_historica = afiliaciones_para(
+                ranch_id,
+                association_id,
+                event_at,
+            )
+            afiliacion = afiliacion_historica if archive_requested else afiliacion_activa
 
-        afiliacion = (
-            afiliacion_historica
-            if permission == PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE and afiliacion_historica is not None
-            else afiliacion_activa or afiliacion_historica
-        )
+        if archive_requested and afiliacion is None:
+            return _decision(False, 404, "NOT_FOUND", "affiliation_ended", effective, vinculo.access_revision)
 
         if vinculo.profile == ProfileCode.EVALUATOR_TECH.value:
             delegated = set(delegated_ranch_ids or [])
@@ -459,6 +505,19 @@ def evaluate_access(
 
         base_sections = {"IDENTIFICATION", "INVENTORY", "BIRTHS", "FILIATION", "PROCEDURES"}
         allowed_sections = base_sections | set((afiliacion.shared_sections or []) if afiliacion else [])
+
+        if archive_requested:
+            period_contains_event = (
+                afiliacion is not None
+                and afiliacion.status == "ENDED"
+                and event_effective_at is not None
+                and afiliacion.ended_at is not None
+                and event_effective_at <= afiliacion.ended_at
+                and (afiliacion.active_from is None or afiliacion.active_from <= event_effective_at)
+            )
+            if not period_contains_event or section not in allowed_sections:
+                return _decision(False, 404, "NOT_FOUND", "affiliation_ended", effective, vinculo.access_revision)
+            return _decision(True, 200, None, "frozen_archive_allowed", effective, vinculo.access_revision)
 
         if vinculo.profile in (ProfileCode.ASSOCIATION_VET.value, ProfileCode.EVALUATOR_TECH.value):
             if afiliacion is None:
@@ -596,6 +655,7 @@ def _grant_vinculo_permissions_atomic(
     )
 
     locked_target = Vinculo.objects.select_for_update().get(pk=target_pk)
+    now = timezone.now()
 
     def matches_target_scope(candidate):
         return (
@@ -725,7 +785,24 @@ def _revoke_vinculo_atomic(
     audit_writer: AuditWriter | None = None,
 ):
     from core.models import Vinculo
-    locked_target = Vinculo.objects.select_for_update().get(pk=target_vinculo.pk)
+
+    target_pk = target_vinculo.pk
+    target_scope_type = target_vinculo.scope_type
+    target_ranch_id = target_vinculo.ranch_id
+    target_association_id = target_vinculo.association_id
+    list(Vinculo.objects.filter(
+        user=actor,
+        scope_type=target_scope_type,
+        ranch_id=target_ranch_id,
+        association_id=target_association_id,
+    ).select_for_update().order_by("id"))
+    locked_target = Vinculo.objects.select_for_update().get(pk=target_pk)
+    if (
+        locked_target.scope_type != target_scope_type
+        or locked_target.ranch_id != target_ranch_id
+        or locked_target.association_id != target_association_id
+    ):
+        _raise_denied(403, "PERMISSION_DENIED")
     if actor.id == locked_target.user_id:
         _raise_denied(403, "PERMISSION_DENIED")
     target_vinculo = locked_target
@@ -755,7 +832,10 @@ def _revoke_vinculo_atomic(
             profile=ProfileCode.OWNER.value,
             principal=True,
             status="ACTIVE",
-        ).first()
+            valid_from__lte=now,
+        ).filter(
+            Q(valid_until__isnull=True) | Q(valid_until__gt=now),
+        ).order_by("id").select_for_update().first()
         if owner_link is None:
             _raise_denied(403, "PERMISSION_DENIED")
 
@@ -767,7 +847,11 @@ def _revoke_vinculo_atomic(
     }
     target_vinculo.status = "REVOKED"
     if antes["status"] != "REVOKED":
-        target_vinculo.valid_until = now
+        target_vinculo.valid_until = (
+            min(target_vinculo.valid_until, now)
+            if target_vinculo.valid_until is not None
+            else now
+        )
     target_vinculo.revocation_reason = reason
     target_vinculo.access_revision = old_revision + 1
     target_vinculo.version = before_version + 1
