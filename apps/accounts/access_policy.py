@@ -638,11 +638,14 @@ def _grant_vinculo_permissions_atomic(
     from core.models import Vinculo
 
     target_pk = target_vinculo.pk
+    # target_pk is resolved from Vinculo before target.user_id is known; account activity
+    # (is_active/status) is checked globally in authentication and this grant filter, so User
+    # does not need a cross-table lock.
     locked_vinculos = list(
         Vinculo.objects.filter(
             Q(pk=target_pk)
             | Q(user=actor, user__is_active=True, user__status="ACTIVE")
-        ).select_for_update().order_by("id")
+        ).select_for_update(of=("self",)).order_by("id")
     )
     locked_target = next((link for link in locked_vinculos if link.pk == target_pk), None)
     if locked_target is None:
@@ -787,7 +790,7 @@ def _revoke_vinculo_atomic(
     target_pk = target_vinculo.pk
     locked_vinculos = list(
         Vinculo.objects.filter(Q(pk=target_pk) | Q(user=actor))
-        .select_for_update()
+        .select_for_update(of=("self",))
         .order_by("id")
     )
     locked_target = next((link for link in locked_vinculos if link.pk == target_pk), None)

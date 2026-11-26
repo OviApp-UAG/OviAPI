@@ -584,8 +584,12 @@ class AccessPolicyIntegrationTests(TestCase):
             self.assertIn(" OR ", sql.upper())
             self.assertIn(target.id, params)
             self.assertIn(self.owner.id, params)
-            order_clause = sql.lower().split("order by", 1)[1].split("for update", 1)[0]
+            normalized_sql = sql.lower()
+            order_clause = normalized_sql.split("order by", 1)[1].split("for update", 1)[0]
             self.assertRegex(order_clause, r'"id"\s+asc')
+            lock_clause = normalized_sql.split("for update", 1)[1]
+            self.assertIn('of "core_vinculo"', lock_clause)
+            self.assertNotIn("accounts_user", lock_clause)
 
     def test_mutual_admin_revocations_fail_cleanly_after_authority_is_removed(self):
         actor_a_link = self.association_link(self.owner, "ASSOCIATION_ADMIN", [
