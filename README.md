@@ -798,6 +798,26 @@ describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-c
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.
 
+## API-009: perfiles versionados y permisos por v?nculo
+
+Implementa RF-04 y las reglas de autorizaci?n por ?mbito en `accounts/access_policy.py`
+(sin rutas HTTP propias; expone la capa de dominio y DRF para los m?dulos siguientes):
+
+- **Evaluaci?n de acceso (`evaluate_access`, `ScopedActionPermission`, `filter_authorized_ranch_ids`).**
+  Resuelve el v?nculo activo del usuario en el ?mbito (`RANCH` o `ASSOCIATION`), calcula la
+  intersecci?n estricta entre el cat?logo versionado del perfil (`PROFILE_CATALOG`) y los
+  permisos efectivos del v?nculo, verifica acreditaci?n profesional cuando aplica, exige doble
+  v?nculo activo para `ASSOCIATION_VET`, filtra secciones compartidas y archivo congelado tras
+  desafiliaci?n (`ENDED`), devuelve `404` fuera de ?mbito y `409` cuando corresponde solicitud
+  de correcci?n.
+- **Mutaciones auditadas (`grant_vinculo_permissions`, `revoke_vinculo`).** Bloquean
+  autoelevaci?n de privilegios, reservan la revocaci?n de codue?os al `official_owner` con
+  v?nculo principal, incrementan `access_revision` y `version` bajo `select_for_update()` y
+  registran el evento at?mico en `core.audit.registrar_auditoria` (`CHANGE_PERMISSIONS` y `REVOKE`).
+- **Integraci?n con API-008 y API-006.** `build_operation_grant` emite concesiones de operaci?n
+  sensible sobre `User.public_id`, y `ScopedActionPermission` lee `request.acting_session`
+  (pendiente de conectarse con el autenticador de sesiones en `API-006`).
+
 La [concurrencia prevista en EC2 — SRS §1.3.1](../OviDocs/requerimientos/REQUERIMIENTOS.md#threads-api-ec2) utiliza Gunicorn WSGI con `gthread`, con perfil inicial propuesto de dos procesos y dos threads por proceso. **OPS-002 (Cloud)** debe incorporar y registrar la configuración en los artefactos de despliegue versionados de este repositorio; **API-004 y las tareas de dominio** comprueban permisos, transacciones, versiones e idempotencia con peticiones concurrentes. OPS-006/OPS-010 ajustan y miden capacidad. No exige crear threads manuales en las vistas.
 
 Estado actual: el `Dockerfile` especifica dos workers sin activar explícitamente `gthread`/threads; `compose.yaml` sustituye ese comando por `runserver` para desarrollo. Esta documentación no modifica esos archivos ni acredita un despliegue multithread en EC2. El perfil debe implementarse y ensayarse en Linux según el SRS, con presupuesto/conexiones/memoria revisados.
