@@ -1,11 +1,15 @@
+import re
 from datetime import timedelta
 from uuid import UUID
 
+import jwt
 from django.db import transaction
 from rest_framework.authentication import BaseAuthentication
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
+from rest_framework_simplejwt.backends import TokenBackendError
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.settings import api_settings
+from rest_framework_simplejwt.state import token_backend
 from rest_framework_simplejwt.tokens import AccessToken
 
 from .models import SesionDispositivo, TokenRenovacion, User
@@ -22,6 +26,23 @@ def _uuid_claim(value):
         return UUID(value)
     except (ValueError, TypeError, AttributeError):
         return None
+
+
+def _allowed_before_contact_verification(request):
+    route = request.path_info
+    method = request.method
+    if method == "GET" and route == "/api/v1/auth/me/":
+        return True
+    if method == "POST" and route in {
+        "/api/v1/auth/phone-verifications/",
+        "/api/v1/auth/email-verifications/",
+        "/api/v1/auth/refresh/",
+        "/api/v1/auth/logout/",
+    }:
+        return True
+    return method == "POST" and re.fullmatch(
+        r"/api/v1/auth/verifications/[^/]+/confirm/", route,
+    ) is not None
 
 
 class OviJWTAuthentication(BaseAuthentication):
@@ -71,6 +92,13 @@ class OviJWTAuthentication(BaseAuthentication):
                 TokenRenovacion.objects.filter(session=session, revoked_at__isnull=True).update(revoked_at=current)
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
+        if (
+            not user.phone_verified
+            and not user.email_verified
+            and not _allowed_before_contact_verification(request)
+        ):
+            raise PermissionDenied()
+
         blocked = (
             session.client_type == "WEB"
             and current - session.last_user_activity_at >= WEB_IDLE_TTL
@@ -89,4 +117,84 @@ class OviJWTAuthentication(BaseAuthentication):
         if not blocked and route != "/api/v1/auth/refresh/":
             session.last_user_activity_at = current
             session.save(update_fields=["last_user_activity_at"])
+        return user, session
+
+
+class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
+    """Acepta para reautenticar un access firmado aunque solo ``exp`` venciera."""
+
+    def authenticate(self, request):
+        if request.method != "POST" or request.path_info != "/api/v1/auth/reauthenticate/":
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+        try:
+            authenticated = super().authenticate(request)
+        except AuthenticationFailed:
+            authenticated = None
+        if authenticated is not None:
+            return authenticated
+
+        raw_refresh = request.COOKIES.get("ovi_refresh_token")
+        if raw_refresh:
+            from .services import resolve_reauthentication_refresh
+
+            resolved = resolve_reauthentication_refresh(raw_refresh)
+            if resolved is not None:
+                user, session = resolved
+                if not user.phone_verified and not user.email_verified:
+                    raise PermissionDenied()
+                return user, session
+        return self._authenticate_ignoring_expiration(request)
+
+    @staticmethod
+    def _authenticate_ignoring_expiration(request):
+        header = request.META.get("HTTP_AUTHORIZATION")
+        parts = header.split() if header else []
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        raw_token = parts[1]
+        try:
+            payload = jwt.decode(
+                raw_token,
+                token_backend.get_verifying_key(raw_token),
+                algorithms=[token_backend.algorithm],
+                audience=token_backend.audience,
+                issuer=token_backend.issuer,
+                leeway=token_backend.get_leeway(),
+                options={
+                    "verify_aud": token_backend.audience is not None,
+                    "verify_exp": False,
+                    "require": ["exp"],
+                },
+            )
+            exp = payload.get("exp")
+            if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+                raise TokenError("Invalid expiration claim")
+            user_id = _uuid_claim(payload.get(api_settings.USER_ID_CLAIM))
+            session_id = _uuid_claim(payload.get("session_id"))
+            jti = payload.get(api_settings.JTI_CLAIM)
+            if (
+                payload.get("token_type") != "access"
+                or user_id is None
+                or session_id is None
+                or not isinstance(jti, str)
+                or not jti
+            ):
+                raise TokenError("Missing required claims")
+        except (jwt.PyJWTError, TokenBackendError, TokenError, TypeError, ValueError, KeyError):
+            raise AuthenticationFailed(AUTHENTICATION_ERROR) from None
+
+        user = User.objects.filter(public_id=user_id, status="ACTIVE", is_active=True).first()
+        session = SesionDispositivo.objects.select_related("user").filter(
+            pk=session_id, user=user, status="ACTIVE",
+        ).first() if user is not None else None
+        if user is None or session is None:
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        from .services import now
+
+        if now() >= session.absolute_expires_at:
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+        if not user.phone_verified and not user.email_verified:
+            raise PermissionDenied()
         return user, session

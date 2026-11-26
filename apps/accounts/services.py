@@ -19,6 +19,7 @@ Orden de bloqueo, igual en todas las operaciones (evita interbloqueos):
 
 import hashlib
 import hmac
+import jwt
 import logging
 import math
 import re
@@ -34,8 +35,10 @@ from django.db import IntegrityError, connection, transaction
 from django.db.models.functions import Lower
 from django.utils import timezone
 from rest_framework.exceptions import ErrorDetail, NotFound, PermissionDenied, Throttled, ValidationError
+from rest_framework_simplejwt.backends import TokenBackendError
 from rest_framework_simplejwt.exceptions import TokenError as JWTTokenError
 from rest_framework_simplejwt.settings import api_settings as jwt_api_settings
+from rest_framework_simplejwt.state import token_backend
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.core.exceptions import ServiceUnavailable, StateConflict
@@ -62,6 +65,8 @@ SENDS_PER_HOUR = 5
 HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
 CODE_DIGITS = 6
+LOGIN_FAILURE_LIMIT = 10
+LOGIN_FAILURE_WINDOW = HOUR
 
 CHANNEL_FIELDS = {
     'PHONE': ('phone', 'phone_verified', 'phone_verified_at'),
@@ -411,36 +416,89 @@ def _login_candidate(identifier):
 
 
 def login_account(*, identifier, password, client_type, device_id, device_name, origin_fingerprint_value):
-    """Comprueba contacto verificado y contraseña sin revelar cuál comprobación falló."""
-    try:
-        channel, canonical = _login_candidate(identifier)
-    except ContactFormatError:
-        check_password(password, _DUMMY_PASSWORD_HASH)
-        _security_event(event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value)
-        return None
+    """Autentica un contacto verificado o una cuenta recién registrada.
 
-    if channel == "PHONE":
-        user = User.objects.filter(phone=canonical, phone_verified=True).first()
-    else:
-        user = User.objects.annotate(email_canonical=Lower("email")).filter(
-            email_canonical=canonical, email_verified=True,
-        ).first()
-
-    password_ok = check_password(password, user.password if user is not None else _DUMMY_PASSWORD_HASH)
-    if user is None or not password_ok:
-        _security_event(
-            event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value, user=user,
-        )
-        return None
-
+    Todas las candidatas activas con el contacto declarado se comprueban con
+    ``check_password``; los fallos por formato o ausencia usan el hash señuelo.
+    El límite por origen se comprueba y el evento se escribe bajo el mismo
+    bloqueo transaccional para no excederlo con workers concurrentes.
+    """
     with transaction.atomic():
-        user = User.objects.select_for_update().filter(pk=user.pk).first()
-        if user is None or user.status != "ACTIVE" or not user.is_active:
+        _advisory_lock("login-failure-origin", origin_fingerprint_value)
+        current = now()
+        failures = RegistroSeguridadSesion.objects.filter(
+            event="LOGIN_FAILURE", origin_fingerprint=origin_fingerprint_value,
+        )
+        _check_window(
+            failures, limit=LOGIN_FAILURE_LIMIT, window=LOGIN_FAILURE_WINDOW, current=current,
+        )
+
+        try:
+            channel, canonical = _login_candidate(identifier)
+        except ContactFormatError:
+            check_password(password, _DUMMY_PASSWORD_HASH)
             _security_event(
-                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value, user=user,
+                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value,
+                created_at=current,
             )
             return None
-        current = now()
+
+        if channel == "PHONE":
+            candidates = User.objects.filter(phone=canonical)
+        else:
+            candidates = User.objects.annotate(email_canonical=Lower("email")).filter(
+                email_canonical=canonical,
+            )
+        candidates = list(
+            candidates.filter(status="ACTIVE", is_active=True).order_by("pk")
+        )
+
+        matches = []
+        if not candidates:
+            check_password(password, _DUMMY_PASSWORD_HASH)
+        for candidate in candidates:
+            password_ok = check_password(password, candidate.password)
+            matching_contact_verified = (
+                candidate.phone_verified if channel == "PHONE" else candidate.email_verified
+            )
+            no_verified_contacts = not candidate.phone_verified and not candidate.email_verified
+            if password_ok and (matching_contact_verified or no_verified_contacts):
+                matches.append(candidate)
+
+        # Si dos cuentas comparten también la contraseña, el identificador no
+        # permite decidir de forma segura cuál sesión crear.
+        if len(matches) != 1:
+            _security_event(
+                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value,
+                created_at=current,
+            )
+            return None
+
+        user = User.objects.select_for_update().filter(
+            pk=matches[0].pk, status="ACTIVE", is_active=True,
+        ).first()
+        if user is None:
+            _security_event(
+                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value,
+                created_at=current,
+            )
+            return None
+        matching_contact = user.phone if channel == "PHONE" else user.email
+        if channel == "PHONE":
+            still_matches = matching_contact == canonical
+            matching_contact_verified = user.phone_verified
+        else:
+            still_matches = normalize_email(matching_contact).lower() == canonical
+            matching_contact_verified = user.email_verified
+        if not still_matches or not (
+            matching_contact_verified or (not user.phone_verified and not user.email_verified)
+        ):
+            _security_event(
+                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value,
+                created_at=current,
+            )
+            return None
+
         session = SesionDispositivo.objects.create(
             user=user,
             device_id=device_id,
@@ -518,6 +576,72 @@ def refresh_client_type(raw_token):
     return record.session.client_type if record is not None else None
 
 
+def resolve_reauthentication_refresh(raw_token):
+    """Resuelve un refresh WEB vigente para respaldar la reautenticación."""
+    decoded = _decode_refresh(raw_token)
+    if decoded is None:
+        return None
+    _, user_id, session_id, jti = decoded
+    record = TokenRenovacion.objects.select_related("session__user").filter(
+        jti=jti, session_id=session_id, session__user__public_id=user_id,
+    ).first()
+    if record is None:
+        return None
+
+    session = record.session
+    user = session.user
+    current = now()
+    if (
+        session.client_type != "WEB"
+        or session.status != "ACTIVE"
+        or current >= session.absolute_expires_at
+        or user.status != "ACTIVE"
+        or not user.is_active
+        or record.consumed_at is not None
+        or record.revoked_at is not None
+        or current >= record.expires_at
+    ):
+        return None
+    return user, session
+
+
+def refresh_session_id(raw_token):
+    """Lee la sesión de un refresh firmado, aunque ``exp`` ya haya vencido."""
+    try:
+        payload = jwt.decode(
+            raw_token,
+            token_backend.get_verifying_key(raw_token),
+            algorithms=[token_backend.algorithm],
+            audience=token_backend.audience,
+            issuer=token_backend.issuer,
+            leeway=token_backend.get_leeway(),
+            options={
+                "verify_aud": token_backend.audience is not None,
+                "verify_exp": False,
+                "require": ["exp"],
+            },
+        )
+        exp = payload.get("exp")
+        user_id = uuid.UUID(str(payload.get(jwt_api_settings.USER_ID_CLAIM)))
+        session_id = uuid.UUID(str(payload.get("session_id")))
+        jti = payload.get(jwt_api_settings.JTI_CLAIM)
+        if (
+            payload.get("token_type") != "refresh"
+            or isinstance(exp, bool)
+            or not isinstance(exp, (int, float))
+            or not isinstance(jti, str)
+            or not jti
+        ):
+            return None
+    except (jwt.PyJWTError, TokenBackendError, JWTTokenError, ValueError, TypeError, KeyError):
+        return None
+    if not SesionDispositivo.objects.filter(
+        pk=session_id, user__public_id=user_id,
+    ).exists():
+        return None
+    return session_id
+
+
 def rotate_refresh_token(*, raw_token, origin_fingerprint_value):
     """Consume exactamente una vez el refresh; en reutilización revoca toda la sesión."""
     decoded = _decode_refresh(raw_token)
@@ -557,12 +681,15 @@ def rotate_refresh_token(*, raw_token, origin_fingerprint_value):
             or session.user.public_id != user_id
             or session.user.status != "ACTIVE"
             or not session.user.is_active
-            or (
-                session.client_type == "WEB"
-                and current - session.last_user_activity_at >= WEB_IDLE_TTL
-            )
         ):
             return None
+        elif (
+            session.client_type == "WEB"
+            and current - session.last_user_activity_at >= WEB_IDLE_TTL
+        ):
+            # Una sesión bloqueada conserva su refresh: reautenticarse debe
+            # permitir desbloquearla y renovarla sin iniciar sesión de nuevo.
+            return "WEB_IDLE"
         else:
             token_record.consumed_at = current
             token_record.save(update_fields=["consumed_at"])
@@ -626,9 +753,28 @@ def revoke_device_session(*, session, origin_fingerprint_value, reason="LOGOUT")
     return current
 
 
-def revoke_user_sessions(*, user, origin_fingerprint_value, reason="LOGOUT_ALL"):
-    current = now()
+def revoke_user_sessions(*, user, acting_session, origin_fingerprint_value, reason="LOGOUT_ALL"):
+    """Revoca sesiones solo si la sesión actuante sigue autorizada bajo bloqueo."""
     with transaction.atomic():
+        # Serializa logout-all de dispositivos distintos y conserva el orden de
+        # bloqueo de sesiones sin depender de cuál petición llegue primero.
+        _advisory_lock("logout-all-user", str(user.pk))
+        acting = SesionDispositivo.objects.select_for_update().filter(
+            pk=acting_session.pk, user=user,
+        ).first()
+        if acting is None:
+            raise PermissionDenied()
+        current = now()
+        reauthenticated_at = acting.reauthenticated_at
+        if (
+            acting.status != "ACTIVE"
+            or current >= acting.absolute_expires_at
+            or reauthenticated_at is None
+            or current < reauthenticated_at
+            or current - reauthenticated_at > REAUTHENTICATION_TTL
+        ):
+            raise PermissionDenied()
+
         sessions = list(
             SesionDispositivo.objects.select_for_update().filter(user=user, status="ACTIVE").order_by("id")
         )

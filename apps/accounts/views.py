@@ -14,7 +14,7 @@ from apps.core.versioning import update_versioned
 from apps.ranches.models import Vinculo
 
 from . import services
-from .authentication import OviJWTAuthentication
+from .authentication import OviJWTAuthentication, OviReauthenticationJWTAuthentication
 from .models import SesionDispositivo, User
 from .origin import origin_key
 from .parsers import SafeJSONParser
@@ -203,7 +203,7 @@ class ConfirmVerificationView(AuthAPIView):
 
 
 class LoginView(AuthAPIView):
-    authentication_classes = [OviJWTAuthentication]
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -228,12 +228,12 @@ class LoginView(AuthAPIView):
             origin_fingerprint_value=client_origin(request),
         )
         if result is None:
-            raise AuthenticationFailed(BEARER_ERROR)
+            return _authentication_failure_response()
         return _login_response(*result)
 
 
 class RefreshView(AuthAPIView):
-    authentication_classes = [OviJWTAuthentication]
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -245,7 +245,7 @@ class RefreshView(AuthAPIView):
         body_token = serializer.validated_data.get("refresh_token")
         raw_token = request.COOKIES.get(AUTH_COOKIE) if cookie_present else body_token
         if not raw_token:
-            raise AuthenticationFailed(BEARER_ERROR)
+            return _authentication_failure_response()
 
         client_type = services.refresh_client_type(raw_token)
         if client_type == "WEB" and not cookie_present:
@@ -256,6 +256,8 @@ class RefreshView(AuthAPIView):
         )
         if result == "REUSE_DETECTED":
             return _authentication_failure_response(clear_cookie=cookie_present or client_type == "WEB")
+        if result == "WEB_IDLE":
+            return _authentication_failure_response()
         if result is None:
             return _authentication_failure_response(clear_cookie=cookie_present)
 
@@ -265,18 +267,28 @@ class RefreshView(AuthAPIView):
 
 
 class LogoutView(AuthAPIView):
-    authentication_classes = [OviJWTAuthentication]
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
         cookie_present = AUTH_COOKIE in request.COOKIES
         if cookie_present:
             enforce_csrf(request)
+        cookie_session_id = (
+            services.refresh_session_id(request.COOKIES[AUTH_COOKIE]) if cookie_present else None
+        )
 
-        session = request.auth if isinstance(request.auth, SesionDispositivo) else None
         serializer = LogoutSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         body_token = serializer.validated_data.get("refresh_token")
+
+        # Un Bearer vencido o inválido no debe impedir cerrar mediante una
+        # renovación vigente enviada en cookie o en el cuerpo.
+        try:
+            authenticated = OviJWTAuthentication().authenticate(request)
+        except AuthenticationFailed:
+            authenticated = None
+        session = authenticated[1] if authenticated is not None else None
         if session is not None:
             if _must_check_csrf(request, session):
                 enforce_csrf(request)
@@ -284,11 +296,10 @@ class LogoutView(AuthAPIView):
                 session=session,
                 origin_fingerprint_value=client_origin(request),
             )
-            was_web = session.client_type == "WEB"
         else:
             raw_token = request.COOKIES.get(AUTH_COOKIE) if cookie_present else body_token
             if not raw_token:
-                raise AuthenticationFailed(BEARER_ERROR)
+                return _authentication_failure_response()
             client_type = services.refresh_client_type(raw_token)
             if client_type == "WEB" and not cookie_present:
                 enforce_csrf(request)
@@ -297,11 +308,10 @@ class LogoutView(AuthAPIView):
                 origin_fingerprint_value=client_origin(request),
             )
             if session is None:
-                raise AuthenticationFailed(BEARER_ERROR)
-            was_web = session.client_type == "WEB"
+                return _authentication_failure_response()
 
         response = Response(status=204)
-        if cookie_present or was_web:
+        if cookie_present and cookie_session_id == session.pk:
             _clear_refresh_cookie(response)
         return response
 
@@ -311,15 +321,9 @@ class LogoutAllView(JWTAuthAPIView):
         session = _session_required(request)
         if _must_check_csrf(request, session):
             enforce_csrf(request)
-        current = services.now()
-        if (
-            session.reauthenticated_at is None
-            or current < session.reauthenticated_at
-            or current - session.reauthenticated_at > REAUTHENTICATION_TTL
-        ):
-            raise PermissionDenied()
         services.revoke_user_sessions(
             user=request.user,
+            acting_session=session,
             origin_fingerprint_value=client_origin(request),
         )
         response = Response(status=204)
@@ -388,6 +392,8 @@ class MeView(APIView):
 
 
 class ReauthenticateView(JWTAuthAPIView):
+    authentication_classes = [OviReauthenticationJWTAuthentication]
+
     def post(self, request):
         session = _session_required(request)
         if _must_check_csrf(request, session):

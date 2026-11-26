@@ -1,7 +1,8 @@
-import json
+import codecs
 
 from rest_framework.exceptions import ParseError
-from rest_framework.parsers import JSONParser
+from rest_framework.parsers import JSONParser, get_encoding
+from rest_framework.utils import json
 
 
 # Profundidad máxima de objetos y listas. Los cuerpos de auth/ son objetos planos
@@ -24,6 +25,16 @@ def exceeds_depth(data, limit=MAX_JSON_DEPTH):
     return False
 
 
+def reject_duplicate_keys(pairs):
+    """Construye cada objeto JSON rechazando claves repetidas en cualquier nivel."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON object contains duplicate keys")
+        result[key] = value
+    return result
+
+
 class SafeJSONParser(JSONParser):
     """JSON para las rutas auth/: cualquier cuerpo no interpretable es 400.
 
@@ -34,8 +45,15 @@ class SafeJSONParser(JSONParser):
     """
 
     def parse(self, stream, media_type=None, parser_context=None):
+        parser_context = parser_context or {}
         try:
-            data = super().parse(stream, media_type, parser_context)
+            decoded_stream = codecs.getreader(get_encoding(parser_context))(stream)
+            parse_constant = json.strict_constant if self.strict else None
+            data = json.load(
+                decoded_stream,
+                parse_constant=parse_constant,
+                object_pairs_hook=reject_duplicate_keys,
+            )
             if exceeds_depth(data):
                 raise ParseError()
             json.dumps(data, ensure_ascii=False).encode('utf-8')
