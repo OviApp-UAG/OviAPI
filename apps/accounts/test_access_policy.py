@@ -548,36 +548,65 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertEqual(granted.profile_version, "1.0")
         self.assertIn(PermissionCode.ANIMAL_CAPTURE.value, granted.permissions)
 
-    def test_grant_locks_delegator_before_destination(self):
+    def test_grant_and_revoke_use_one_id_ordered_lock_query(self):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
         ], principal=True)
-        lock_events = []
-        original_fetch_all = QuerySet._fetch_all
-        original_get = QuerySet.get
 
-        def tracked_fetch_all(queryset):
-            if queryset.query.select_for_update:
-                lock_events.append("delegator")
-            return original_fetch_all(queryset)
+        def capture_locks(operation):
+            lock_queries = []
+            original_fetch_all = QuerySet._fetch_all
 
-        def tracked_get(queryset, *args, **kwargs):
-            if queryset.query.select_for_update:
-                lock_events.append("destination")
-            return original_get(queryset, *args, **kwargs)
+            def tracked_fetch_all(queryset):
+                if (
+                    queryset.query.select_for_update
+                    and queryset.model is Vinculo
+                    and queryset._result_cache is None
+                ):
+                    lock_queries.append(queryset.query.sql_with_params())
+                return original_fetch_all(queryset)
 
-        with patch.object(QuerySet, "_fetch_all", tracked_fetch_all), patch.object(QuerySet, "get", tracked_get):
-            grant_vinculo_permissions(
-                self.owner,
-                target,
-                [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
-            )
+            with patch.object(QuerySet, "_fetch_all", tracked_fetch_all):
+                operation()
+            return lock_queries
 
-        self.assertGreaterEqual(len(lock_events), 3)
-        self.assertEqual(lock_events[:2], ["delegator", "delegator"])
-        self.assertGreater(lock_events.index("destination"), 1)
+        grant_locks = capture_locks(lambda: grant_vinculo_permissions(
+            self.owner,
+            target,
+            [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
+        ))
+        revoke_locks = capture_locks(lambda: revoke_vinculo(self.owner, target))
 
+        for lock_queries in (grant_locks, revoke_locks):
+            self.assertEqual(len(lock_queries), 1, lock_queries)
+            sql, params = lock_queries[0]
+            self.assertIn(" OR ", sql.upper())
+            self.assertIn(target.id, params)
+            self.assertIn(self.owner.id, params)
+            order_clause = sql.lower().split("order by", 1)[1].split("for update", 1)[0]
+            self.assertRegex(order_clause, r'"id"\s+asc')
+
+    def test_mutual_admin_revocations_fail_cleanly_after_authority_is_removed(self):
+        actor_a_link = self.association_link(self.owner, "ASSOCIATION_ADMIN", [
+            PermissionCode.VINCULO_MANAGE_INSTITUTIONAL_MEMBERS,
+        ])
+        actor_b_link = self.association_link(self.coowner, "ASSOCIATION_ADMIN", [
+            PermissionCode.VINCULO_MANAGE_INSTITUTIONAL_MEMBERS,
+        ])
+
+        revoke_vinculo(self.owner, actor_b_link)
+        actor_b_link.refresh_from_db()
+        self.assertEqual(actor_b_link.status, "REVOKED")
+
+        with self.assertRaises(PermissionError) as denied:
+            revoke_vinculo(self.coowner, actor_a_link)
+        self.assertEqual(str(denied.exception), "PERMISSION_DENIED")
+        self.assertFalse(Auditoria.objects.filter(
+            resource_type="Vinculo",
+            resource_id=actor_a_link.id,
+            action="REVOKE",
+        ).exists())
     def test_grant_rejects_inactive_or_out_of_window_delegators(self):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         for valid_from, valid_until in (

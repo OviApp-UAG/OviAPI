@@ -638,23 +638,16 @@ def _grant_vinculo_permissions_atomic(
     from core.models import Vinculo
 
     target_pk = target_vinculo.pk
-    now = timezone.now()
-    # Lock eligible actor links first; the destination scope comes from its locked row below.
-    eligible_delegators = Vinculo.objects.filter(
-        user=actor,
-        status="ACTIVE",
-        user__is_active=True,
-        user__status="ACTIVE",
-        valid_from__lte=now,
-    ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now))
-    principal_delegators = list(
-        eligible_delegators.filter(principal=True).select_for_update().order_by("pk")
+    locked_vinculos = list(
+        Vinculo.objects.filter(
+            Q(pk=target_pk)
+            | Q(user=actor, user__is_active=True, user__status="ACTIVE")
+        ).select_for_update().order_by("id")
     )
-    fallback_delegators = list(
-        eligible_delegators.filter(principal=False).select_for_update().order_by("pk")
-    )
-
-    locked_target = Vinculo.objects.select_for_update().get(pk=target_pk)
+    locked_target = next((link for link in locked_vinculos if link.pk == target_pk), None)
+    if locked_target is None:
+        raise Vinculo.DoesNotExist
+    actor_vinculos = [link for link in locked_vinculos if link.user_id == actor.id]
     now = timezone.now()
 
     def matches_target_scope(candidate):
@@ -662,11 +655,16 @@ def _grant_vinculo_permissions_atomic(
             candidate.scope_type == locked_target.scope_type
             and candidate.ranch_id == locked_target.ranch_id
             and candidate.association_id == locked_target.association_id
+            and candidate.status == "ACTIVE"
+            and actor.is_active
+            and getattr(actor, "status", "ACTIVE") == "ACTIVE"
+            and _vinculo_is_active(candidate, now)
         )
 
-    delegator = next((candidate for candidate in principal_delegators if matches_target_scope(candidate)), None)
+    scoped_delegators = [candidate for candidate in actor_vinculos if matches_target_scope(candidate)]
+    delegator = next((candidate for candidate in scoped_delegators if candidate.principal), None)
     if delegator is None:
-        delegator = next((candidate for candidate in fallback_delegators if matches_target_scope(candidate)), None)
+        delegator = next(iter(scoped_delegators), None)
     if actor.id == locked_target.user_id:
         _raise_denied(403, "PERMISSION_DENIED")
     target_vinculo = locked_target
@@ -787,26 +785,19 @@ def _revoke_vinculo_atomic(
     from core.models import Vinculo
 
     target_pk = target_vinculo.pk
-    target_scope_type = target_vinculo.scope_type
-    target_ranch_id = target_vinculo.ranch_id
-    target_association_id = target_vinculo.association_id
-    list(Vinculo.objects.filter(
-        user=actor,
-        scope_type=target_scope_type,
-        ranch_id=target_ranch_id,
-        association_id=target_association_id,
-    ).select_for_update().order_by("id"))
-    locked_target = Vinculo.objects.select_for_update().get(pk=target_pk)
-    if (
-        locked_target.scope_type != target_scope_type
-        or locked_target.ranch_id != target_ranch_id
-        or locked_target.association_id != target_association_id
-    ):
-        _raise_denied(403, "PERMISSION_DENIED")
+    locked_vinculos = list(
+        Vinculo.objects.filter(Q(pk=target_pk) | Q(user=actor))
+        .select_for_update()
+        .order_by("id")
+    )
+    locked_target = next((link for link in locked_vinculos if link.pk == target_pk), None)
+    if locked_target is None:
+        raise Vinculo.DoesNotExist
+    actor_vinculos = [link for link in locked_vinculos if link.user_id == actor.id]
+    now = timezone.now()
     if actor.id == locked_target.user_id:
         _raise_denied(403, "PERMISSION_DENIED")
     target_vinculo = locked_target
-    now = timezone.now()
     management_permission = _management_permission_for(target_vinculo)
     if management_permission is None:
         _raise_denied(403, "PERMISSION_DENIED")
@@ -825,17 +816,14 @@ def _revoke_vinculo_atomic(
         ranch = Ranch.objects.filter(pk=target_vinculo.ranch_id).first()
         if ranch is None or ranch.official_owner_id != actor.id:
             _raise_denied(403, "PERMISSION_DENIED")
-        owner_link = Vinculo.objects.filter(
-            user=actor,
-            scope_type="RANCH",
-            ranch_id=target_vinculo.ranch_id,
-            profile=ProfileCode.OWNER.value,
-            principal=True,
-            status="ACTIVE",
-            valid_from__lte=now,
-        ).filter(
-            Q(valid_until__isnull=True) | Q(valid_until__gt=now),
-        ).order_by("id").select_for_update().first()
+        owner_link = next((
+            link for link in actor_vinculos
+            if link.scope_type == "RANCH"
+            and link.ranch_id == target_vinculo.ranch_id
+            and link.profile == ProfileCode.OWNER.value
+            and link.principal
+            and _vinculo_is_active(link, now)
+        ), None)
         if owner_link is None:
             _raise_denied(403, "PERMISSION_DENIED")
 
