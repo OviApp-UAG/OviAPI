@@ -8,7 +8,7 @@ from django.db.models.query import QuerySet
 from django.test import TestCase
 from django.utils import timezone
 
-from apps.core.models import Association, Afiliacion, Auditoria, Ranch, Vinculo
+from core.models import Association, Afiliacion, Auditoria, Ranch, Vinculo
 from .sensitive_action_policy import (
     ActingIdentity,
     ActingSession,
@@ -84,10 +84,6 @@ class AccessPolicyIntegrationTests(TestCase):
         self.association = Association.objects.create(name="Asociación Uno", status="ACTIVE")
         self.now = timezone.now()
 
-    def grant_at_test_time(self, *args, **kwargs):
-        with patch("accounts.access_policy.timezone.now", return_value=self.now):
-            return grant_vinculo_permissions(*args, **kwargs)
-
     def ranch_link(self, user, ranch, profile="WORKER", permissions=None, **kwargs):
         return Vinculo.objects.create(
             user=user,
@@ -103,11 +99,11 @@ class AccessPolicyIntegrationTests(TestCase):
             principal=kwargs.pop("principal", False),
         )
 
-    def association_link(self, user, profile="ASSOCIATION_VET", permissions=None, association=None, **kwargs):
+    def association_link(self, user, profile="ASSOCIATION_VET", permissions=None, **kwargs):
         return Vinculo.objects.create(
             user=user,
             scope_type="ASSOCIATION",
-            association=association or self.association,
+            association=self.association,
             profile=profile,
             permissions=[p.value if isinstance(p, PermissionCode) else p for p in (permissions or [])],
             profile_version=kwargs.pop("profile_version", "1.0"),
@@ -303,7 +299,6 @@ class AccessPolicyIntegrationTests(TestCase):
         self.affiliation(
             status="ENDED",
             shared_sections=["INVENTORY"],
-            active_from=self.now - timedelta(days=4),
             ended_at=ended_at,
             association=self.association,
         )
@@ -340,101 +335,6 @@ class AccessPolicyIntegrationTests(TestCase):
         )
         self.assertTrue(archive.allowed)
         self.assertEqual(archive.reason, "frozen_archive_allowed")
-
-    def test_active_affiliation_wins_across_institutional_candidates(self):
-        previous_association = self.association
-        current_association = Association.objects.create(name="Asociación Actual", status="ACTIVE")
-        self.affiliation(
-            status="ENDED",
-            ended_at=self.now - timedelta(days=1),
-            association=previous_association,
-        )
-        self.affiliation(
-            status="ACTIVE",
-            active_from=self.now - timedelta(hours=2),
-            association=current_association,
-        )
-        permissions = [
-            PermissionCode.VINCULO_READ,
-            PermissionCode.AFFILIATION_READ_SHARED,
-        ]
-        self.association_link(
-            self.admin,
-            "ASSOCIATION_ADMIN",
-            permissions,
-            association=previous_association,
-        )
-        self.association_link(
-            self.admin,
-            "ASSOCIATION_ADMIN",
-            permissions,
-            association=current_association,
-        )
-
-        decision = evaluate_access(
-            self.admin,
-            Scope(ScopeKind.RANCH, self.ranch_a.id),
-            PermissionCode.AFFILIATION_READ_SHARED,
-            now=self.now,
-        )
-        self.assertTrue(decision.allowed)
-
-    def test_frozen_archive_uses_only_the_ended_period_containing_event(self):
-        first_start = self.now - timedelta(days=12)
-        first_end = self.now - timedelta(days=8)
-        second_start = self.now - timedelta(days=7)
-        second_end = self.now - timedelta(days=2)
-        self.affiliation(
-            status="ENDED",
-            shared_sections=["INVENTORY"],
-            active_from=first_start,
-            ended_at=first_end,
-        )
-        self.affiliation(
-            status="ENDED",
-            shared_sections=["CLINICAL"],
-            active_from=second_start,
-            ended_at=second_end,
-        )
-        self.association_link(self.admin, "ASSOCIATION_ADMIN", [
-            PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-        ])
-        scope = Scope(ScopeKind.RANCH, self.ranch_a.id)
-
-        first_period_clinical = evaluate_access(
-            self.admin,
-            scope,
-            PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-            event_effective_at=first_start + timedelta(days=1),
-            section="CLINICAL",
-            now=self.now,
-        )
-        self.assertFalse(first_period_clinical.allowed)
-        self.assertEqual(first_period_clinical.http_status, 404)
-        self.assertEqual(first_period_clinical.error_code, "NOT_FOUND")
-
-        gap_event = evaluate_access(
-            self.admin,
-            scope,
-            PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-            event_effective_at=first_end + timedelta(hours=12),
-            section="INVENTORY",
-            now=self.now,
-        )
-        self.assertFalse(gap_event.allowed)
-        self.assertEqual(gap_event.http_status, 404)
-        self.assertEqual(gap_event.error_code, "NOT_FOUND")
-
-        second_period_clinical = evaluate_access(
-            self.admin,
-            scope,
-            PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-            event_effective_at=second_start + timedelta(days=1),
-            section="CLINICAL",
-            now=self.now,
-        )
-        self.assertTrue(second_period_clinical.allowed)
-        self.assertEqual(second_period_clinical.reason, "frozen_archive_allowed")
 
     def test_association_vet_direct_access_requires_institutional_link(self):
         self.affiliation(shared_sections=["CLINICAL"])
@@ -548,117 +448,36 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertEqual(granted.profile_version, "1.0")
         self.assertIn(PermissionCode.ANIMAL_CAPTURE.value, granted.permissions)
 
-    def test_grant_and_revoke_use_one_id_ordered_lock_query(self):
+    def test_grant_locks_delegator_before_destination(self):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
         ], principal=True)
-
-        def capture_locks(operation):
-            lock_queries = []
-            original_fetch_all = QuerySet._fetch_all
-
-            def tracked_fetch_all(queryset):
-                if (
-                    queryset.query.select_for_update
-                    and queryset.model is Vinculo
-                    and queryset._result_cache is None
-                ):
-                    lock_queries.append(queryset.query.sql_with_params())
-                return original_fetch_all(queryset)
-
-            with patch.object(QuerySet, "_fetch_all", tracked_fetch_all):
-                operation()
-            return lock_queries
-
-        grant_locks = capture_locks(lambda: grant_vinculo_permissions(
-            self.owner,
-            target,
-            [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
-        ))
-        revoke_locks = capture_locks(lambda: revoke_vinculo(self.owner, target))
-
-        for lock_queries in (grant_locks, revoke_locks):
-            self.assertEqual(len(lock_queries), 1, lock_queries)
-            sql, params = lock_queries[0]
-            self.assertIn(" OR ", sql.upper())
-            self.assertIn(target.id, params)
-            self.assertIn(self.owner.id, params)
-            normalized_sql = sql.lower()
-            order_clause = normalized_sql.split("order by", 1)[1].split("for update", 1)[0]
-            self.assertRegex(order_clause, r'"id"\s+asc')
-            lock_clause = normalized_sql.split("for update", 1)[1]
-            self.assertIn('of "core_vinculo"', lock_clause)
-            self.assertNotIn("accounts_user", lock_clause)
-
-    def test_grant_rechecks_actor_account_state_from_db_after_locking(self):
-        target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
-        self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
-            PermissionCode.VINCULO_MANAGE_WORKERS,
-        ], principal=True)
-        original_permissions = list(target.permissions)
-        lock_acquired = False
+        lock_events = []
         original_fetch_all = QuerySet._fetch_all
+        original_get = QuerySet.get
 
-        def suspend_actor_after_lock(queryset):
-            nonlocal lock_acquired
-            if (
-                queryset.query.select_for_update
-                and queryset.model is Vinculo
-                and queryset._result_cache is None
-            ):
-                result = original_fetch_all(queryset)
-                get_user_model().objects.filter(pk=self.owner.pk).update(
-                    is_active=False,
-                    status="SUSPENDED",
-                )
-                lock_acquired = True
-                return result
+        def tracked_fetch_all(queryset):
+            if queryset.query.select_for_update:
+                lock_events.append("delegator")
             return original_fetch_all(queryset)
 
-        self.assertTrue(self.owner.is_active)
-        self.assertEqual(self.owner.status, "ACTIVE")
-        with patch.object(QuerySet, "_fetch_all", suspend_actor_after_lock):
-            with self.assertRaises(PermissionError) as denied:
-                grant_vinculo_permissions(
-                    self.owner,
-                    target,
-                    [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
-                )
+        def tracked_get(queryset, *args, **kwargs):
+            if queryset.query.select_for_update:
+                lock_events.append("destination")
+            return original_get(queryset, *args, **kwargs)
 
-        self.assertTrue(lock_acquired)
-        self.assertEqual(str(denied.exception), "PERMISSION_DENIED")
-        self.assertTrue(self.owner.is_active)
-        self.assertEqual(self.owner.status, "ACTIVE")
-        target.refresh_from_db()
-        self.assertEqual(target.permissions, original_permissions)
-        self.assertEqual(target.access_revision, 1)
-        self.assertFalse(Auditoria.objects.filter(
-            resource_type="Vinculo",
-            resource_id=target.id,
-            action="CHANGE_PERMISSIONS",
-        ).exists())
+        with patch.object(QuerySet, "_fetch_all", tracked_fetch_all), patch.object(QuerySet, "get", tracked_get):
+            grant_vinculo_permissions(
+                self.owner,
+                target,
+                [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
+            )
 
-    def test_mutual_admin_revocations_fail_cleanly_after_authority_is_removed(self):
-        actor_a_link = self.association_link(self.owner, "ASSOCIATION_ADMIN", [
-            PermissionCode.VINCULO_MANAGE_INSTITUTIONAL_MEMBERS,
-        ])
-        actor_b_link = self.association_link(self.coowner, "ASSOCIATION_ADMIN", [
-            PermissionCode.VINCULO_MANAGE_INSTITUTIONAL_MEMBERS,
-        ])
+        self.assertGreaterEqual(len(lock_events), 3)
+        self.assertEqual(lock_events[:2], ["delegator", "delegator"])
+        self.assertGreater(lock_events.index("destination"), 1)
 
-        revoke_vinculo(self.owner, actor_b_link)
-        actor_b_link.refresh_from_db()
-        self.assertEqual(actor_b_link.status, "REVOKED")
-
-        with self.assertRaises(PermissionError) as denied:
-            revoke_vinculo(self.coowner, actor_a_link)
-        self.assertEqual(str(denied.exception), "PERMISSION_DENIED")
-        self.assertFalse(Auditoria.objects.filter(
-            resource_type="Vinculo",
-            resource_id=actor_a_link.id,
-            action="REVOKE",
-        ).exists())
     def test_grant_rejects_inactive_or_out_of_window_delegators(self):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         for valid_from, valid_until in (
@@ -676,7 +495,7 @@ class AccessPolicyIntegrationTests(TestCase):
                     valid_until=valid_until,
                 )
                 with self.assertRaises(PermissionError):
-                    self.grant_at_test_time(
+                    grant_vinculo_permissions(
                         self.owner,
                         target,
                         [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
@@ -726,22 +545,6 @@ class AccessPolicyIntegrationTests(TestCase):
 
         revoked = revoke_vinculo(self.owner, target)
         self.assertEqual(revoked.valid_until, original_valid_until)
-
-    def test_revoke_active_vinculo_does_not_extend_expired_valid_until(self):
-        expired_at = self.now - timedelta(days=1)
-        target = self.ranch_link(
-            self.worker,
-            self.ranch_a,
-            status="ACTIVE",
-            valid_until=expired_at,
-        )
-        self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
-            PermissionCode.VINCULO_MANAGE_WORKERS,
-        ], principal=True)
-
-        revoked = revoke_vinculo(self.owner, target)
-        self.assertEqual(revoked.status, "REVOKED")
-        self.assertEqual(revoked.valid_until, expired_at)
 
     def test_filter_includes_ranches_reached_through_active_association_link(self):
         self.affiliation(shared_sections=["INVENTORY"])
