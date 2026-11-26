@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from typing import Protocol, Iterable, Mapping, Any
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -652,6 +653,9 @@ def _grant_vinculo_permissions_atomic(
         raise Vinculo.DoesNotExist
     actor_vinculos = [link for link in locked_vinculos if link.user_id == actor.id]
     now = timezone.now()
+    User = get_user_model()
+    if not User.objects.filter(pk=actor.pk, is_active=True, status="ACTIVE").exists():
+        _raise_denied(403, "PERMISSION_DENIED")
 
     def matches_target_scope(candidate):
         return (
@@ -798,6 +802,9 @@ def _revoke_vinculo_atomic(
         raise Vinculo.DoesNotExist
     actor_vinculos = [link for link in locked_vinculos if link.user_id == actor.id]
     now = timezone.now()
+    User = get_user_model()
+    if not User.objects.filter(pk=actor.pk, is_active=True, status="ACTIVE").exists():
+        _raise_denied(403, "PERMISSION_DENIED")
     if actor.id == locked_target.user_id:
         _raise_denied(403, "PERMISSION_DENIED")
     target_vinculo = locked_target

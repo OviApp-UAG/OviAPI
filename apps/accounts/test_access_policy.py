@@ -591,6 +591,54 @@ class AccessPolicyIntegrationTests(TestCase):
             self.assertIn('of "core_vinculo"', lock_clause)
             self.assertNotIn("accounts_user", lock_clause)
 
+    def test_grant_rechecks_actor_account_state_from_db_after_locking(self):
+        target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
+        self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
+            PermissionCode.VINCULO_MANAGE_WORKERS,
+        ], principal=True)
+        original_permissions = list(target.permissions)
+        lock_acquired = False
+        original_fetch_all = QuerySet._fetch_all
+
+        def suspend_actor_after_lock(queryset):
+            nonlocal lock_acquired
+            if (
+                queryset.query.select_for_update
+                and queryset.model is Vinculo
+                and queryset._result_cache is None
+            ):
+                result = original_fetch_all(queryset)
+                get_user_model().objects.filter(pk=self.owner.pk).update(
+                    is_active=False,
+                    status="SUSPENDED",
+                )
+                lock_acquired = True
+                return result
+            return original_fetch_all(queryset)
+
+        self.assertTrue(self.owner.is_active)
+        self.assertEqual(self.owner.status, "ACTIVE")
+        with patch.object(QuerySet, "_fetch_all", suspend_actor_after_lock):
+            with self.assertRaises(PermissionError) as denied:
+                grant_vinculo_permissions(
+                    self.owner,
+                    target,
+                    [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
+                )
+
+        self.assertTrue(lock_acquired)
+        self.assertEqual(str(denied.exception), "PERMISSION_DENIED")
+        self.assertTrue(self.owner.is_active)
+        self.assertEqual(self.owner.status, "ACTIVE")
+        target.refresh_from_db()
+        self.assertEqual(target.permissions, original_permissions)
+        self.assertEqual(target.access_revision, 1)
+        self.assertFalse(Auditoria.objects.filter(
+            resource_type="Vinculo",
+            resource_id=target.id,
+            action="CHANGE_PERMISSIONS",
+        ).exists())
+
     def test_mutual_admin_revocations_fail_cleanly_after_authority_is_removed(self):
         actor_a_link = self.association_link(self.owner, "ASSOCIATION_ADMIN", [
             PermissionCode.VINCULO_MANAGE_INSTITUTIONAL_MEMBERS,
