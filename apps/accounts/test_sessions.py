@@ -122,6 +122,20 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
             RegistroSeguridadSesion.objects.filter(event="LOGIN_FAILURE").count(), 1,
         )
 
+    def test_email_identifier_starting_with_plus_is_not_treated_as_phone(self):
+        User.objects.create_user(
+            email="+ventas@example.com",
+            phone="+523399998877",
+            password=self.password,
+            email_verified=True,
+        )
+        response = self.login(identifier="+ventas@example.com")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            SesionDispositivo.objects.get(pk=self.data(response)["session_id"]).user.email,
+            "+ventas@example.com",
+        )
+
     def test_unverified_duplicate_contacts_check_every_active_candidate(self):
         password_a = "frase segura exclusiva para cuenta A"
         password_b = "frase segura exclusiva para cuenta B"
@@ -235,6 +249,38 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         self.assert_api_error(response, 401, "AUTHENTICATION_REQUIRED")
         self.assertEqual(response["WWW-Authenticate"], "Bearer")
 
+    def test_authentication_activity_update_is_monotonic(self):
+        login_response = self.login()
+        session = SesionDispositivo.objects.get(pk=self.data(login_response)["session_id"])
+        later_activity = self.current + timedelta(minutes=2)
+        SesionDispositivo.objects.filter(pk=session.pk).update(last_user_activity_at=later_activity)
+
+        request = RequestFactory().get("/api/v1/business/private/")
+        request.META["HTTP_AUTHORIZATION"] = f"Bearer {self.data(login_response)['access_token']}"
+        with patch("accounts.services.now", return_value=self.current + timedelta(minutes=1)):
+            OviJWTAuthentication().authenticate(request)
+        session.refresh_from_db()
+        self.assertEqual(session.last_user_activity_at, later_activity)
+
+    def test_reauthenticate_csrf_failure_does_not_extend_activity(self):
+        web_client = APIClient(enforce_csrf_checks=True)
+        csrf_headers = self.csrf(web_client)
+        with patch("accounts.services.now", return_value=self.current):
+            login_response = self.login(client_type="WEB", client=web_client, **csrf_headers)
+        self.assertEqual(login_response.status_code, 200, login_response.content)
+        session = SesionDispositivo.objects.get(pk=self.data(login_response)["session_id"])
+        self.auth(web_client, self.data(login_response)["access_token"])
+        later = self.current + timedelta(minutes=1)
+
+        with patch("accounts.services.now", return_value=later):
+            rejected = web_client.post(
+                "/api/v1/auth/reauthenticate/", {"password": self.password}, format="json",
+            )
+        self.assert_api_error(rejected, 403, "PERMISSION_DENIED")
+        session.refresh_from_db()
+        self.assertEqual(session.last_user_activity_at, self.current)
+        self.assertEqual(session.reauthenticated_at, self.current)
+
     def test_login_refresh_and_logout_ignore_an_expired_bearer_header(self):
         initial = self.login()
         expired = self.expired_access(self.data(initial)["access_token"])
@@ -278,26 +324,24 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
 
     def test_login_failure_throttle_uses_a_moving_origin_window(self):
         origin = "192.0.2.88"
-        with (
-            patch("accounts.services.LOGIN_FAILURE_LIMIT", 2),
-            patch("accounts.services.now", return_value=self.current),
-        ):
-            for _ in range(2):
-                failed = self.login(password="incorrecta", REMOTE_ADDR=origin)
-                self.assert_api_error(failed, 401, "AUTHENTICATION_REQUIRED")
+        with patch("accounts.services.LOGIN_FAILURE_LIMIT", 2):
+            with patch("accounts.services.now", return_value=self.current):
+                for _ in range(2):
+                    failed = self.login(password="incorrecta", REMOTE_ADDR=origin)
+                    self.assert_api_error(failed, 401, "AUTHENTICATION_REQUIRED")
 
-            with patch("accounts.services.check_password") as check_password:
-                throttled = self.login(password="incorrecta", REMOTE_ADDR=origin)
-            self.assert_api_error(throttled, 429, "RATE_LIMITED")
-            check_password.assert_not_called()
-            self.assertEqual(
-                RegistroSeguridadSesion.objects.filter(event="LOGIN_FAILURE").count(), 2,
-            )
+                with patch("accounts.services.check_password") as check_password:
+                    throttled = self.login(password="incorrecta", REMOTE_ADDR=origin)
+                self.assert_api_error(throttled, 429, "RATE_LIMITED")
+                check_password.assert_not_called()
+                self.assertEqual(
+                    RegistroSeguridadSesion.objects.filter(event="LOGIN_FAILURE").count(), 2,
+                )
 
-        after_window = self.current + timedelta(hours=1, seconds=1)
-        with patch("accounts.services.now", return_value=after_window):
-            allowed = self.login(REMOTE_ADDR=origin)
-        self.assertEqual(allowed.status_code, 200, allowed.content)
+            after_window = self.current + timedelta(hours=1, seconds=1)
+            with patch("accounts.services.now", return_value=after_window):
+                allowed = self.login(REMOTE_ADDR=origin)
+            self.assertEqual(allowed.status_code, 200, allowed.content)
 
     def test_refresh_rotates_without_extending_absolute_expiry_and_reuse_revokes(self):
         with patch("accounts.services.now", return_value=self.current):
@@ -470,6 +514,64 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         self.assertEqual(session.reauthenticated_at, locked_time)
         self.assertEqual(session.last_user_activity_at, locked_time)
 
+    def test_reauthenticate_rejects_expired_bearer_when_cookie_is_another_session(self):
+        client_a = APIClient(enforce_csrf_checks=True)
+        csrf_a = self.csrf(client_a)
+        with patch("accounts.services.now", return_value=self.current):
+            login_a = self.login(client_type="WEB", client=client_a, **csrf_a)
+        self.assertEqual(login_a.status_code, 200, login_a.content)
+        data_a = self.data(login_a)
+
+        client_b = APIClient(enforce_csrf_checks=True)
+        csrf_b = self.csrf(client_b)
+        with patch("accounts.services.now", return_value=self.current):
+            login_b = self.login(client_type="WEB", client=client_b, **csrf_b)
+        self.assertEqual(login_b.status_code, 200, login_b.content)
+        data_b = self.data(login_b)
+        client_b.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self.expired_access(data_a['access_token'])}",
+        )
+        locked_time = self.current + timedelta(minutes=31)
+
+        with (
+            patch("accounts.services.now", return_value=locked_time),
+            patch("rest_framework_simplejwt.tokens.aware_utcnow", return_value=locked_time),
+        ):
+            rejected = client_b.post(
+                "/api/v1/auth/reauthenticate/", {"password": self.password}, format="json", **csrf_b,
+            )
+        self.assert_api_error(rejected, 401, "AUTHENTICATION_REQUIRED")
+        for data in (data_a, data_b):
+            session = SesionDispositivo.objects.get(pk=data["session_id"])
+            self.assertEqual(session.status, "ACTIVE")
+            self.assertEqual(session.reauthenticated_at, self.current)
+
+    def test_expired_bearer_reauth_works_without_refresh_cookie(self):
+        web_client = APIClient(enforce_csrf_checks=True)
+        csrf_headers = self.csrf(web_client)
+        with patch("accounts.services.now", return_value=self.current):
+            login_response = self.login(client_type="WEB", client=web_client, **csrf_headers)
+        self.assertEqual(login_response.status_code, 200, login_response.content)
+        data = self.data(login_response)
+        session = SesionDispositivo.objects.get(pk=data["session_id"])
+        del web_client.cookies["ovi_refresh_token"]
+        web_client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self.expired_access(data['access_token'])}",
+        )
+        locked_time = self.current + timedelta(minutes=31)
+
+        with (
+            patch("accounts.services.now", return_value=locked_time),
+            patch("rest_framework_simplejwt.tokens.aware_utcnow", return_value=locked_time),
+        ):
+            reauth = web_client.post(
+                "/api/v1/auth/reauthenticate/", {"password": self.password}, format="json", **csrf_headers,
+            )
+        self.assertEqual(reauth.status_code, 200, reauth.content)
+        session.refresh_from_db()
+        self.assertEqual(session.reauthenticated_at, locked_time)
+        self.assertEqual(session.last_user_activity_at, locked_time)
+
     def test_logout_revokes_access_immediately_and_refresh_logout_is_supported(self):
         login_response = self.login()
         data = self.data(login_response)
@@ -536,6 +638,42 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         session.refresh_from_db()
         self.assertEqual(session.status, "ACTIVE")
 
+    def test_logout_all_preserves_cookie_from_another_account(self):
+        other_user = User.objects.create_user(
+            email="otra-persona@example.com",
+            phone="+523312345670",
+            password=self.password,
+            phone_verified=True,
+            email_verified=True,
+        )
+        client_a = APIClient(enforce_csrf_checks=True)
+        csrf_a = self.csrf(client_a)
+        login_a = self.login(client_type="WEB", client=client_a, **csrf_a)
+        self.assertEqual(login_a.status_code, 200, login_a.content)
+        data_a = self.data(login_a)
+
+        client_b = APIClient(enforce_csrf_checks=True)
+        csrf_b = self.csrf(client_b)
+        login_b = client_b.post("/api/v1/auth/login/", {
+            "identifier": other_user.email,
+            "password": self.password,
+            "client_type": "WEB",
+            "device_id": str(uuid4()),
+            "device_name": "Otra cuenta",
+        }, format="json", **csrf_b)
+        self.assertEqual(login_b.status_code, 200, login_b.content)
+        data_b = self.data(login_b)
+        cookie_b = login_b.cookies["ovi_refresh_token"].value
+
+        client_a.cookies["ovi_refresh_token"] = cookie_b
+        client_a.credentials(HTTP_AUTHORIZATION=f"Bearer {data_a['access_token']}")
+        logout_all = client_a.post("/api/v1/auth/logout-all/", {}, format="json", **csrf_a)
+        self.assertEqual(logout_all.status_code, 204, logout_all.content)
+        self.assertEqual(SesionDispositivo.objects.get(pk=data_a["session_id"]).status, "REVOKED")
+        self.assertEqual(SesionDispositivo.objects.get(pk=data_b["session_id"]).status, "ACTIVE")
+        self.assertEqual(client_a.cookies["ovi_refresh_token"].value, cookie_b)
+        self.assertNotIn("ovi_refresh_token", logout_all.cookies)
+
     def test_logout_all_rechecks_expired_reauthentication_after_waiting_for_row_lock(self):
         login_a = self.login()
         session_a = SesionDispositivo.objects.get(pk=self.data(login_a)["session_id"])
@@ -601,6 +739,71 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
             self.assertFalse(clock_called.wait(timeout=0.2))
             release_row.set()
             holder.result(timeout=15)
+            result = revoker.result(timeout=15)
+
+        self.assertIsInstance(result, PermissionDenied)
+        session_a.refresh_from_db()
+        session_b.refresh_from_db()
+        self.assertEqual(session_a.status, "ACTIVE")
+        self.assertEqual(session_b.status, "ACTIVE")
+
+    def test_logout_all_rejects_account_deactivated_while_waiting_for_user_lock(self):
+        login_a = self.login()
+        session_a = SesionDispositivo.objects.get(pk=self.data(login_a)["session_id"])
+        self.client.credentials()
+        login_b = self.login()
+        session_b = SesionDispositivo.objects.get(pk=self.data(login_b)["session_id"])
+        SesionDispositivo.objects.filter(pk=session_a.pk).update(reauthenticated_at=self.current)
+        session_a.refresh_from_db()
+
+        user_locked = Event()
+        release_user = Event()
+        advisory_acquired = Event()
+
+        def suspend_account():
+            connections.close_all()
+            try:
+                with transaction.atomic():
+                    User.objects.select_for_update().get(pk=self.user.pk)
+                    user_locked.set()
+                    if not release_user.wait(timeout=10):
+                        raise TimeoutError("No se liberó el bloqueo de la cuenta.")
+                    User.objects.filter(pk=self.user.pk).update(is_active=False)
+            finally:
+                connections.close_all()
+
+        real_advisory_lock = services._advisory_lock
+
+        def observe_advisory_lock(namespace, value):
+            real_advisory_lock(namespace, value)
+            advisory_acquired.set()
+
+        def revoke_all():
+            connections.close_all()
+            try:
+                with (
+                    patch("accounts.services.now", return_value=self.current),
+                    patch("accounts.services._advisory_lock", side_effect=observe_advisory_lock),
+                ):
+                    try:
+                        services.revoke_user_sessions(
+                            user=self.user,
+                            acting_session=session_a,
+                            origin_fingerprint_value="b" * 64,
+                        )
+                    except PermissionDenied as error:
+                        return error
+                    return None
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            suspender = executor.submit(suspend_account)
+            self.assertTrue(user_locked.wait(timeout=10))
+            revoker = executor.submit(revoke_all)
+            self.assertTrue(advisory_acquired.wait(timeout=10))
+            release_user.set()
+            suspender.result(timeout=15)
             result = revoker.result(timeout=15)
 
         self.assertIsInstance(result, PermissionDenied)

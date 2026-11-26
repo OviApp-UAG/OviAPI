@@ -409,6 +409,8 @@ def _security_event(*, event, origin_fingerprint_value, user=None, session=None,
 
 
 def _login_candidate(identifier):
+    if "@" in identifier:
+        return "EMAIL", normalize_email(identifier).lower()
     phone_like = identifier.startswith("+") or bool(re.fullmatch(r"[0-9()\s-]+", identifier))
     if phone_like:
         return "PHONE", normalize_phone(identifier)
@@ -764,6 +766,9 @@ def revoke_user_sessions(*, user, acting_session, origin_fingerprint_value, reas
         ).first()
         if acting is None:
             raise PermissionDenied()
+        locked_user = User.objects.select_for_update().filter(pk=user.pk).first()
+        if locked_user is None or locked_user.status != "ACTIVE" or not locked_user.is_active:
+            raise PermissionDenied()
         current = now()
         reauthenticated_at = acting.reauthenticated_at
         if (
@@ -776,7 +781,7 @@ def revoke_user_sessions(*, user, acting_session, origin_fingerprint_value, reas
             raise PermissionDenied()
 
         sessions = list(
-            SesionDispositivo.objects.select_for_update().filter(user=user, status="ACTIVE").order_by("id")
+            SesionDispositivo.objects.select_for_update().filter(user=locked_user, status="ACTIVE").order_by("id")
         )
         for session in sessions:
             _revoke_locked_session(

@@ -114,36 +114,103 @@ class OviJWTAuthentication(BaseAuthentication):
         if blocked and not allowed_while_blocked:
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
-        if not blocked and route != "/api/v1/auth/refresh/":
-            session.last_user_activity_at = current
-            session.save(update_fields=["last_user_activity_at"])
+        if (
+            not blocked
+            and route not in {
+                "/api/v1/auth/refresh/",
+                "/api/v1/auth/reauthenticate/",
+            }
+        ):
+            SesionDispositivo.objects.filter(
+                pk=session.pk, last_user_activity_at__lt=current,
+            ).update(last_user_activity_at=current)
         return user, session
 
 
 class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
-    """Acepta para reautenticar un access firmado aunque solo ``exp`` venciera."""
+    """Reautentica con access válido/vencido o refresh WEB de la misma sesión."""
 
     def authenticate(self, request):
         if request.method != "POST" or request.path_info != "/api/v1/auth/reauthenticate/":
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        bearer_claims = self._bearer_claims(request)
         try:
             authenticated = super().authenticate(request)
         except AuthenticationFailed:
             authenticated = None
-        if authenticated is not None:
-            return authenticated
 
         raw_refresh = request.COOKIES.get("ovi_refresh_token")
+        resolved_cookie = None
         if raw_refresh:
             from .services import resolve_reauthentication_refresh
 
-            resolved = resolve_reauthentication_refresh(raw_refresh)
-            if resolved is not None:
-                user, session = resolved
-                if not user.phone_verified and not user.email_verified:
-                    raise PermissionDenied()
-                return user, session
+            resolved_cookie = resolve_reauthentication_refresh(raw_refresh)
+
+        if bearer_claims is not None and resolved_cookie is not None:
+            user_id, session_id = bearer_claims
+            cookie_user, cookie_session = resolved_cookie
+            if cookie_session.pk != session_id or cookie_user.public_id != user_id:
+                raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        if authenticated is not None:
+            return authenticated
+        if bearer_claims is not None:
+            return self._authenticate_claims(*bearer_claims)
+        if resolved_cookie is not None:
+            user, session = resolved_cookie
+            if not user.phone_verified and not user.email_verified:
+                raise PermissionDenied()
+            return user, session
         return self._authenticate_ignoring_expiration(request)
+
+    @classmethod
+    def _bearer_claims(cls, request):
+        header = request.META.get("HTTP_AUTHORIZATION")
+        parts = header.split() if header else []
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        try:
+            payload = cls._decode_access_payload(parts[1])
+        except (jwt.PyJWTError, TokenBackendError, TokenError, TypeError, ValueError, KeyError):
+            return None
+        if payload is None:
+            return None
+        return (
+            _uuid_claim(payload.get(api_settings.USER_ID_CLAIM)),
+            _uuid_claim(payload.get("session_id")),
+        )
+
+    @staticmethod
+    def _decode_access_payload(raw_token):
+        payload = jwt.decode(
+            raw_token,
+            token_backend.get_verifying_key(raw_token),
+            algorithms=[token_backend.algorithm],
+            audience=token_backend.audience,
+            issuer=token_backend.issuer,
+            leeway=token_backend.get_leeway(),
+            options={
+                "verify_aud": token_backend.audience is not None,
+                "verify_exp": False,
+                "require": ["exp"],
+            },
+        )
+        exp = payload.get("exp")
+        user_id = _uuid_claim(payload.get(api_settings.USER_ID_CLAIM))
+        session_id = _uuid_claim(payload.get("session_id"))
+        jti = payload.get(api_settings.JTI_CLAIM)
+        if (
+            isinstance(exp, bool)
+            or not isinstance(exp, (int, float))
+            or payload.get("token_type") != "access"
+            or user_id is None
+            or session_id is None
+            or not isinstance(jti, str)
+            or not jti
+        ):
+            raise TokenError("Missing or invalid required claims")
+        return payload
 
     @staticmethod
     def _authenticate_ignoring_expiration(request):
@@ -151,39 +218,16 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
         parts = header.split() if header else []
         if len(parts) != 2 or parts[0].lower() != "bearer":
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
-
-        raw_token = parts[1]
         try:
-            payload = jwt.decode(
-                raw_token,
-                token_backend.get_verifying_key(raw_token),
-                algorithms=[token_backend.algorithm],
-                audience=token_backend.audience,
-                issuer=token_backend.issuer,
-                leeway=token_backend.get_leeway(),
-                options={
-                    "verify_aud": token_backend.audience is not None,
-                    "verify_exp": False,
-                    "require": ["exp"],
-                },
-            )
-            exp = payload.get("exp")
-            if isinstance(exp, bool) or not isinstance(exp, (int, float)):
-                raise TokenError("Invalid expiration claim")
-            user_id = _uuid_claim(payload.get(api_settings.USER_ID_CLAIM))
-            session_id = _uuid_claim(payload.get("session_id"))
-            jti = payload.get(api_settings.JTI_CLAIM)
-            if (
-                payload.get("token_type") != "access"
-                or user_id is None
-                or session_id is None
-                or not isinstance(jti, str)
-                or not jti
-            ):
-                raise TokenError("Missing required claims")
+            payload = OviReauthenticationJWTAuthentication._decode_access_payload(parts[1])
         except (jwt.PyJWTError, TokenBackendError, TokenError, TypeError, ValueError, KeyError):
             raise AuthenticationFailed(AUTHENTICATION_ERROR) from None
+        user_id = _uuid_claim(payload.get(api_settings.USER_ID_CLAIM))
+        session_id = _uuid_claim(payload.get("session_id"))
+        return OviReauthenticationJWTAuthentication._authenticate_claims(user_id, session_id)
 
+    @staticmethod
+    def _authenticate_claims(user_id, session_id):
         user = User.objects.filter(public_id=user_id, status="ACTIVE", is_active=True).first()
         session = SesionDispositivo.objects.select_related("user").filter(
             pk=session_id, user=user, status="ACTIVE",

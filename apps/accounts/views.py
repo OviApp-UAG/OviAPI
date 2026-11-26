@@ -319,15 +319,25 @@ class LogoutView(AuthAPIView):
 class LogoutAllView(JWTAuthAPIView):
     def post(self, request):
         session = _session_required(request)
+        cookie_present = AUTH_COOKIE in request.COOKIES
         if _must_check_csrf(request, session):
             enforce_csrf(request)
+        cookie_session_id = (
+            services.refresh_session_id(request.COOKIES[AUTH_COOKIE]) if cookie_present else None
+        )
+        cookie_belongs_to_user = (
+            cookie_session_id is not None
+            and SesionDispositivo.objects.filter(
+                pk=cookie_session_id, user=request.user,
+            ).exists()
+        )
         services.revoke_user_sessions(
             user=request.user,
             acting_session=session,
             origin_fingerprint_value=client_origin(request),
         )
         response = Response(status=204)
-        if session.client_type == "WEB" or AUTH_COOKIE in request.COOKIES:
+        if cookie_belongs_to_user:
             _clear_refresh_cookie(response)
         return response
 
