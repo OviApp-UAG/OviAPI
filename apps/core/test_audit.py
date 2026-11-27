@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -72,7 +73,7 @@ from .versioning import update_versioned
 
 RAIZ = Path(__file__).resolve().parents[2]
 MOTIVO = 'Corrección por error de captura en campo'
-SECRETOS = ('Contrasena-Secreta-QA-1', 'token-qa-9f8e7d6c5b4a', '483920', 'clave-s3/privada/foto.jpg')
+SECRETOS = tuple(secrets.token_urlsafe(32) for _ in range(4))
 
 
 def crear_usuario(nombre):
@@ -385,14 +386,15 @@ class CambiosYSecretosTests(BaseAuditoria):
         self.assertTrue(es_campo_sensible('telefono', adicionales=('telefono',)))
 
     def test_secretos_anidados_en_objetos_y_listas_se_ocultan(self):
+        muestras = [secrets.token_urlsafe(24) for _ in range(4)]
         cambios = calcular_cambios(
             {'datos': None, 'permissions': None},
-            {'datos': {'token': 'tok-anidado-qa', 'password': 'pw-anidado-qa', 'nivel': {'otp': '112233', 'nota': 'visible'}},
-             'permissions': [{'api_key': 'key-anidada-qa', 'scope': 'animals.read'}, 'births.create']},
+            {'datos': {'token': muestras[0], 'password': muestras[1], 'nivel': {'otp': muestras[2], 'nota': 'visible'}},
+             'permissions': [{'api_key': muestras[3], 'scope': 'animals.read'}, 'births.create']},
         )
         evento = self.evento(cambios=cambios)
         guardado = todas_las_filas()
-        for secreto in ('tok-anidado-qa', 'pw-anidado-qa', '112233', 'key-anidada-qa'):
+        for secreto in (muestras[0], muestras[1], muestras[2], muestras[3]):
             with self.subTest(secreto=secreto):
                 self.assertNotIn(secreto, guardado)
         porcampo = {c['field']: c for c in Auditoria.objects.get(pk=evento.pk).changes}
@@ -403,8 +405,9 @@ class CambiosYSecretosTests(BaseAuditoria):
         self.assertEqual(porcampo['permissions']['after'],
                          [{'api_key': {'redacted': 'SENSITIVE'}, 'scope': 'animals.read'}, 'births.create'])
         # Una lista armada a mano con secretos anidados también se limpia.
-        mano = self.evento(cambios=[{'field': 'data', 'before': None, 'after': {'secret': 'sec-a-mano-qa'}}])
-        self.assertNotIn('sec-a-mano-qa', todas_las_filas())
+        muestra_interna = secrets.token_urlsafe(24)
+        mano = self.evento(cambios=[{'field': 'data', 'before': None, 'after': {'secret': muestra_interna}}])
+        self.assertNotIn(muestra_interna, todas_las_filas())
         self.assertEqual(Auditoria.objects.get(pk=mano.pk).changes[0]['after'], {'secret': {'redacted': 'SENSITIVE'}})
 
     def test_redaccion_por_sensibles_no_se_rechaza_al_registrar(self):
@@ -415,19 +418,20 @@ class CambiosYSecretosTests(BaseAuditoria):
         self.assertNotIn('+523312009999', todas_las_filas())
 
     def test_secretos_binarios_y_valores_grandes_nunca_se_guardan_completos(self):
+        valores_previos = [secrets.token_urlsafe(24) for _ in range(2)]
         foto = b'\xff\xd8\xff\xe0' + b'JPEG-QA-' * 4000
         texto_grande = 'Observación extensa ' * 300
         cambios = calcular_cambios(
-            {'password': 'anterior-no-guardar', 'api_key': None, 'verification_code': None,
+            {'password': valores_previos[0], 'api_key': None, 'verification_code': None,
              'clave_s3': None, 'foto': None, 'observations': '', 'breed_code': 'PELIBUEY'},
             {'password': SECRETOS[0], 'api_key': SECRETOS[1], 'verification_code': SECRETOS[2],
              'clave_s3': SECRETOS[3], 'foto': foto, 'observations': texto_grande, 'breed_code': 'KATAHDIN'},
         )
-        cambios_a_mano = [{'field': 'token', 'before': 'token-anterior-qa', 'after': SECRETOS[1]}]
+        cambios_a_mano = [{'field': 'token', 'before': valores_previos[1], 'after': SECRETOS[1]}]
         evento = self.evento(cambios=cambios)
         evento_mano = self.evento(cambios=cambios_a_mano)
         guardado = todas_las_filas()
-        for secreto in (*SECRETOS, 'anterior-no-guardar', 'token-anterior-qa', 'JPEG-QA-', texto_grande[:200]):
+        for secreto in (*SECRETOS, valores_previos[0], valores_previos[1], 'JPEG-QA-', texto_grande[:200]):
             with self.subTest(secreto=secreto[:20]):
                 self.assertNotIn(secreto, guardado)
         porcampo = {c['field']: c for c in Auditoria.objects.get(pk=evento.pk).changes}
@@ -448,7 +452,7 @@ class CambiosYSecretosTests(BaseAuditoria):
         self.assertNotEqual(huella, hashlib.sha256(codigo).hexdigest())
         clave = hmac.new(settings.SECRET_KEY.encode(), b'oviapi:auditoria-huella', hashlib.sha256).digest()
         self.assertEqual(huella, hmac.new(clave, codigo, hashlib.sha256).hexdigest())
-        with override_settings(SECRET_KEY='otra-clave-de-prueba-' + 'z' * 40):
+        with override_settings(SECRET_KEY=secrets.token_urlsafe(64)):
             self.assertNotEqual(valor_auditable(codigo)['huella'], huella)
         # Fuerza bruta sobre los 10^6 códigos sin la clave: ninguno da la huella.
         self.assertFalse(any(hashlib.sha256(f'{n:06d}'.encode()).hexdigest() == huella for n in range(483900, 483950)))

@@ -17,11 +17,14 @@ Es una base de desarrollo. El registro y la verificación de contactos se descri
 Desde la raíz del repositorio, con Docker Desktop iniciado y contenedores Linux habilitados:
 
 ```powershell
-Copy-Item .env.example .env
-docker compose up --build
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Si ya tienes .env, consérvalo en vez de sobrescribirlo. Los valores de la plantilla son exclusivamente de desarrollo local.
+Completa `DJANGO_SECRET_KEY` y `DB_PASSWORD` en `.env` con valores de desarrollo. Si ya tienes un volumen de PostgreSQL, conserva su contraseña. Después inicia los servicios:
+
+```powershell
+docker compose up --build
+```
 
 Compose ejecuta las migraciones y arranca el servidor de desarrollo con recarga automática. API y PostgreSQL están en **contenedores separados**; la DB no publica puertos y conserva datos en un volumen. Solo la API se publica en 127.0.0.1:8000.
 
@@ -47,10 +50,10 @@ Necesitas Python 3.12 y una instancia PostgreSQL accesible con una base y un usu
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Ajusta DB_HOST, DB_PORT, DB_NAME, DB_USER y DB_PASSWORD en .env a tu PostgreSQL local. Después:
+Completa `DJANGO_SECRET_KEY` en `.env` y ajusta las variables `DB_*` a tu PostgreSQL local. Después:
 
 ```powershell
 .\.venv\Scripts\python.exe manage.py migrate

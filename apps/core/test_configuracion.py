@@ -114,8 +114,7 @@ class ReglasGitTests(SimpleTestCase):
 class PlantillaEnvTests(SimpleTestCase):
     """Qué cuenta como «valor de plantilla» aceptable en .env.example.
 
-    - DJANGO_SECRET_KEY empieza con «django-insecure-»: es una clave de
-      desarrollo que la configuración rechaza con DJANGO_DEBUG=false.
+    - DJANGO_SECRET_KEY y DB_PASSWORD se completan solo en .env.
     - Toda variable con nombre de secreto (SECRET, PASSWORD, TOKEN, KEY,
       CREDENTIAL, PRIVATE) está vacía o contiene un marcador evidente de
       plantilla (MARCADORES).
@@ -148,10 +147,10 @@ class PlantillaEnvTests(SimpleTestCase):
         faltantes = sorted(leidas - set(leer_plantilla()) - set(self.EXCEPCIONES))
         self.assertEqual(faltantes, [], 'Variables leídas por settings.py sin documentar en .env.example.')
 
-    def test_la_clave_de_la_plantilla_es_de_desarrollo(self):
-        clave = leer_plantilla().get('DJANGO_SECRET_KEY', '')
-        self.assertTrue(clave.startswith('django-insecure-'),
-                        'DJANGO_SECRET_KEY de la plantilla debe empezar con django-insecure-.')
+    def test_la_plantilla_deja_vacias_las_credenciales(self):
+        valores = leer_plantilla()
+        self.assertEqual(valores['DJANGO_SECRET_KEY'], '')
+        self.assertEqual(valores['DB_PASSWORD'], '')
 
     def test_los_secretos_de_la_plantilla_son_marcadores(self):
         for clave, valor in leer_plantilla().items():
@@ -272,7 +271,6 @@ class CargaConfiguracionTests(SimpleTestCase):
         casos = {
             'vacía': '',
             'de desarrollo': 'django-insecure-' + clave_generada(),
-            'de la plantilla': leer_plantilla()['DJANGO_SECRET_KEY'],
         }
         for nombre, clave in casos.items():
             with self.subTest(clave=nombre):
