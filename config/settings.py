@@ -16,7 +16,7 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
-from accounts.settings_checks import check_privacy_notice_version, non_negative_int
+from apps.accounts.settings_checks import check_privacy_notice_version, non_negative_int
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -53,8 +53,8 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'corsheaders',
     'rest_framework',
-    'accounts',
-    'core',
+    'apps.accounts.apps.AccountsConfig',
+    'apps.core.apps.CoreConfig',
 ]
 
 MIDDLEWARE = [
@@ -62,8 +62,8 @@ MIDDLEWARE = [
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     # Debe envolver a APIErrorMiddleware para marcar también sus 404/400/500.
-    'accounts.middleware.AuthNoStoreMiddleware',
-    'core.exceptions.APIErrorMiddleware',
+    'apps.accounts.middleware.AuthNoStoreMiddleware',
+    'apps.core.exceptions.APIErrorMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
@@ -122,11 +122,11 @@ AUTH_PASSWORD_VALIDATORS = [
         'OPTIONS': {'min_length': 15},
     },
     {
-        'NAME': 'accounts.validators.MaximumLengthValidator',
+        'NAME': 'apps.accounts.validators.MaximumLengthValidator',
         'OPTIONS': {'max_length': 128},
     },
     {
-        'NAME': 'accounts.validators.NotOnlyWhitespaceValidator',
+        'NAME': 'apps.accounts.validators.NotOnlyWhitespaceValidator',
     },
     {
         'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
@@ -168,11 +168,11 @@ REST_FRAMEWORK = {
     'DEFAULT_VERSIONING_CLASS': 'rest_framework.versioning.NamespaceVersioning',
     'DEFAULT_VERSION': 'v1',
     'ALLOWED_VERSIONS': ['v1'],
-    'DEFAULT_PAGINATION_CLASS': 'core.pagination.StrictPageNumberPagination',
-    'EXCEPTION_HANDLER': 'core.exceptions.api_exception_handler',
+    'DEFAULT_PAGINATION_CLASS': 'apps.core.pagination.StrictPageNumberPagination',
+    'EXCEPTION_HANDLER': 'apps.core.exceptions.api_exception_handler',
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
     'DEFAULT_AUTHENTICATION_CLASSES': ['rest_framework.authentication.SessionAuthentication'],
-    'DEFAULT_RENDERER_CLASSES': ['core.responses.APIJSONRenderer'],
+    'DEFAULT_RENDERER_CLASSES': ['apps.core.responses.APIJSONRenderer'],
 }
 
 # API-005: registro y verificación de contactos.
@@ -181,8 +181,8 @@ REST_FRAMEWORK = {
 PRIVACY_NOTICE_VERSION = check_privacy_notice_version(os.getenv('PRIVACY_NOTICE_VERSION', '').strip(), DEBUG)
 # Entrega de códigos. Por omisión no hay proveedor: pedir un desafío responde 503.
 VERIFICATION_DELIVERY_BACKEND = os.getenv(
-    'VERIFICATION_DELIVERY_BACKEND', 'accounts.delivery.EntregaNoDisponible',
-).strip() or 'accounts.delivery.EntregaNoDisponible'
+    'VERIFICATION_DELIVERY_BACKEND', 'apps.accounts.delivery.EntregaNoDisponible',
+).strip() or 'apps.accounts.delivery.EntregaNoDisponible'
 # Altas de cuenta admitidas por origen (huella de IP o red /64) en una hora móvil.
 REGISTRATION_RATE_LIMIT_PER_HOUR = non_negative_int(
     'REGISTRATION_RATE_LIMIT_PER_HOUR', os.getenv('REGISTRATION_RATE_LIMIT_PER_HOUR', '10'), minimum=1,

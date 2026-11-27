@@ -1,7 +1,7 @@
 """Configuración EXCLUSIVA del ensayo de concurrencia (API-004). Nunca en producción.
 
 Extiende ``config.settings`` con la app ``ensayo`` y sus rutas bajo ``/api/ensayo/``
-(ese prefijo hace que ``core.exceptions.APIErrorMiddleware`` asigne ``X-Request-ID`` y
+(ese prefijo hace que ``apps.core.exceptions.APIErrorMiddleware`` asigne ``X-Request-ID`` y
 normalice errores igual que en las rutas del producto). Se niega a cargarse sin
 ``OVIAPI_ENSAYO=1`` o si la base no termina en ``_ensayo``. La usa
 ``tools/ensayo_concurrencia.py`` contra una base propia que crea y borra él mismo.

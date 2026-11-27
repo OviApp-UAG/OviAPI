@@ -342,7 +342,7 @@ class Cliente:
             encabezados['X-Ensayo-Cuenta'] = cuenta
         if origen:
             # Con TRUSTED_PROXY_COUNT=1 el servidor toma este salto como origen del cliente
-            # (accounts.origin); así se simulan clientes distintos desde un solo equipo.
+            # (apps.accounts.origin); así se simulan clientes distintos desde un solo equipo.
             encabezados['X-Forwarded-For'] = origen
         datos = None
         if cuerpo is not None:
@@ -466,7 +466,7 @@ RUTA_TELEFONO = '/api/v1/auth/phone-verifications/'
 RUTA_CORREO = '/api/v1/auth/email-verifications/'
 # Frase de las cuentas ficticias que crea el ensayo en su base desechable. No es un secreto.
 FRASE_ENSAYO = 'frase larga de ensayo para cuentas ficticias'
-LIMITE_DESAFIOS_ORIGEN = 5  # accounts.services.SENDS_PER_HOUR (regla 2.5, no configurable)
+LIMITE_DESAFIOS_ORIGEN = 5  # apps.accounts.services.SENDS_PER_HOUR (regla 2.5, no configurable)
 INTERVALO_DESTINO_S = 60
 
 
