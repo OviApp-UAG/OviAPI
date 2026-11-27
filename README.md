@@ -219,7 +219,7 @@ Implementa RF-01 (registro y verificación de contactos), las reglas 2.1 y 2.5
 de `OviDocs/requerimientos/REGLAS_DE_NEGOCIO.md` y las rutas de DOC-002 §1.6.3.
 Todas las respuestas usan el envoltorio común. Toda respuesta bajo
 `/api/v1/auth/` lleva `Cache-Control: no-store`, también los 404 de ruta, los
-400 de middleware y los 500 (`accounts.middleware.AuthNoStoreMiddleware`).
+400 de middleware y los 500 (`apps.accounts.middleware.AuthNoStoreMiddleware`).
 
 ### Rutas
 
@@ -373,7 +373,7 @@ Las pruebas corren contra PostgreSQL. Cubren la forma exacta de cada respuesta,
 campos ausentes y extra, tipos, normalización, longitudes de contraseña, el
 registro duplicado sin revelar existencia, límites con `Retry-After`, la huella
 del origen, los límites y fronteras de los desafíos con un reloj controlado
-(`unittest.mock.patch` sobre `accounts.services.now`), el contacto ya
+(`unittest.mock.patch` sobre `apps.accounts.services.now`), el contacto ya
 verificado en otra cuenta con rancho y vínculo (lo conserva, sin cambios),
 las restricciones de base, la migración de `public_id` y concurrencia real con
 hilos y conexiones separadas (confirmaciones simultáneas, solicitudes
@@ -488,7 +488,7 @@ registro de seguridad (accesos y fallos), que es otro conjunto (DOC-003 §1.7.18
 
 ### Qué se guarda
 
-`core.models.Auditoria`, una fila por evento:
+`apps.auditing.models.Auditoria`, una fila por evento:
 
 | Dato | Campo | Regla |
 |---|---|---|
@@ -610,7 +610,7 @@ asíncronas) rechaza `create()`, `get_or_create()`, `update_or_create()`,
 
 Quién lo usa hoy:
 
-- `core.services.create_birth_atomic`: `BIRTH_CREATED` con la operación, la fecha
+- `apps.reproduction.services.create_birth_atomic`: `BIRTH_CREATED` con la operación, la fecha
   efectiva, el responsable si difiere del autor y, en `changes`, madre, fecha,
   tipo de registro, estado, gestación y crías. Guarda solo el motivo que mandó la
   persona (ya no «Registro de parto»). La hora efectiva, cuando se conoce, es el
@@ -618,7 +618,7 @@ Quién lo usa hoy:
   aparece también en `changes`; si no se conoce, queda ausente en los dos.
 - `create_folio_for_stay`, `create_measurement` y `create_identifier`: un
   `CREATE` con los campos del alta, en su misma transacción.
-- `accounts.services`: el alta de la cuenta (estado, indicadores de verificado,
+- `apps.accounts.services`: el alta de la cuenta (estado, indicadores de verificado,
   versión y fecha del aviso) y cada verificación (el indicador y su instante),
   sin teléfono ni correo. Una confirmación retenida porque otra cuenta conserva
   el contacto deja `PHONE_VERIFICATION_WITHHELD` o `EMAIL_VERIFICATION_WITHHELD`
@@ -646,7 +646,7 @@ de crear las restricciones:
 
 Las demás restricciones se revisaron contra todo lo que el código anterior podía
 escribir (acciones, ámbitos, versiones y actor de `create_birth_atomic` y
-`accounts.services`) y lo admiten tal cual; la prueba de migración lo comprueba
+`apps.accounts.services`) y lo admiten tal cual; la prueba de migración lo comprueba
 con esas filas. «Registro de parto» se conserva en las filas antiguas.
 
 ### Qué impide modificarla y qué no
@@ -705,7 +705,7 @@ ensayo de concurrencia informa (sin fallar) con qué privilegios corre su cuenta
 
 ### Cómo se prueba
 
-`core/test_audit.py`, contra PostgreSQL: cada restricción y el disparador de
+`apps/core/test_audit.py`, contra PostgreSQL: cada restricción y el disparador de
 compensación provocados con SQL directo; inmutabilidad por todas las vías del
 ORM (incluidos `_base_manager`, `save_base`, `acreate`,
 `bulk_create(update_conflicts=True)`), por `UPDATE`, `DELETE` e
@@ -751,9 +751,19 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
 ## Estructura
 
 ```text
-accounts/          Usuario, registro, verificación de contactos y sus migraciones
-config/            Configuración, rutas, WSGI y ASGI
-core/              Endpoint de estado y sus pruebas
+config/                     Configuración, rutas, WSGI y ASGI
+apps/
+  accounts/                 Usuarios, registro y verificación de contactos
+  associations/             Asociaciones y afiliaciones
+  ranches/                  Ranchos, vínculos e invitaciones de codueños
+  animals/                  Inventario, folios, mediciones y estancias
+  reproduction/             Gestación, parto y crías
+  health/, nutrition/       Paquetes reservados para sanidad y nutrición
+  finances/, reports/       Paquetes reservados para finanzas y reportes
+  synchronization/          Operaciones e idempotencia
+  auditing/                 Eventos y escritura de auditoría
+  storage/                  Paquete reservado para almacenamiento
+  core/                     Infraestructura HTTP, migraciones y registro de modelos
 .env.example       Plantilla de configuración local
 requirements.in    Dependencias directas y rangos compatibles
 requirements.txt   Versiones resueltas para instalación reproducible
@@ -769,7 +779,12 @@ docs/              VERIFICACIONES.md y evidencia conservada
 .github/workflows/ Verificación automática en cada Pull Request
 ```
 
-El modelo accounts.User se configura desde la primera migración para permitir su evolución sin sustituir después el usuario de Django. Referencia: [usuario propio al iniciar un proyecto](https://docs.djangoproject.com/en/5.2/topics/auth/customizing/#using-a-custom-user-model-when-starting-a-project).
+Django conserva las etiquetas `accounts` y `core` de las migraciones, permisos y
+tablas existentes. Los módulos de dominio importan los modelos desde su paquete
+y `apps.core.models` conserva el registro compartido. Los paquetes reservados
+marcan dónde irá el código que se implemente en sus respectivas entregas.
+
+El modelo `accounts.User` se configura desde la primera migración para permitir su evolución sin sustituir después el usuario de Django. Referencia: [usuario propio al iniciar un proyecto](https://docs.djangoproject.com/en/5.2/topics/auth/customizing/#using-a-custom-user-model-when-starting-a-project).
 
 ## Integración y límites
 

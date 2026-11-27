@@ -72,7 +72,7 @@ python tools/ensayo_concurrencia.py --servidor hilos
 python tools/ensayo_concurrencia.py --servidor gthread
 ```
 
-De `core`, los componentes con lógica concurrente son servicios, no rutas del producto: el parto atómico e idempotente (`core.services.create_birth_atomic`), el control de versión (`core.versioning.update_versioned`) y las restricciones del esquema. Para ejercitarlos a través del servidor real, el ensayo usa una app propia, `ensayo/`, con rutas bajo `/api/ensayo/` que llaman a esos servicios sin copiarlos.
+El ensayo de concurrencia cubre el parto atómico e idempotente (`apps.reproduction.services.create_birth_atomic`), el control de versión (`apps.core.versioning.update_versioned`) y las restricciones del esquema. Para ejercitarlos a través del servidor real, el ensayo usa una app propia, `ensayo/`, con rutas bajo `/api/ensayo/` que llaman a esos servicios sin copiarlos.
 
 API-005 sí tiene rutas del producto, y el ensayo las usa tal cual: `POST /api/v1/auth/register/`, `/api/v1/auth/phone-verifications/`, `/api/v1/auth/email-verifications/` y `/api/v1/auth/verifications/{id}/confirm/`, con las vistas, serializadores, servicios y middleware reales. Solo cambian, y solo con `config.settings_ensayo`, tres piezas de alrededor (ver «Datos y secretos de ensayo fuera de producción»): la autenticación de las rutas de verificación, la entrega de códigos y un encabezado con el proceso que atendió.
 

@@ -24,7 +24,7 @@ from rest_framework.request import Request
 from rest_framework.test import APIClient, APIRequestFactory
 
 from config.urls import urlpatterns as rutas_normales
-from core.tests import APIAssertions
+from apps.core.tests import APIAssertions
 
 from . import datos as D
 from . import evaluacion as E
@@ -169,7 +169,7 @@ def rest_framework_de_ensayo():
     }
 
 
-@override_settings(VERIFICATION_DELIVERY_BACKEND='accounts.delivery.EntregaNoDisponible')
+@override_settings(VERIFICATION_DELIVERY_BACKEND='apps.accounts.delivery.EntregaNoDisponible')
 class RutasVerificacionConConfiguracionNormalTests(APIAssertions, TestCase):
     """Con config.settings, el encabezado de ensayo no autentica las rutas reales de API-005."""
 
@@ -179,7 +179,7 @@ class RutasVerificacionConConfiguracionNormalTests(APIAssertions, TestCase):
         cargar_base_sintetica()
 
     def test_el_encabezado_de_ensayo_no_autentica(self):
-        from accounts.models import DesafioVerificacion
+        from apps.accounts.models import DesafioVerificacion
 
         cuerpo = {'telefono': D.CUENTAS_VERIFICACION[D.VF_INTERVALO]['telefono']}
         for activo in (False, True):
@@ -191,14 +191,14 @@ class RutasVerificacionConConfiguracionNormalTests(APIAssertions, TestCase):
 
 
 @override_settings(OVIAPI_ENSAYO_ACTIVO=True, REST_FRAMEWORK=rest_framework_de_ensayo(),
-                   VERIFICATION_DELIVERY_BACKEND='accounts.delivery.EntregaNoDisponible')
+                   VERIFICATION_DELIVERY_BACKEND='apps.accounts.delivery.EntregaNoDisponible')
 class AutenticacionEnsayoVerificacionTests(APIAssertions, TestCase):
     """La clase que settings_ensayo agrega solo actúa en las tres rutas de verificación."""
 
     def setUp(self):
         from rest_framework.authentication import SessionAuthentication
 
-        from accounts.views import AuthAPIView
+        from apps.accounts.views import AuthAPIView
 
         from .autenticacion import AutenticacionEnsayoVerificacion
         from .sintetico import cargar_base_sintetica
@@ -257,7 +257,7 @@ class EntregaEnsayoTests(APIAssertions, TestCase):
     """La entrega de ensayo se niega a funcionar fuera de config.settings_ensayo."""
 
     def test_no_disponible_con_la_configuracion_normal(self):
-        from accounts.delivery import DeliveryUnavailable
+        from apps.accounts.delivery import DeliveryUnavailable
 
         from .entrega import EntregaEnsayo
 
@@ -283,7 +283,7 @@ class EntregaEnsayoTests(APIAssertions, TestCase):
 
     @override_settings(VERIFICATION_DELIVERY_BACKEND=ENTREGA_ENSAYO, OVIAPI_ENSAYO_ACTIVO=True)
     def test_configurada_por_error_en_la_ruta_real_responde_503_sin_desafio(self):
-        from accounts.models import DesafioVerificacion, User
+        from apps.accounts.models import DesafioVerificacion, User
 
         cuenta = User.objects.create_user(phone='+523312000001')
         api = APIClient()
@@ -704,12 +704,12 @@ class ConductorTests(SimpleTestCase):
         self.assertEqual(evidencia['pendientes'][0]['clave'], 'a03')
 
     def test_el_entorno_del_ensayo_no_depende_del_env_de_desarrollo(self):
-        from core.test_configuracion import variables_leidas_por_settings
+        from apps.core.test_configuracion import variables_leidas_por_settings
 
-        from accounts.settings_checks import check_privacy_notice_version
+        from apps.accounts.settings_checks import check_privacy_notice_version
 
         de_desarrollo = {
-            'PRIVACY_NOTICE_VERSION': 'dev-provisional-0', 'VERIFICATION_DELIVERY_BACKEND': 'accounts.delivery.EntregaConsola',
+            'PRIVACY_NOTICE_VERSION': 'dev-provisional-0', 'VERIFICATION_DELIVERY_BACKEND': 'apps.accounts.delivery.EntregaConsola',
             'TRUSTED_PROXY_COUNT': '0', 'REGISTRATION_RATE_LIMIT_PER_HOUR': '99', 'DJANGO_DEBUG': 'true',
             'DB_NAME': 'oviapp', 'OVIAPI_OTRA': 'x', 'PYTHON_DOTENV_DISABLED': '0', 'OTRA_VARIABLE': 'se hereda',
         }
@@ -742,7 +742,7 @@ class ConductorTests(SimpleTestCase):
         with tempfile.TemporaryDirectory() as carpeta:
             Path(carpeta, '.env').write_text(
                 'DB_NAME=desde_env\nDB_PASSWORD=clave-env\nPRIVACY_NOTICE_VERSION=dev-provisional-0\n'
-                'VERIFICATION_DELIVERY_BACKEND=accounts.delivery.EntregaConsola\n', encoding='utf-8',
+                'VERIFICATION_DELIVERY_BACKEND=apps.accounts.delivery.EntregaConsola\n', encoding='utf-8',
             )
             limpio = {k: v for k, v in os.environ.items() if not k.startswith('DB_') and k != 'PYTHON_DOTENV_DISABLED'}
             with mock.patch.object(self.conductor, 'RAIZ', Path(carpeta)), mock.patch.dict(os.environ, limpio, clear=True):

@@ -24,14 +24,14 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core.audit import ContextoAuditoria, ambito_rancho
-from core.exceptions import ERRORS, error_payload
-from core.models import (
+from apps.auditing.services import ContextoAuditoria, ambito_rancho
+from apps.core.exceptions import ERRORS, error_payload
+from apps.core.models import (
     Animal, Auditoria, AuditoriaInmutable, CriaParto, FolioEstancia, Medicion, Operacion, Parto, Ranch, Vinculo,
 )
-from core.responses import request_id_for
-from core.services import BirthDomainError, create_birth_atomic
-from core.versioning import BaseVersionField, update_versioned
+from apps.core.responses import request_id_for
+from apps.reproduction.services import BirthDomainError, create_birth_atomic
+from apps.core.versioning import BaseVersionField, update_versioned
 
 from . import servidor_info
 from .autenticacion import AutenticacionEnsayo
@@ -140,7 +140,7 @@ class IdentidadView(VistaEnsayo):
 
 
 class PartoView(VistaEnsayo):
-    """Parto con crías sobre core.services.create_birth_atomic (A-06, RNF-07, unicidad de folio)."""
+    """Parto con crías sobre apps.reproduction.services.create_birth_atomic (A-06, RNF-07, unicidad de folio)."""
 
     def post(self, request):
         datos = request.data if isinstance(request.data, dict) else {}
@@ -209,7 +209,7 @@ def animal_a_dict(animal):
 
 
 class AnimalView(VistaEnsayo):
-    """Edición con control de versión optimista sobre core.versioning.update_versioned (A-24)."""
+    """Edición con control de versión optimista sobre apps.core.versioning.update_versioned (A-24)."""
 
     def animales(self, request):
         return Animal.objects.filter(
@@ -398,7 +398,7 @@ class VerificacionEnsayoView(VistaEnsayo):
     """
 
     def get(self, request):
-        from accounts.models import DesafioVerificacion
+        from apps.accounts.models import DesafioVerificacion
 
         from .models import CodigoEnsayo  # Solo existe con la app instalada (settings_ensayo).
 

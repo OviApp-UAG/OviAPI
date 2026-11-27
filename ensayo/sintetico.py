@@ -6,7 +6,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
-from core.models import Animal, EstanciaAnimal, FolioEstancia, Ranch, Vinculo
+from apps.core.models import Animal, EstanciaAnimal, FolioEstancia, Ranch, Vinculo
 
 from . import datos
 

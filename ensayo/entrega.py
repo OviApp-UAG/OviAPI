@@ -1,7 +1,7 @@
 """Entrega de códigos de ENSAYO (API-005). Nunca en desarrollo ni en producción.
 
-``EntregaEnsayo`` implementa la interfaz de ``accounts.delivery``: recibe el código que generó
-``accounts.services.request_challenge`` y lo guarda en ``ensayo.models.CodigoEnsayo`` para que el
+``EntregaEnsayo`` implementa la interfaz de ``apps.accounts.delivery``: recibe el código que generó
+``apps.accounts.services.request_challenge`` y lo guarda en ``ensayo.models.CodigoEnsayo`` para que el
 conductor lo lea y confirme por la ruta real del producto. No genera, fija ni adivina códigos.
 
 Se niega a funcionar (``available()`` falso y ``send`` lanza ``DeliveryUnavailable``, que el
@@ -20,7 +20,7 @@ from django.apps import apps
 from django.conf import settings
 from django.db import connection
 
-from accounts.delivery import DeliveryUnavailable, EntregaCodigo
+from apps.accounts.delivery import DeliveryUnavailable, EntregaCodigo
 
 from .salvaguardas import nombre_base_valido
 
