@@ -358,7 +358,7 @@ class DockerignoreTests(SimpleTestCase):
         'ensayo/__init__.py', 'ensayo/views.py', 'config/settings_ensayo.py',
         'apps/core/management/commands/load_d4_parto.py',
         'apps/core/tests.py', 'apps/core/test_models.py', 'apps/core/test_configuracion.py',
-        'apps/accounts/tests.py', 'apps/core/tests/test_algo.py',
+        'apps/accounts/tests.py', 'apps/core/tests/test_algo.py', 'apps/ranches/test_api.py',
     )
     DENTRO_DE_LA_IMAGEN = (
         'manage.py', 'requirements.txt', 'config/settings.py', 'config/urls.py',

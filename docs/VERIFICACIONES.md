@@ -62,6 +62,40 @@ Las credenciales son las mismas desechables del flujo y solo existen en ese cont
 
 `PYTHON_DOTENV_DISABLED=1` hace que el contenedor se comporte como el runner de GitHub, donde no hay `.env`: al montar el repositorio también entra el `.env` de quien desarrolla, y con `DJANGO_DEBUG=false` su `PRIVACY_NOTICE_VERSION=dev-provisional-0` detiene `manage.py check` desde el paso 1 (`ImproperlyConfigured`, la regla de API-005). El ensayo de concurrencia no depende de esto: sus procesos nunca leen `.env` (ver «Entorno del ensayo»). La imagen `python:3.12-slim` no trae git, así que en esta corrida se omiten las 3 pruebas que consultan git (`ReglasGitTests`) y la evidencia no registra el commit; en el runner de GitHub sí hay git.
 
+## API-011 · Ranchos independientes y codueños
+
+[OviAPI #15](https://github.com/OviApp-UAG/OviAPI/issues/15) implementa el alta
+independiente de RF-02 y las reglas de permisos e invitación de RF-04 conforme a
+DOC-002 §1.6.4 y DOC-003. Requiere el catálogo y la evaluación de vínculos de
+[API-009](https://github.com/OviApp-UAG/OviAPI/pull/75).
+
+| Ruta bajo `/api/v1/` | Comportamiento |
+|---|---|
+| GET y POST `ranches/` | Listado autorizado y alta atómica de rancho independiente con vínculo OWNER para el custodio oficial. El alta devuelve advertencia genérica `POSSIBLE_RANCH_MATCH` en `meta.warnings` si coincide por UPP o nombre y ubicación. |
+| GET y PATCH `ranches/{ranch_id}/` | Detalle según permisos y edición por dueño. Datos precisos y el ID del custodio se reservan al permiso de administración. Cambiar la zona requiere motivo. |
+| GET `ranches/{ranch_id}/members/` y POST `ranches/{ranch_id}/members/{id}/revoke/` | Consulta de vínculos y retiro de codueño por el titular oficial, conservando autoría, motivo, fecha y auditoría. |
+| GET y POST `ranches/{ranch_id}/invitations/` | Invitaciones internas OWNER con permisos dentro del límite del emisor. La vigencia es de siete días. |
+| POST `ranches/{ranch_id}/invitations/{id}/cancel/` y `resend/` | El emisor vigente cancela y un dueño autorizado puede reenviar con nueva vigencia. |
+| GET `invitations/` y POST `invitations/{id}/accept/` y `reject/` | Bandeja de teléfono verificado. La aceptación comprueba la autoridad vigente del emisor y devuelve `invitation` y `membership`. |
+
+Las escrituras incluyen `operation_id`; las transiciones y ediciones incluyen
+`base_version`. Se conserva el resultado de un reintento autorizado. La migración
+`core.0004_ranch_owner_lifecycle` también calcula las claves de coincidencia de
+los ranchos preexistentes. Las invitaciones quedan ligadas a la cuenta cuando
+se conoce el destinatario verificado.
+
+Con API-009 integrado y una conexión de desarrollo a PostgreSQL:
+
+```bash
+python manage.py makemigrations --check --dry-run
+python manage.py test apps.ranches.test_api --noinput
+```
+
+Las pruebas cubren el alta independiente de A-02, el aislamiento de A-03,
+altas concurrentes, reintentos, vigencia y retiro. Usan sesiones de Django,
+vistas reales y PostgreSQL. El inicio de sesión de producto y el trámite de
+afiliación pertenecen a sus respectivas entregas.
+
 ## Ensayo de concurrencia
 
 ```powershell
