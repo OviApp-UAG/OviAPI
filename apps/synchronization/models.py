@@ -16,7 +16,7 @@ class Operacion(BaseRegistro):
 
     operation_id = models.UUIDField()
     author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="operaciones")
-    device_id = models.UUIDField()
+    device_id = models.UUIDField(null=True, blank=True)
     ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="operaciones")
     kind = models.CharField(max_length=40)
     normalized_fingerprint = models.CharField(max_length=64)
@@ -26,10 +26,15 @@ class Operacion(BaseRegistro):
     resource_id = models.UUIDField(null=True, blank=True)
     resource_version = models.PositiveIntegerField(null=True, blank=True)
     safe_error = models.JSONField(null=True, blank=True)
+    response_data = models.JSONField(null=True, blank=True)
 
     class Meta:
         app_label = 'core'
         constraints = [
             models.CheckConstraint(condition=~Q(normalized_fingerprint=""), name="operation_fingerprint_not_empty"),
+            models.CheckConstraint(
+                condition=Q(device_id__isnull=False) | Q(response_data__isnull=False),
+                name='operation_device_or_online_result',
+            ),
             models.UniqueConstraint(fields=["author", "operation_id"], name="uniq_operation_author_operation_id"),
         ]

@@ -16,6 +16,6 @@ from apps.auditing.models import (
     AUDIT_SYSTEM_RULE_REGEX, Auditoria, AuditoriaInmutable, AuditoriaQuerySet, _jsonb_path_exists,
 )
 from apps.core.base_models import BaseRegistro
-from apps.ranches.models import Ranch, Vinculo
+from apps.ranches.models import RANCH_LOCATION_FIELDS, Ranch, RanchOwnerInvitation, Vinculo, ranch_match_key
 from apps.reproduction.models import CriaParto, EventoReproductivo, Gestacion, Parto
 from apps.synchronization.models import Operacion
