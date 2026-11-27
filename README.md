@@ -791,6 +791,9 @@ El modelo `accounts.User` se configura desde la primera migración para permitir
 
 ## Integración y límites
 
+El flujo de alta de ranchos independientes y administración de codueños se
+describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-codueños).
+
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.

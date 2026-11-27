@@ -22,7 +22,7 @@ from apps.core.urls import legacy_urlpatterns
 from apps.core.urls import urlpatterns as core_v1_urlpatterns
 
 # Un solo espacio de nombres por versión: NamespaceVersioning lo usa como request.version.
-v1_urlpatterns = [*core_v1_urlpatterns, *accounts_v1_urlpatterns]
+v1_urlpatterns = [*core_v1_urlpatterns, *accounts_v1_urlpatterns, *ranches_v1_urlpatterns]
 
 urlpatterns = [
     path('admin/', admin.site.urls),

@@ -20,6 +20,7 @@ from unittest import skipUnless
 from django.test import SimpleTestCase
 
 RAIZ = Path(__file__).resolve().parents[2]
+RAIZ = Path(__file__).resolve().parents[2]
 GIT = shutil.which('git')
 
 
@@ -115,6 +116,7 @@ class PlantillaEnvTests(SimpleTestCase):
     """Qué cuenta como «valor de plantilla» aceptable en .env.example.
 
     - DJANGO_SECRET_KEY y DB_PASSWORD se completan solo en .env.
+    - DJANGO_SECRET_KEY y DB_PASSWORD se completan solo en .env.
     - Toda variable con nombre de secreto (SECRET, PASSWORD, TOKEN, KEY,
       CREDENTIAL, PRIVATE) está vacía o contiene un marcador evidente de
       plantilla (MARCADORES).
@@ -147,6 +149,10 @@ class PlantillaEnvTests(SimpleTestCase):
         faltantes = sorted(leidas - set(leer_plantilla()) - set(self.EXCEPCIONES))
         self.assertEqual(faltantes, [], 'Variables leídas por settings.py sin documentar en .env.example.')
 
+    def test_la_plantilla_deja_vacias_las_credenciales(self):
+        valores = leer_plantilla()
+        self.assertEqual(valores['DJANGO_SECRET_KEY'], '')
+        self.assertEqual(valores['DB_PASSWORD'], '')
     def test_la_plantilla_deja_vacias_las_credenciales(self):
         valores = leer_plantilla()
         self.assertEqual(valores['DJANGO_SECRET_KEY'], '')
@@ -360,6 +366,9 @@ class DockerignoreTests(SimpleTestCase):
     )
     DENTRO_DE_LA_IMAGEN = (
         'manage.py', 'requirements.txt', 'config/settings.py', 'config/urls.py',
+        'config/wsgi.py', 'apps/core/models.py', 'apps/core/views.py', 'apps/reproduction/services.py',
+        'apps/core/migrations/0001_initial.py', 'apps/accounts/models.py',
+        'apps/accounts/migrations/0001_initial.py', 'apps/core/management/__init__.py',
         'config/wsgi.py', 'apps/core/models.py', 'apps/core/views.py', 'apps/reproduction/services.py',
         'apps/core/migrations/0001_initial.py', 'apps/accounts/models.py',
         'apps/accounts/migrations/0001_initial.py', 'apps/core/management/__init__.py',
