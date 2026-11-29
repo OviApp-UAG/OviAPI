@@ -8,7 +8,7 @@ Garantías de aislamiento:
 - solo la usan las vistas de ``ensayo.views``, montadas únicamente por ``config.settings_ensayo``;
 - además exige ``settings.OVIAPI_ENSAYO_ACTIVO`` (solo lo define ``settings_ensayo``);
 - solo acepta los usuarios sintéticos listados, nunca una cuenta arbitraria.
-La autenticación del producto (ADR-004) se implementa en accounts.authentication; no debe derivarse de esta clase.
+La autenticación del producto (ADR-004) se implementa en apps.accounts.authentication; no debe derivarse de esta clase.
 """
 
 from django.conf import settings

@@ -8,7 +8,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import ErrorDetail, ValidationError
 
 from .contacts import ContactFormatError, normalize_email, normalize_phone
-from core.versioning import BaseVersionField
+from apps.core.versioning import BaseVersionField
 
 from .services import CODE_DIGITS, current_privacy_notice_version
 

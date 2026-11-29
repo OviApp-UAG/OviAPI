@@ -1,3 +1,5 @@
+import base64
+import json
 import re
 from datetime import timedelta
 from uuid import UUID
@@ -143,7 +145,7 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
             resolved_cookie = resolve_reauthentication_refresh(raw_refresh)
 
         if bearer_claims is not None and resolved_cookie is not None:
-            user_id, session_id = bearer_claims
+            user_id, session_id, _ = bearer_claims
             cookie_user, cookie_session, _ = resolved_cookie
             if cookie_session.pk != session_id or cookie_user.public_id != user_id:
                 raise AuthenticationFailed(AUTHENTICATION_ERROR)
@@ -153,11 +155,27 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
             request.reauthentication_refresh_token_id = token_record.pk
 
         if bearer_claims is not None:
-            try:
-                return self._authenticate_claims(*bearer_claims)
-            except AuthenticationFailed:
+            user_id, session_id, expired = bearer_claims
+            if expired:
                 if resolved_cookie is None:
-                    raise
+                    raise AuthenticationFailed(AUTHENTICATION_ERROR)
+            else:
+                try:
+                    user, session = self._authenticate_claims(user_id, session_id)
+                except AuthenticationFailed:
+                    if resolved_cookie is None:
+                        raise
+                else:
+                    from .services import now
+
+                    blocked = (
+                        session.client_type == "WEB"
+                        and now() - session.last_user_activity_at >= WEB_IDLE_TTL
+                    )
+                    if not blocked:
+                        return user, session
+                    if resolved_cookie is None:
+                        raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
         if resolved_cookie is not None:
             user, session, _ = resolved_cookie
@@ -172,8 +190,12 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
         parts = header.split() if header else []
         if len(parts) != 2 or parts[0].lower() != "bearer":
             return None
+        expired = False
         try:
             payload = cls._decode_access_payload(parts[1])
+        except jwt.ExpiredSignatureError:
+            payload = cls._expired_access_payload_for_binding(parts[1])
+            expired = True
         except (jwt.PyJWTError, TokenBackendError, TokenError, TypeError, ValueError, KeyError):
             return None
         if payload is None:
@@ -181,7 +203,36 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
         return (
             _uuid_claim(payload.get(api_settings.USER_ID_CLAIM)),
             _uuid_claim(payload.get("session_id")),
+            expired,
         )
+
+    @staticmethod
+    def _expired_access_payload_for_binding(raw_token):
+        """Lee claims solo para detectar que un refresh válido pertenece a otra sesión.
+
+        La firma ya fue comprobada por PyJWT antes de producir ExpiredSignatureError.
+        Estos claims nunca autentican: el refresh WEB vigente sigue siendo obligatorio.
+        """
+        try:
+            parts = raw_token.split(".")
+            if len(parts) != 3:
+                return None
+            segment = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(segment))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        exp = payload.get("exp")
+        if (
+            isinstance(exp, bool)
+            or not isinstance(exp, (int, float))
+            or payload.get("token_type") != "access"
+            or _uuid_claim(payload.get(api_settings.USER_ID_CLAIM)) is None
+            or _uuid_claim(payload.get("session_id")) is None
+        ):
+            return None
+        return payload
 
     @staticmethod
     def _decode_access_payload(raw_token):
@@ -194,7 +245,7 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
             leeway=token_backend.get_leeway(),
             options={
                 "verify_aud": token_backend.audience is not None,
-                "verify_exp": False,
+                "verify_exp": True,
                 "require": ["exp"],
             },
         )

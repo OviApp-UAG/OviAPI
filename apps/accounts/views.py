@@ -118,13 +118,7 @@ def _login_response(session, access_token, refresh_token):
 
 
 class AuthAPIView(APIView):
-    """Rutas auth/: JSON seguro y Cache-Control no-store en middleware."""
-
-    """Base de las rutas auth/: JSON seguro y Cache-Control no-store.
-
-    ``AuthNoStoreMiddleware`` aplica no-store a toda respuesta de autenticación,
-    incluidos errores fuera de la vista.
-    """
+    """JSON seguro y Cache-Control no-store para todas las rutas de autenticación."""
 
     http_method_names = ["post", "options"]
     parser_classes = [SafeJSONParser]
@@ -243,13 +237,17 @@ class RefreshView(AuthAPIView):
         serializer = RefreshSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         body_token = serializer.validated_data.get("refresh_token")
+        if cookie_present and body_token is not None:
+            return _authentication_failure_response()
+
         raw_token = request.COOKIES.get(AUTH_COOKIE) if cookie_present else body_token
         if not raw_token:
             return _authentication_failure_response()
 
         client_type = services.refresh_client_type(raw_token)
-        if client_type == "WEB" and not cookie_present:
-            enforce_csrf(request)
+        if client_type is None or client_type != ("WEB" if cookie_present else "MOBILE"):
+            return _authentication_failure_response()
+
         result = services.rotate_refresh_token(
             raw_token=raw_token,
             origin_fingerprint_value=client_origin(request),
