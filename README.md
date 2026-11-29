@@ -509,8 +509,10 @@ Antes del primer login WEB, el cliente debe hacer un GET a una página HTML serv
 
 - El login normaliza teléfono o correo. Si la cuenta todavía no tiene ningún contacto verificado,
   permite iniciar sesión con cualquiera de sus contactos declarados (200), para que la persona pueda
-  verificar el primero; el negocio permanece bloqueado hasta verificarlo. Si la cuenta ya verificó
-  otro canal, intentar iniciar por el canal aún no verificado devuelve 401. Cuenta inexistente,
+  verificar el primero; el negocio permanece bloqueado hasta verificarlo (si varias cuentas activas
+  comparten ese contacto sin verificar con contrase?as distintas, cada una entra con la suya; si
+  tambi?n comparten la misma contrase?a, el login rechaza con 401 por ambig?edad). Si la cuenta ya
+  verific? otro canal, intentar iniciar por el canal a?n no verificado devuelve 401. Cuenta inexistente,
   contraseña incorrecta o cuenta suspendida/cerrada/inactiva también reciben el mismo 401
   `AUTHENTICATION_REQUIRED` y `WWW-Authenticate: Bearer`.
 - Access JWT usa `public_id` en `user_id`, `session_id`, `jti` y `token_type`; la API valida firma,
