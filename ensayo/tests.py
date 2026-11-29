@@ -38,6 +38,7 @@ RUTAS_ENSAYO = (
     '/api/ensayo/canario/alta-unica/', '/api/ensayo/verificacion/', '/api/ensayo/auditoria/inmutable/',
 )
 CLASE_AUTH_VERIFICACION = 'ensayo.autenticacion.AutenticacionEnsayoVerificacion'
+CLASE_AUTH_AFILIACION = 'ensayo.autenticacion.AutenticacionEnsayoAfiliacion'
 MIDDLEWARE_ENSAYO = 'ensayo.middleware.ProcesoEnsayoMiddleware'
 ENTREGA_ENSAYO = 'ensayo.entrega.EntregaEnsayo'
 RUTA_TELEFONO = '/api/v1/auth/phone-verifications/'
@@ -71,7 +72,7 @@ class ConfiguracionNormalSinEnsayoTests(SimpleTestCase):
 
     def test_la_autenticacion_de_ensayo_no_existe_fuera_de_settings_ensayo(self):
         clases = settings.REST_FRAMEWORK.get('DEFAULT_AUTHENTICATION_CLASSES', [])
-        for ruta_clase in ('ensayo.autenticacion.AutenticacionEnsayo', CLASE_AUTH_VERIFICACION):
+        for ruta_clase in ('ensayo.autenticacion.AutenticacionEnsayo', CLASE_AUTH_VERIFICACION, CLASE_AUTH_AFILIACION):
             self.assertNotIn(ruta_clase, clases)
         self.assertFalse(any(c.startswith('ensayo.') for c in clases))
         for vista in vistas(rutas_normales):
@@ -120,7 +121,8 @@ class SalvaguardasSettingsEnsayoTests(SimpleTestCase):
         modulo = self.cargar({'OVIAPI_ENSAYO': '1'}, 'oviapp_ensayo')
         clases = modulo.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES']
         # La sesión sigue primero; la de ensayo se agrega al final.
-        self.assertEqual(clases, [*config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'], CLASE_AUTH_VERIFICACION])
+        self.assertEqual(clases, [*config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'],
+                                  CLASE_AUTH_VERIFICACION, CLASE_AUTH_AFILIACION])
         self.assertEqual(modulo.MIDDLEWARE[0], MIDDLEWARE_ENSAYO)
         self.assertEqual(modulo.MIDDLEWARE[1:], list(config.settings.MIDDLEWARE))
         self.assertNotIn(CLASE_AUTH_VERIFICACION, config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'])
@@ -165,6 +167,7 @@ def rest_framework_de_ensayo():
         **config.settings.REST_FRAMEWORK,
         'DEFAULT_AUTHENTICATION_CLASSES': [
             *config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'], CLASE_AUTH_VERIFICACION,
+            CLASE_AUTH_AFILIACION,
         ],
     }
 
@@ -930,3 +933,139 @@ class EvaluacionApi005Tests(SimpleTestCase):
         self.assertEqual(E.evaluar_reparto_auth({'r': ['1', '2'], 's': ['1', '1']}, E.MODO_GTHREAD).estado, E.FALLO)
         self.assertEqual(E.evaluar_reparto_auth({}, E.MODO_GTHREAD).estado, E.FALLO)
         self.assertEqual(E.evaluar_reparto_auth({'r': ['1']}, E.MODO_HILOS).estado, E.NO_EJECUTADA)
+
+
+# --- API-013: autenticación de ensayo, base sintética y evaluadores --------------------------
+
+
+@override_settings(OVIAPI_ENSAYO_ACTIVO=True, REST_FRAMEWORK=rest_framework_de_ensayo(),
+                   AFFILIATION_TERMS_VERSION=D.TERMINOS_AFILIACION)
+class AutenticacionEnsayoAfiliacionTests(APIAssertions, TestCase):
+    """La clase que settings_ensayo agrega solo actúa en las rutas de afiliación de API-013."""
+
+    def setUp(self):
+        from rest_framework.authentication import SessionAuthentication
+
+        from apps.associations.views import VistaAfiliacion
+
+        from .autenticacion import AutenticacionEnsayoAfiliacion
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+        parche = mock.patch.object(VistaAfiliacion, 'authentication_classes',
+                                   [SessionAuthentication, AutenticacionEnsayoAfiliacion])
+        parche.start()
+        self.addCleanup(parche.stop)
+        self.ruta = f'/api/v1/associations/{D.ASOCIACION_1}/affiliation-requests/'
+
+    def test_autentica_al_administrador_de_ensayo_en_la_ruta_real(self):
+        respuesta = self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1)
+        self.assertEqual(respuesta.status_code, 200, respuesta.content)
+        self.assertEqual(respuesta.json()['meta']['pagination']['total_items'], 2 * (len(D.RANCHOS_VENCIDOS) + 1))
+        # El otro administrador no ve la asociación ajena: 404 sin datos.
+        self.assert_api_error(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_2), 404, 'NOT_FOUND')
+
+    def test_rechaza_cuentas_que_no_son_de_afiliacion(self):
+        for cuenta in (D.CUENTA_A, D.VF_INTERVALO, 'qa-ensayo-as-9'):
+            with self.subTest(cuenta=cuenta):
+                self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=cuenta).status_code, 403)
+        with override_settings(OVIAPI_ENSAYO_ACTIVO=False):
+            self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1).status_code, 403)
+
+    def test_no_actua_fuera_de_las_rutas_de_afiliacion(self):
+        from .autenticacion import AutenticacionEnsayoAfiliacion
+
+        factory = APIRequestFactory()
+        for ruta in ('/api/v1/auth/phone-verifications/', '/api/v1/health/'):
+            with self.subTest(ruta=ruta):
+                peticion = factory.get(ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1)
+                peticion.resolver_match = resolve(ruta)
+                self.assertIsNone(AutenticacionEnsayoAfiliacion().authenticate(Request(peticion)))
+
+    def test_las_rutas_autenticables_son_las_de_afiliacion(self):
+        from apps.associations.routes import RUTAS_AFILIACION
+        from apps.associations.urls import urlpatterns
+
+        self.assertEqual(RUTAS_AFILIACION, {p.name for p in urlpatterns})
+
+
+class BaseSinteticaApi013Tests(TestCase):
+    def test_las_bajas_preparadas_son_coherentes_con_el_servicio(self):
+        from apps.associations.services import vencer_bajas_pendientes
+        from apps.core.models import Afiliacion, ArchivoAfiliacion, Auditoria
+
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+        cargar_base_sintetica()  # Repetible: no duplica.
+        self.assertEqual(Afiliacion.objects.filter(status='WITHDRAWAL_PENDING').count(), len(D.RANCHOS_VENCIDOS) + 1)
+        self.assertEqual(vencer_bajas_pendientes(), {'revisadas': len(D.RANCHOS_VENCIDOS),
+                                                     'terminadas': len(D.RANCHOS_VENCIDOS)})
+        self.assertEqual(ArchivoAfiliacion.objects.count(), len(D.RANCHOS_VENCIDOS))
+        self.assertEqual(Auditoria.objects.filter(action='CLOSE', system_rule='vencimiento_baja_afiliacion').count(),
+                         len(D.RANCHOS_VENCIDOS))
+        self.assertEqual(Afiliacion.objects.get(pk=D.AFILIACION_VIGENTE).status, 'WITHDRAWAL_PENDING')
+
+
+def fila_afiliacion(status, asociacion=D.ASOCIACION_1, eventos=(), solicitudes=(), **extra):
+    return {'id': str(uuid.uuid4()), 'association_id': asociacion, 'status': status,
+            'eventos': [{'action': a, 'actor_type': t, 'system_rule': r} for a, t, r in eventos],
+            'solicitudes': list(solicitudes), **extra}
+
+
+def solicitud_fila(kind, status, eventos=(), regla=''):
+    return {'kind': kind, 'status': status, 'resolved_by_rule': regla,
+            'eventos': [{'action': a, 'actor_type': t, 'system_rule': r} for a, t, r in eventos]}
+
+
+class EvaluacionApi013Tests(SimpleTestCase):
+    def caso_aprobacion(self, estados=(200, 409), perdedora='REJECTED', eventos_perdedora=None):
+        usuario, sistema = 'USER', 'SYSTEM'
+        regla = 'afiliacion_aprobada_en_otra_asociacion'
+        ganadora = fila_afiliacion('ACTIVE', eventos=[('CREATE', usuario, ''), ('RESOLVE', usuario, '')], solicitudes=[
+            solicitud_fila('AFFILIATION', 'APPROVED', [('CREATE', usuario, ''), ('RESOLVE', usuario, '')])])
+        otra = fila_afiliacion(perdedora, D.ASOCIACION_2,
+                               eventos=eventos_perdedora or [('CREATE', usuario, ''), ('CANCEL', sistema, regla)],
+                               solicitudes=[solicitud_fila('AFFILIATION', 'CANCELLED',
+                                                           [('CREATE', usuario, ''), ('CANCEL', sistema, regla)], regla)])
+        respuestas = [resp(e, {}) if e == 200 else resp(e, codigo='STATE_CONFLICT') for e in estados]
+        return [{'rancho': D.RANCHOS_APROBACION[0], 'respuestas': respuestas, 'afiliaciones': [ganadora, otra]}]
+
+    def test_aprobaciones_simultaneas(self):
+        self.assertEqual(E.evaluar_aprobaciones_simultaneas(self.caso_aprobacion()).estado, E.PASO)
+        for caso in (self.caso_aprobacion((200, 200)), self.caso_aprobacion((409, 409)),
+                     self.caso_aprobacion(perdedora='ACTIVE'),
+                     self.caso_aprobacion(eventos_perdedora=[('CREATE', 'USER', ''), ('RESOLVE', 'USER', '')])):
+            with self.subTest(caso=caso):
+                self.assertEqual(E.evaluar_aprobaciones_simultaneas(caso).estado, E.FALLO)
+        con_500 = self.caso_aprobacion()
+        con_500[0]['respuestas'][1] = resp(500, codigo='INTERNAL_ERROR')
+        self.assertEqual(E.evaluar_aprobaciones_simultaneas(con_500).estado, E.FALLO)
+
+    def vencida(self, cierres=1, archivos=1, ended_at='2026-11-26T05:00:00Z'):
+        return fila_afiliacion(
+            'ENDED', ended_at=ended_at, withdrawal_due_at='2026-11-26T05:00:00Z', archivos=archivos,
+            archivo_snapshot_at=ended_at, eventos_archivo=[{'action': 'CREATE'}],
+            eventos=[('CLOSE', 'SYSTEM', 'vencimiento_baja_afiliacion')] * cierres,
+            solicitudes=[solicitud_fila('AFFILIATION', 'APPROVED'),
+                         solicitud_fila('WITHDRAWAL', 'APPROVED', [('RESOLVE', 'SYSTEM', 'vencimiento_baja_afiliacion')])],
+        )
+
+    def test_salida_simultanea(self):
+        vigente = fila_afiliacion('ENDED', archivos=1, eventos=[('CLOSE', 'USER', '')])
+        conflictos = [resp(409, codigo='STATE_CONFLICT') for _ in range(3)]
+        comandos = [{'codigo': 0, 'terminadas': 1}, {'codigo': 0, 'terminadas': 0}]
+        bien = E.evaluar_salida_simultanea([self.vencida(), self.vencida()], vigente, conflictos, resp(200, {}), comandos)
+        self.assertEqual(bien.estado, E.PASO, bien.defectos)
+        malos = (
+            ([self.vencida(cierres=2)], vigente, conflictos, resp(200, {}), comandos),
+            ([self.vencida(archivos=2)], vigente, conflictos, resp(200, {}), comandos),
+            ([self.vencida(ended_at='2026-11-26T06:00:00Z')], vigente, conflictos, resp(200, {}), comandos),
+            ([self.vencida()], vigente, [resp(200, {})], resp(200, {}), comandos),
+            ([self.vencida()], vigente, conflictos, resp(409, codigo='STATE_CONFLICT'), comandos),
+            ([self.vencida()], vigente, conflictos, resp(200, {}), [{'codigo': 1, 'terminadas': None}]),
+            ([self.vencida()], vigente, conflictos, resp(200, {}), [{'codigo': 0, 'terminadas': 2}]),
+        )
+        for argumentos in malos:
+            with self.subTest(argumentos=argumentos[0][0].get('ended_at')):
+                self.assertEqual(E.evaluar_salida_simultanea(*argumentos).estado, E.FALLO)

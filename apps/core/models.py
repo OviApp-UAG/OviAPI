@@ -8,7 +8,9 @@ from apps.animals.models import (
     FOLIO_PATTERN, Animal, Corral, EstanciaAnimal, Faltante, FolioEstancia, IdentificadorAnimal, Medicion,
     normalize_folio, validate_weight,
 )
-from apps.associations.models import Afiliacion, Association
+from apps.associations.models import (
+    Afiliacion, ArchivoAfiliacion, ArchivoAfiliacionQuerySet, ArchivoInmutable, Association, Solicitud,
+)
 from apps.auditing.models import (
     AUDIT_ACTION_REGEX, AUDIT_CHANGE_ACTIONS, AUDIT_CHANGES_SECRET_PATH, AUDIT_CHANGES_SHAPE_PATH,
     AUDIT_CREATION_ACTIONS, AUDIT_MAX_CHANGES_TEXT, AUDIT_MAX_REASON, AUDIT_MIN_REASON,

@@ -118,6 +118,16 @@ REGLAS_SISTEMA = frozenset({
     # La usó apps.accounts.services._confirm (API-005) al retirar un contacto; hoy ningún servicio
     # la emite. Se conserva por los eventos históricos, igual que sus acciones.
     'contacto_verificado_por_otra_cuenta',
+    # API-013 (apps.associations.services): la baja surte efecto al vencer el plazo de 5 días hábiles
+    # sin confirmación (REGLAS 2.4), por el comando vencer_bajas_afiliacion o al tratar
+    # institucionalmente una afiliación vencida.
+    'vencimiento_baja_afiliacion',
+    # API-013: al aprobarse una afiliación, las demás peticiones de alta pendientes del mismo
+    # rancho se cancelan (máximo una afiliación activa, REGLAS 2.4).
+    'afiliacion_aprobada_en_otra_asociacion',
+    # API-013: al hacerse efectiva la salida, los trámites pendientes entre el rancho y esa
+    # asociación se cierran expresamente (REGLAS 2.4).
+    'cierre_tramites_por_salida',
 })
 
 TIPOS_AMBITO = {'RANCH': 'ranch', 'ASSOCIATION': 'association', 'ACCOUNT': 'account'}

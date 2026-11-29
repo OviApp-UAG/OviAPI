@@ -106,10 +106,41 @@ CUENTAS_VERIFICACION = dict([
     *(_cuenta_vf(int(u[-2:]), 50) for u in VF_RECICLADO),
 ])
 
+# --- API-013: afiliación, compartición y baja institucional ----------------------------
+#
+# Dos asociaciones ficticias con un administrador cada una y una dueña de varios ranchos
+# propios del ensayo. Las rutas reales de afiliación aceptan estas cuentas por el encabezado de
+# ensayo (ensayo.autenticacion.AutenticacionEnsayoAfiliacion), nunca otras.
+TERMINOS_AFILIACION = 'ensayo-cond-qa-1'
+ASOCIACION_1 = U(3)
+ASOCIACION_2 = U(4)
+CUENTA_C = 'qa-ensayo-us-c'
+ADMIN_1 = 'qa-ensayo-as-1'
+ADMIN_2 = 'qa-ensayo-as-2'
+CUENTAS_AFILIACION = {
+    CUENTA_C: {'nombre': 'Dueña QA C (ficticia)', 'correo': 'qa-103@example.invalid'},
+    ADMIN_1: {'nombre': 'Administradora QA AS-1 (ficticia)', 'correo': 'qa-105@example.invalid', 'asociacion': ASOCIACION_1},
+    ADMIN_2: {'nombre': 'Administrador QA AS-2 (ficticio)', 'correo': 'qa-106@example.invalid', 'asociacion': ASOCIACION_2},
+}
+# (a) Aprobaciones simultáneas: cada rancho pide alta a las dos asociaciones por la ruta real.
+RANCHOS_APROBACION = tuple(U(21 + i) for i in range(4))
+# (b) Bajas con el plazo ya vencido (preparadas por ORM: no se puede esperar cinco días hábiles)
+# y una baja vigente que se confirma mientras corren los comandos de vencimiento.
+RANCHOS_VENCIDOS = tuple(U(101 + i) for i in range(60))
+RANCHO_BAJA_VIGENTE = U(201)
+AFILIACIONES_VENCIDAS = tuple(U(3101 + i) for i in range(len(RANCHOS_VENCIDOS)))
+SOLICITUDES_BAJA_VENCIDAS = tuple(U(3201 + i) for i in range(len(RANCHOS_VENCIDOS)))
+AFILIACION_VIGENTE = U(3301)
+SOLICITUD_BAJA_VIGENTE = U(3302)
+COMANDOS_SIMULTANEOS = 3
+
 DESCRIPCION = (
     'Base sintética de ensayo: ranchos ficticios A=U(1) y B=U(2); cuentas '
     f'{CUENTA_A} y {CUENTA_W} (rancho A) y {CUENTA_B} (rancho B), sin contraseña; '
     f'{len(ANIMALES)} hembras con estancia abierta y folio (madre D4-PARTO U(6001)/QA-MADRE-001 en A); '
     f'{len(CUENTAS_VERIFICACION)} cuentas de verificación (qa-ensayo-vf-NN) sin contraseña, con teléfono '
-    '+52 33 1200 NNNN y correo @example.invalid declarados y sin verificar.'
+    '+52 33 1200 NNNN y correo @example.invalid declarados y sin verificar; '
+    f'API-013: asociaciones ficticias U(3) y U(4) con {ADMIN_1} y {ADMIN_2}, dueña {CUENTA_C} de '
+    f'{len(RANCHOS_APROBACION)} ranchos para aprobaciones simultáneas, {len(RANCHOS_VENCIDOS)} ranchos con una baja '
+    'de afiliación cuyo plazo venció hace una hora y 1 rancho con una baja vigente (preparadas por ORM).'
 )

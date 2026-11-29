@@ -10,6 +10,8 @@ class Operacion(BaseRegistro):
     STATUS_CHOICES = (
         ("RECEIVED", "Recibida"),
         ("CONFIRMED", "Confirmada"),
+        # ADR-005: recibida y conservada, todavía sin efecto (p. ej. la baja de afiliación, 202).
+        ("UNDER_REVIEW", "En revisión"),
         ("CONFLICT", "Conflicto"),
         ("REJECTED", "Rechazada"),
     )

@@ -10,7 +10,7 @@ API REST compartida de OviApp para el móvil y el portal de asociación. Base in
 - CORS limitado a los orígenes locales del portal. La autenticación JWT consulta cuenta y sesión en línea; los endpoints nuevos requieren autenticación por defecto.
 - Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
 
-Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. La sesión del administrador no representa el flujo de acceso del móvil.
+Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo»; la afiliación institucional, en «API-013: afiliación, compartición y baja institucional». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. La sesión del administrador no representa el flujo de acceso del móvil.
 
 ## Arranque con Docker Desktop
 
@@ -861,13 +861,348 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
   quita el servicio pero la `CHECK` de la base depende de la configuración de
   caracteres de PostgreSQL.
 
+## API-013: afiliación, compartición y baja institucional
+
+Implementa RF-02 y RF-03 en lo que toca a la afiliación: separar la creación del rancho de la
+solicitud de afiliación, una sola afiliación activa por rancho, expediente compartido limitado,
+baja confirmada o por plazo de 5 días hábiles sin eliminar el rancho, archivo congelado y la
+regla de edición de nacimientos según el periodo de vínculo. Fuentes: REGLAS 2.2, 2.3, **2.4** y
+7.1; DOC-002 §1.6.1, §1.6.2 y la tabla de afiliación de §1.6.4; MODELO_DE_DATOS («Afiliacion»,
+«Solicitud y Resolucion», restricciones y estados); ACEPTACION A-02, A-03, A-15 y la variante
+«A-03/A-23 — desafiliación y archivo».
+
+Código, en `apps/associations/`: `models.py` (`Afiliacion`, `Solicitud`, `ArchivoAfiliacion`),
+`services.py` (servicios y reglas, sin HTTP), `policy.py` (autorización local), `serializers.py`,
+`views.py`, `urls.py`, `routes.py` (nombres de las rutas) y `settings_checks.py`. El convertidor de
+ruta `uuid4` vive en `apps/core/converters.py`. El comando
+`apps/core/management/commands/vencer_bajas_afiliacion.py` y la migración
+`apps/core/migrations/0005_afiliaciones.py` quedan en `apps/core`, la única aplicación instalada con
+la etiqueta `core`.
+
+### Rutas
+
+Todas bajo `/api/v1/`, con el envoltorio de ADR-001 y `X-Request-ID`. Los identificadores de ruta
+son UUID v4 de 36 caracteres (mayúsculas o minúsculas); otro formato no coincide con la ruta y
+es `404 NOT_FOUND`. Las escrituras exigen `operation_id` (UUID v4) y, si cambian un recurso
+existente, `base_version` (DOC-002 §1.6.1, «Escrituras»). Toda respuesta de escritura con
+resultado durable lleva `meta.receipt` (ADR-005 «Acuse y estados»: `operation_id`, `status`,
+`received_at`, `resource_id`, `resource_version`), con esta correspondencia:
+
+| Resultado | HTTP | `meta.receipt.status` |
+|---|---|---|
+| Alta, resolución o confirmación de baja aplicada | 201 / 200 | `CONFIRMED` |
+| Baja pedida (la salida aún no surte efecto: espera confirmación o plazo) | 202 | `UNDER_REVIEW` |
+| Conflicto de estado o de versión conocido | 409 `STATE_CONFLICT` / `VERSION_CONFLICT` | `CONFLICT` |
+| Rechazo de validación de negocio (condiciones no vigentes, asociación inexistente) | 400 `VALIDATION_ERROR` | `REJECTED` |
+
+En un rechazo o conflicto la respuesta conserva el error de ADR-002 (`success: false`, `error`) y
+agrega `meta.receipt`; repetir el mismo `operation_id` con el mismo contenido devuelve el mismo
+estado HTTP, el mismo error y el mismo acuse, con un `request_id` nuevo. No llevan acuse los
+errores sin resultado de negocio: cuerpo o campos inválidos del serializador, 401/403/404,
+`IDEMPOTENCY_CONFLICT` y `503`. La repetición de una baja devuelve el mismo 202 `UNDER_REVIEW`
+aunque después se haya confirmado o vencido: el acuse describe el resultado de esa entrega.
+
+| Ruta | Quién | Entrada exacta | Resultado |
+|---|---|---|---|
+| `POST ranches/{ranch_id}/affiliations/` | Cualquier dueño vigente del rancho | `operation_id`, `association_id`, `shared_sections`, `terms_version`, `terms_accepted: true` | 201 Solicitud `AFFILIATION` `PENDING` |
+| `GET ranches/{ranch_id}/affiliations/` | Dueño (todo el historial); administrador de una asociación con trámite o vínculo en curso con el rancho (solo los suyos) | `status?` (`affiliation_status`), `page`, `page_size`, `ordering` | 200 lista de afiliaciones |
+| `POST ranches/{ranch_id}/affiliations/{affiliation_id}/withdraw/` | Cualquier dueño vigente | `operation_id`, `base_version` (de la afiliación), `motivo` | 202 `{withdrawal_request_id, request, resource}` |
+| `GET associations/{association_id}/ranches/` | Administrador de la asociación | `nombre?`, `affiliation_status?`, `page`, `page_size`, `ordering` | 200 lista Rancho del expediente compartido vivo |
+| `GET associations/{association_id}/affiliation-requests/` | Administrador | `status?`, `ranch_id?`, `page`, `page_size`, `ordering` | 200 lista Solicitud (altas y bajas) |
+| `POST associations/{association_id}/affiliation-requests/{request_id}/resolve/` | Administrador independiente | `operation_id`, `base_version` (de la solicitud), `decision`: `APPROVE`/`REJECT`, `motivo` | 200 `{request, resource}` |
+| `POST associations/{association_id}/affiliation-requests/{request_id}/confirm-withdrawal/` | Administrador independiente | `operation_id`, `base_version` (de la solicitud de baja), `motivo` | 200 `{request, resource}`: salida efectiva |
+| `GET associations/{association_id}/archives/{affiliation_id}/` | Administrador de esa asociación | Sin filtros | 200 expediente congelado de una afiliación terminada |
+
+Las listas usan la paginación estricta de ADR-003 con orden fijo por fecha de registro
+descendente y UUID de desempate (`S/ranches/` ordena por la fecha de registro del rancho).
+`ordering` solo admite ese orden, `-created_at`: DOC-002 no enumera otros. Un filtro o parámetro
+desconocido, repetido o inválido es `400 VALIDATION_ERROR` con el nombre en `details[].field`.
+
+**Formas de respuesta.**
+
+- *Solicitud* (DOC-002 §1.6.2.F): `id`, `version`, `created_at`, `updated_at`, `kind`
+  (`AFFILIATION` o `WITHDRAWAL`), `ranch_id`, `association_id`, `resource_id` (la afiliación),
+  `resource_version`, `proposed_changes`, `motivo`, `evidence_ids: []`, `status`
+  (`PENDING`/`APPROVED`/`REJECTED`/`CANCELLED`), `requested_by` y `resolved_by` (usuario mínimo:
+  `id` = `public_id` y `nombre`), `requested_at`, `decision`, `resolved_at`, `resolution_reason`.
+- *Afiliación*: `id`, `version`, fechas de registro, `ranch_id`, `association_id`, `status`
+  (`affiliation_status`), `shared_sections`, `terms_version`, `requested_by`, `requested_at`,
+  `active_from`, `withdrawal_requested_at`, `withdrawal_due_at`, `ended_at`.
+- *Rancho compartido*: `id`, `version`, fechas, `nombre`, `pais`, `estado`, `municipio`,
+  `localidad`, `ubicacion_descriptiva`, `timezone`, `upp` (o `null`) y `affiliation`
+  (`id`, `association_id`, `status`). Nunca dirección, coordenadas, finanzas ni clínica.
+- *Expediente congelado*: `id`, `version`, `created_at`, `affiliation`, `snapshot_at`
+  (= `ended_at`), `shared_sections` y `content` (`schema_version`, `as_of`, `ranch_id`,
+  `association_id` y, por sección, `status` `INCLUDED`/`NOT_AVAILABLE` y `records`).
+
+**Errores.** `400 VALIDATION_ERROR` (campos no enumerados, tipos, motivo, secciones, condiciones
+no aceptadas o distintas de las vigentes, asociación inexistente en `association_id`); `403
+PERMISSION_DENIED` (ámbito visible sin la facultad: trabajador del rancho, técnico o veterinario
+de la asociación, autoaprobación, cuenta suspendida o sin sesión); `404 NOT_FOUND` (rancho,
+asociación, solicitud, afiliación o archivo fuera del ámbito o inexistente, mismo mensaje y
+`details: []`); `409 STATE_CONFLICT` (afiliación activa o en salida, petición pendiente con la
+misma asociación, solicitud ya resuelta, tipo de solicitud equivocado, asociación no activa al
+pedir o aprobar, baja ya efectiva); `409 VERSION_CONFLICT` (`base_version` obsoleta, o la
+afiliación objetivo cambió de versión desde que se pidió el trámite); `409
+IDEMPOTENCY_CONFLICT` (mismo `operation_id` con otro contenido); `503 SERVICE_UNAVAILABLE` (no
+hay condiciones de afiliación publicadas). Sin sesión, `SessionAuthentication` responde 403 (no
+401), como en API-005: el 401 del contrato llega con el autenticador de API-006.
+
+### Reglas aplicadas
+
+- **Alta separada de la creación** (RF-02). Pedirla crea una `Afiliacion` `PENDING` y su
+  `Solicitud`; no cambia nada del rancho, no crea vínculos y no da acceso al veterinario de la
+  asociación (A-02). Pendiente o rechazada, el rancho sigue operando.
+- **Secciones** (catálogo `SECTION`). DOC-002 nombra el catálogo pero no publica sus códigos; se
+  usan `IDENTIFICATION`, `INVENTORY`, `BIRTHS`, `FILIATION`, `PROCEDURES` (expediente
+  institucional que concede toda afiliación, REGLAS 2.4) y `HEALTH`, `FINANCE` (opcionales, solo
+  por concesión expresa). Se guarda la unión de las institucionales con lo pedido; `[]` no retira
+  el expediente obligatorio. Códigos desconocidos, en minúsculas o repetidos: 400 con la ruta
+  `shared_sections[i]`.
+- **Condiciones.** `terms_version` (1 a 20 caracteres, el mismo límite del modelo y de
+  `AFFILIATION_TERMS_VERSION`) debe ser la vigente y `terms_accepted` el booleano `true`. Una
+  versión distinta de la vigente es un rechazo de negocio con acuse `REJECTED`, como una asociación
+  inexistente.
+- **Una afiliación activa.** Con una afiliación `ACTIVE` o `WITHDRAWAL_PENDING` vigente no se
+  admite otra alta (409), y solo una petición pendiente por rancho y asociación. Aprobar una alta
+  cancela por el sistema (`afiliacion_aprobada_en_otra_asociacion`) las demás pendientes del mismo
+  rancho: su afiliación queda `REJECTED` y su solicitud `CANCELLED` con la explicación neutral
+  «Cancelada por el sistema.», que no revela a la otra asociación que el rancho se afilió a otra; la
+  causa exacta queda solo en `system_rule` de la bitácora, que no se expone por ninguna ruta.
+- **Resolución.** Solo el administrador de la asociación de la solicitud, con `Motivo` de 10 a
+  1,000 caracteres tras recortar (se cuentan caracteres, no bytes). Quien pidió el trámite no lo
+  resuelve aunque además sea administrador, ni un dueño vigente del rancho (REGLAS 2.3 «sin
+  autoaprobación»; si no hay revisor independiente queda pendiente). Aprobar fija `active_from`;
+  rechazar deja la afiliación `REJECTED`. Una asociación no `ACTIVE` puede rechazar pero no aprobar.
+  Resolver un alta o confirmar una baja exige además que la afiliación objetivo siga en la versión
+  registrada en la solicitud (`resource_version`); si cambió, `409 VERSION_CONFLICT` sin aplicar
+  nada (MODELO_DE_DATOS, «Solicitud con versión objetivo ya cambiada»).
+- **Baja.** Cualquier dueño vigente, con `Motivo`: la afiliación pasa a `WITHDRAWAL_PENDING` con
+  `withdrawal_requested_at` y `withdrawal_due_at`, se crea la `Solicitud` `WITHDRAWAL` (su `id` es
+  `withdrawal_request_id`, distinto de `meta.request_id`) y desde ese instante se retiran `HEALTH` y
+  `FINANCE` de `shared_sections`. Mientras corre el plazo, el expediente institucional se sigue
+  compartiendo.
+- **Salida efectiva** (`ENDED`, `ended_at`): al confirmarla el administrador o al vencer el
+  plazo. En la misma transacción se resuelve la solicitud de baja, se cierran por el sistema
+  (`cierre_tramites_por_salida`) los trámites pendientes entre el rancho y esa asociación y se
+  congela el expediente. Nunca se elimina el rancho, sus animales ni la afiliación; una
+  reafiliación posterior es otra fila con su propia fecha efectiva.
+- **Plazo de 5 días hábiles** (`apps.associations.services.fecha_limite_baja`). Días hábiles: lunes a
+  viernes en America/Mexico_City, sin las fechas de `AFFILIATION_NON_WORKING_DAYS`. Empieza a
+  contar el día hábil siguiente al de la solicitud y vence al terminar el quinto, es decir, a las
+  00:00 del día natural siguiente en esa zona. Ejemplos: pedida el viernes 27 de noviembre de 2026
+  a las 23:30 (o el sábado 28), vence el sábado 5 de diciembre a las 00:00. La fecha límite se
+  calcula y guarda al pedir la baja; cambiar después la lista de días inhábiles no la mueve.
+- **Vencimiento.** Una baja con el plazo cumplido ya se trata como terminada aunque nadie la haya
+  materializado: las lecturas calculan el estado efectivo sin escribir (`status: ENDED`,
+  `ended_at` = fecha límite; la solicitud de baja aparece `APPROVED`, `decision: APPROVE` y
+  `resolved_by: null`, igual que al materializarse) y
+  `S/ranches/` deja de mostrar el rancho. Toda acción institucional sobre ella (pedir alta,
+  resolver, pedir o confirmar baja, consultar el archivo) primero la termina de forma atómica e
+  idempotente con `ended_at` = fecha límite exacta y actor de sistema `vencimiento_baja_afiliacion`;
+  confirmarla entonces responde `409 STATE_CONFLICT`. El comando `vencer_bajas_afiliacion` hace lo
+  mismo para todas.
+- **Expediente compartido vivo** (`S/ranches/`): solo afiliaciones `ACTIVE` o `WITHDRAWAL_PENDING`
+  no vencidas de esa asociación. Consultar una asociación no abre otra ni otro rancho (A-03).
+- **Expediente congelado** (`ArchivoAfiliacion`): se escribe una sola vez al pasar a `ENDED`, con
+  lo compartido en ese instante (`snapshot_at` = `ended_at`): identificación del rancho, inventario
+  (estancias vigentes en esa fecha con su folio vigente en ese instante, sexo, raza, color,
+  ingreso, nacimiento y calidad del registro), partos registrados hasta entonces (fecha, madre,
+  estado y conteos de vivos y mortinatos) y los trámites de la afiliación. `FILIATION`, `HEALTH` y
+  `FINANCE` aparecen como `NOT_AVAILABLE`: aún no hay modelos de parentesco, sanidad ni finanzas.
+  No incluye cambios posteriores a la salida (RF-03; REGLAS 7.1), aunque el término por plazo se
+  materialice tarde:
+  - Lo **creado** después del corte (`created_at > snapshot_at`) no entra.
+  - Lo creado antes y **modificado** después (`updated_at > snapshot_at`: animal, estancia,
+    folio, parto, cría y el propio rancho, incluidos nombre y ubicación) se muestra con sus valores
+    del corte reconstruidos de la bitácora inmutable: si los eventos de ese recurso posteriores al
+    corte forman una cadena de versiones completa hasta la versión actual, cada campo tocado toma
+    el `before` del primer evento posterior que lo cambió. Si no hay eventos, la cadena tiene un
+    hueco o el valor está redactado, los campos de ese registro quedan en `null` y el registro
+    lleva `no_disponible: {campos, motivo: "MODIFIED_AFTER_EXIT", explicacion: "No disponible:
+    modificado después de la salida."}`; nunca se muestra el valor nuevo. Una estancia cuya vigencia
+    no puede reconstruirse aparece marcada en lugar de omitirse.
+  - La vigencia de estancias y folios se decide con esos valores del corte. `PROCEDURES` son los
+    trámites de esta afiliación con el estado que el propio término fija.
+  - Toda escritura futura sobre datos del rancho (API-011, API-025, API-026…) debe llamar a
+    `apps.associations.services.materializar_vencimientos_del_rancho(rancho_id)` antes de abrir su
+    transacción y registrar su evento con `before`/versiones
+    (`apps.auditing.services.registrar_auditoria`):
+    así el término se congela antes del cambio y, si no, la bitácora permite reconstruirlo.
+
+  El modelo y disparadores de la base impiden modificarlo o borrarlo. Tras la salida, la asociación ya no ve el rancho en
+  `S/ranches/` ni puede usar `ranches/{id}/affiliations/` (404); solo el archivo.
+- **Nacimientos según el periodo de vínculo** (A-15; REGLAS 2.4 y 3.4):
+  `apps.associations.services.regla_edicion_nacimiento(rancho_id=…, registrado_en=…, en=None)` y
+  `regla_edicion_parto(parto)` devuelven si editar ese nacimiento exige corrección institucional.
+  Se usa la **fecha de registro central** del parto (`Parto.created_at`), no la fecha efectiva: las
+  reglas hablan de nacimientos «registrados durante una afiliación activa» y ese instante no lo
+  elige quien captura. Requiere corrección si hay un vínculo vigente (activo o con salida pendiente
+  no vencida) y el parto se registró desde que ese vínculo empezó; si se registró antes, después de
+  salir o durante un vínculo ya terminado (aunque exista una reafiliación posterior), edición
+  directa con historial.
+- **Idempotencia** (ADR-005). Cada escritura usa el registro central `Operacion` por cuenta y
+  `operation_id`, con huella del contenido normalizado. Repetir con el mismo contenido devuelve el
+  mismo estado HTTP y el mismo recurso sin aplicar otra vez el cambio, también si el primer
+  resultado fue un rechazo o conflicto conocido (se guarda en la misma transacción que la
+  operación); otro contenido es `409 IDEMPOTENCY_CONFLICT`. La autorización se revisa en cada envío.
+  Son escrituras en línea: `Operacion.device_id` queda nulo y `response_data` guarda el resultado
+  (ver «Límites»).
+- **Concurrencia.** Toda transición bloquea en orden fijo el rancho (`FOR NO KEY UPDATE`, que no
+  frena las altas de registros que lo referencian), sus afiliaciones y sus solicitudes pendientes
+  por identidad. Dos aprobaciones simultáneas del mismo rancho dan exactamente un 200 y un 409, y
+  dos dueños que piden la baja a la vez, un 202 y un 409 con una sola solicitud de baja. Las
+  restricciones `uniq_active_afiliacion_ranch`, `uniq_pending_afiliacion_ranch_association`,
+  `uniq_pending_alta_ranch_association`, `uniq_solicitud_tipo_por_afiliacion` y la de archivo único
+  son el último resguardo: su `IntegrityError` (dentro del punto de guardado de la acción) se
+  traduce a `409 STATE_CONFLICT` con acuse `CONFLICT`; otra restricción no se oculta. Si el plazo
+  vence entre la comprobación previa y el bloqueo, la acción termina la afiliación por plazo en la
+  misma transacción (`ended_at` = fecha límite, actor de sistema) y responde `409 STATE_CONFLICT`.
+- **Bitácora** (API-055): cada transición escribe en su misma transacción un evento con actor (o
+  regla de sistema), motivo y versiones antes/después: `CREATE` (afiliación y solicitud al pedir
+  el alta, solicitud de baja, expediente congelado), `RESOLVE` (aprobación o rechazo; resolución de
+  la baja), `WITHDRAW` (petición de baja), `CLOSE` (salida efectiva) y `CANCEL` (cierres por el
+  sistema). Las acciones ya estaban en `apps.auditing.services.ACCIONES`; se agregaron las reglas de sistema
+  `vencimiento_baja_afiliacion`, `afiliacion_aprobada_en_otra_asociacion` y
+  `cierre_tramites_por_salida`. Las acciones del dueño van al ámbito del rancho; las de la
+  asociación y del sistema, al de la asociación. Las cuentas se registran por `public_id`.
+
+### Autorización local
+
+Estas rutas aún no usan la política de API-009. `apps/associations/policy.py` tiene una función de decisión por
+acción, deniega por omisión y decide sobre la base en vivo: vínculo `ACTIVE` dentro de
+`valid_from`/`valid_until` y cuenta activa (`is_active` y `status = ACTIVE`). Nunca usa
+`is_staff`/`is_superuser`.
+
+- **Dueño** = vínculo `RANCH` con perfil `OWNER` vigente. `Ranch.official_owner` sin vínculo
+  vigente no basta.
+- **Administrador** = vínculo `ASSOCIATION` con perfil `ASSOCIATION_ADMIN` vigente (códigos de
+  DOC-002 §1.6.2; la política de API-009 usa otros nombres, ver «Límites»).
+- **Técnico** (`EVALUATOR`) y veterinario de asociación: 403 en estas rutas. El contrato habla de
+  «técnico asignado», pero las asignaciones son de API-014; `tecnico_asignado` es el punto de
+  extensión.
+- Quien es trabajador (u otro perfil no dueño) del rancho y a la vez administrador de una
+  asociación con trámite o vínculo en curso con él ve en `GET ranches/{id}/affiliations/` solo las
+  afiliaciones con esa asociación (el alcance de su vínculo institucional, no el del dueño).
+- Recurso de otro ámbito → 404 genérico; ámbito visible sin la facultad → 403.
+
+### Configuración nueva
+
+| Variable | Por omisión | Uso |
+|---|---|---|
+| `AFFILIATION_TERMS_VERSION` | vacía | Versión vigente de las condiciones de afiliación. Vacía: `POST ranches/{id}/affiliations/` responde 503. Con `DJANGO_DEBUG=false` el servidor no arranca si empieza con `dev-` (`.env.example` trae `dev-provisional-0`) |
+| `AFFILIATION_NON_WORKING_DAYS` | vacía | Fechas `AAAA-MM-DD` separadas por comas que no cuentan como días hábiles, además de sábado y domingo. Una fecha mal escrita impide arrancar |
+
+Ninguna es secreta. Un `.env` existente sin `AFFILIATION_TERMS_VERSION` deja las altas en 503
+hasta agregarla.
+
+### Comando de vencimiento
+
+```powershell
+.venv\Scripts\python.exe manage.py vencer_bajas_afiliacion
+```
+
+Termina cada baja cuyo plazo venció y escribe cuántas revisó y cuántas terminó esa ejecución. Es
+idempotente y seguro con concurrencia: cada afiliación se termina en su propia transacción con los
+mismos bloqueos que una confirmación, así que dos ejecuciones simultáneas, o una ejecución y una
+confirmación por la API, dan una sola transición, un solo evento y un solo expediente. Se programa
+fuera del servidor web (cron, Programador de tareas de Windows o un contenedor de una sola
+ejecución), por ejemplo cada día a las 00:05 de America/Mexico_City, porque los plazos vencen a
+medianoche. No usa hilos ni tareas dentro de Gunicorn. Mientras no corra, las lecturas y acciones
+ya tratan la baja como terminada.
+
+### Cómo se prueba
+
+- `apps/associations/test_afiliaciones.py`: plazo de días hábiles (fines de semana, días inhábiles, viernes por
+  la noche, sábado, zona horaria), alta, resolución, expediente vivo, baja, vencimiento, archivo,
+  bitácora y A-15, por las rutas reales con `force_authenticate`. Incluye A-02 (el rancho registra
+  partos con la solicitud pendiente y rechazada; la afiliación no crea vínculos ni da acceso al
+  veterinario), A-03 (otro rancho u otra asociación → 404 sin datos; trabajador → 403;
+  administrador ajeno no resuelve), autoaprobación, motivo corto/largo/solo espacios, condiciones
+  no aceptadas, secciones desconocidas, UUID mal formado, idempotencia y la instantánea que no
+  cambia con animales, partos y cambios del rancho posteriores a la salida. También: acuses de
+  ADR-005 (409 `CONFLICT` y 400 `REJECTED` en el primer envío y en la repetición, 202
+  `UNDER_REVIEW`, sin acuse en `IDEMPOTENCY_CONFLICT`), la traducción de la restricción
+  `uniq_pending_afiliacion_ranch_association` a 409 saltándose los bloqueos, versión objetivo
+  cambiada, la instantánea materializada tarde (valor anterior desde la bitácora, campos «no
+  disponible» sin bitácora, rancho renombrado o reubicado, materialización a tiempo), la
+  restricción `operation_device_or_online_result` (sin dispositivo ni resultado en línea falla en
+  la base), el resultado en línea que guarda cada operación aplicada o rechazada y la reversión de
+  `0005` con operaciones de afiliación ya guardadas.
+- `apps/associations/test_afiliaciones_concurrencia.py` (`TransactionTestCase`, hilos reales sobre PostgreSQL):
+  dos aprobaciones simultáneas de afiliaciones del mismo rancho en dos asociaciones (tres rondas),
+  la misma aprobación enviada dos veces a la vez, confirmaciones de baja simultáneas con dos
+  ejecuciones del vencimiento, dos dueños pidiendo la baja a la vez y el plazo que vence entre la
+  comprobación previa y el bloqueo (determinista: el bloqueo espera a que el reloj real pase la
+  fecha límite). «Aprobar un alta mientras otro dueño pide la baja de una afiliación del mismo
+  rancho» no es alcanzable: con una afiliación activa no puede haber altas pendientes (aprobar
+  cancela las demás y pedir otra responde 409).
+- Ensayo de concurrencia (`tools/ensayo_concurrencia.py`, ver `docs/VERIFICACIONES.md`): las mismas
+  dos carreras contra el servidor real (`gthread` o `hilos`), por las rutas del producto y con el
+  comando en procesos propios.
+
+### Límites de esta entrega
+
+- **Sin conectar todavía con API-011** (ranchos y codueños, ya en la rama base). Las pruebas y el
+  ensayo de afiliación siguen creando ranchos, asociaciones y vínculos por ORM, y el ensayo prepara
+  también por ORM las bajas con plazo vencido. Las escrituras de rancho de API-011 aún no llaman a
+  `materializar_vencimientos_del_rancho` ni registran `before`/versiones al editar el rancho, y sus
+  lecturas tratan `WITHDRAWAL_PENDING` como vigente sin mirar el plazo (ver «Instantánea
+  materializada tarde»).
+- **Autorización local**: la política de API-009 (`apps/accounts/access_policy.py`, con permisos
+  `affiliation.*`) ya está en la rama base, pero estas rutas aún no la usan. Al conectarla se
+  reemplazan las funciones de `apps/associations/policy.py`. API-009 usa los códigos
+  `EVALUATOR_TECH`, `PRIVATE_VET` y `ASSOCIATION_VET`; aquí se usan los de DOC-002 (`EVALUATOR`,
+  `PRIVATE_VETERINARIAN`, `ASSOCIATION_VETERINARIAN`), y hay que alinearlos al conectar.
+- **Sin API-006** no hay sesión real: sin credenciales se responde 403 (no 401).
+- **`Operacion.device_id` nulo: desviación de MODELO_DE_DATOS** (tabla de `Operacion`, donde
+  `device_id` es requerido). Las escrituras en línea de afiliación no tienen dispositivo hasta
+  API-006/API-028, así que lo guardan nulo, igual que las de API-011. Se usa el mismo mecanismo que
+  esa entrega dejó en `core.0004_ranch_owner_lifecycle`: la restricción
+  `operation_device_or_online_result` exige `device_id` o un resultado en línea en `response_data`.
+  Las operaciones de afiliación guardan ahí qué produjeron (`request_id` y `affiliation_id`) o el
+  error conocido con el que terminaron (`error`, igual a `safe_error`); no guardan el cuerpo de la
+  respuesta, porque una repetición responde con el recurso actual y el acuse de esa entrega. Hay
+  que pedir el ajuste documental del modelo (dispositivo anulable para escrituras en línea, o un
+  dispositivo «en línea» de API-006).
+- **Reversión de `0005` con datos**: las operaciones de afiliación no se borran ni se alteran (la
+  bitácora las referencia con llave protegida y es inmutable, y borrarlas permitiría aplicar otra
+  vez esas operaciones); conservan `device_id` nulo y su resultado en línea, que `0004` admite.
+  Revertir elimina las tablas `Solicitud` y `ArchivoAfiliacion` y sus datos, como cualquier
+  reversión de esquema.
+- **Técnicos** sin asignaciones hasta API-014: no resuelven ni consultan.
+- **Calendario de días inhábiles por definir**: la lista configurable está vacía por omisión.
+- **Plazo de conservación del archivo** pendiente de DOC-007 (REGLAS 7.1): no se borra nada ni hay
+  vencimiento del archivo.
+- **Regla de nacimientos**: su uso desde las rutas de corrección es de API-025/026; las
+  correcciones institucionales y sus trámites aún no existen, así que al salir solo se cierran los
+  trámites de esta entrega (altas pendientes con esa asociación).
+- **Notificación** al responsable institucional (REGLAS 2.4) no implementada: no hay canal de
+  avisos. La baja aparece en `S/affiliation-requests/` como `PENDING`.
+- **Condiciones de afiliación**: no existe su texto ni su catálogo; hay una sola versión vigente
+  global (`AFFILIATION_TERMS_VERSION`), no una por asociación.
+- **Resolución embebida**: la decisión, el revisor, el instante y el motivo se guardan en la propia
+  `Solicitud` (subconjunto compatible de «Solicitud y Resolucion»); `resolution_id` de la bitácora
+  apunta a la solicitud. Una tabla de resoluciones propia, si hace falta, llegará con API-025/026.
+- **Instantánea materializada tarde**: los valores al corte se reconstruyen solo con la bitácora
+  (ver «Expediente congelado»). Hoy ningún servicio modifica animales, estancias, folios ni partos
+  después de crearlos. API-011 sí edita el rancho, sin materializar antes y sin `before`/versiones
+  en la bitácora: si un rancho se edita después de un plazo vencido y antes de que el término se
+  materialice, los campos editados de su identificación quedan «no disponible» en el expediente,
+  nunca con el valor nuevo. Los servicios que modifiquen datos del rancho deben materializar antes
+  y auditar sus cambios.
+- Una baja que surte efecto por plazo queda como solicitud `APPROVED` con `decision: APPROVE` y sin
+  revisor (`resolved_by_rule = vencimiento_baja_afiliacion`): DOC-002 no tiene un estado propio
+  para «surtió efecto por plazo».
+- `GET R/` (detalle del rancho) y `GET ranches/` de la cuenta son de API-011, no de esta entrega.
+
 ## Estructura
 
 ```text
 config/                     Configuración, rutas, WSGI y ASGI
 apps/
   accounts/                 Usuarios, registro y verificación de contactos
-  associations/             Asociaciones y afiliaciones
+  associations/             Asociaciones y afiliación institucional (API-013)
   ranches/                  Ranchos, vínculos e invitaciones de codueños
   animals/                  Inventario, folios, mediciones y estancias
   reproduction/             Gestación, parto y crías

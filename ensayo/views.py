@@ -378,6 +378,9 @@ class ConteosView(VistaEnsayo):
                     'effective_date': parto['effective_date'].isoformat(),
                     'effective_time': instante_utc(parto['effective_time']),
                 }
+        rancho_afiliaciones = uuid_o_none(parametros.get('afiliaciones_rancho'))
+        if rancho_afiliaciones is not None:
+            datos['afiliaciones'] = afiliaciones_de(rancho_afiliaciones)
         if parametros.get('clave_canario'):
             from .models import AltaCanario  # Solo existe con la app instalada (settings_ensayo).
 
@@ -385,6 +388,39 @@ class ConteosView(VistaEnsayo):
             datos['canario_filas'] = filas.count()
             datos['canario_pids'] = sorted(set(filas.values_list('pid', flat=True)))
         return Response(datos)
+
+
+def _eventos_minimos(recurso_id):
+    return [
+        {'action': e.action, 'actor_type': e.actor_type, 'system_rule': e.system_rule,
+         'actor': e.actor.username if e.actor_id else None, 'before_version': e.before_version,
+         'after_version': e.after_version}
+        for e in Auditoria.objects.filter(resource_id=recurso_id).select_related('actor').order_by('recorded_at', 'id')
+    ]
+
+
+def afiliaciones_de(rancho_id):
+    """API-013: estado en base de las afiliaciones de un rancho, sus trámites, eventos y archivo."""
+    from apps.core.models import Afiliacion, ArchivoAfiliacion, Solicitud
+
+    filas = []
+    for afiliacion in Afiliacion.objects.filter(ranch_id=rancho_id).order_by('created_at', 'id'):
+        archivos = list(ArchivoAfiliacion.objects.filter(afiliacion=afiliacion).values_list('pk', 'snapshot_at'))
+        filas.append({
+            'id': str(afiliacion.pk), 'association_id': str(afiliacion.association_id), 'status': afiliacion.status,
+            'version': afiliacion.version, 'ended_at': instante_utc(afiliacion.ended_at),
+            'withdrawal_due_at': instante_utc(afiliacion.withdrawal_due_at),
+            'archivos': len(archivos),
+            'archivo_snapshot_at': instante_utc(archivos[0][1]) if archivos else None,
+            'eventos_archivo': _eventos_minimos(archivos[0][0]) if archivos else [],
+            'eventos': _eventos_minimos(afiliacion.pk),
+            'solicitudes': [
+                {'id': str(s.pk), 'kind': s.kind, 'status': s.status, 'resolved_by_rule': s.resolved_by_rule,
+                 'eventos': _eventos_minimos(s.pk)}
+                for s in Solicitud.objects.filter(afiliacion=afiliacion).order_by('created_at', 'id')
+            ],
+        })
+    return filas
 
 
 class VerificacionEnsayoView(VistaEnsayo):
