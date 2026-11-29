@@ -1,6 +1,9 @@
 # Instrucciones del asistente: conservar solo en cada equipo
 [Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
 
+# Dependencia de API-011; debe incluirse aunque exista una exclusión local previa.
+!/apps/accounts/access_policy.py
+
 # Variables de entorno locales (las plantillas sí se versionan)
 .env
 .env.*
