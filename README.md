@@ -497,17 +497,21 @@ Las respuestas bajo `/api/v1/auth/` llevan `Cache-Control: no-store`.
 |---|---|---|---|
 | `POST /api/v1/auth/login/` | Público; WEB protegido por CSRF | `identifier`, `password`, `client_type`, `device_id`, `device_name?` | 200 con Bearer (15 min), `session_id` y usuario. Móvil recibe `refresh_token` JSON; WEB recibe cookie HttpOnly |
 | `POST /api/v1/auth/refresh/` | Refresh actual; WEB/cookie requiere CSRF | `refresh_token` móvil o cookie | 200: nuevo acceso y renovación del mismo canal; nunca extiende el máximo absoluto de 30 días |
-| `POST /api/v1/auth/logout/` | Bearer válido o refresh actual | `{}` o `refresh_token` móvil | 204, revoca esta sesión y limpia cookie web |
+| `POST /api/v1/auth/logout/` | WEB: cookie de refresh con CSRF (puede acompañarse de Bearer vencido); MOBILE: Bearer válido o refresh en cuerpo JSON | `{}` o `refresh_token` MOBILE (no se acepta cookie y cuerpo juntos ni canales cruzados) | 204, revoca esta sesión y limpia cookie web |
 | `POST /api/v1/auth/logout-all/` | Bearer y reautenticación ≤5 min | `{}` | 204, revoca todas las sesiones de la cuenta |
 | `GET /api/v1/auth/me/` | Bearer válido | Sin cuerpo | 200 perfil propio y vínculos activos/vigentes |
 | `PATCH /api/v1/auth/me/` | Bearer válido; WEB/cookie requiere CSRF | `nombre`, `base_version` | 200 perfil/versionado; versión obsoleta devuelve 409 `VERSION_CONFLICT` |
-| `POST /api/v1/auth/reauthenticate/` | Bearer válido; disponible con bloqueo web | `password` | 200 `authenticated_at` y `valid_until` (5 min); no extiende sesión absoluta |
+| `POST /api/v1/auth/reauthenticate/` | Bearer válido; también cookie de refresh WEB vigente con CSRF, incluso con Bearer vencido de esa misma sesión | `password` | 200 `authenticated_at` y `valid_until` (5 min); no extiende sesión absoluta |
+
+Antes del primer login WEB, el cliente debe hacer un GET a una página HTML servida por Django bajo el mismo origen que establece `csrftoken` (por ejemplo, una página Django que renderice `{% csrf_token %}` o use `ensure_csrf_cookie`). Después envía el valor de esa cookie en `X-CSRFToken` en el login y en cada escritura protegida por cookies. No se agrega una ruta de API para obtener CSRF.
 
 ### Reglas de sesión y credenciales
 
-- El login normaliza teléfono o correo y busca solo contactos verificados. Siempre comprueba
-  contraseña contra un hash real o señuelo; cuenta inexistente, contacto no verificado,
-  contraseña incorrecta, cuenta suspendida/cerrada o inactiva reciben el mismo 401
+- El login normaliza teléfono o correo. Si la cuenta todavía no tiene ningún contacto verificado,
+  permite iniciar sesión con cualquiera de sus contactos declarados (200), para que la persona pueda
+  verificar el primero; el negocio permanece bloqueado hasta verificarlo. Si la cuenta ya verificó
+  otro canal, intentar iniciar por el canal aún no verificado devuelve 401. Cuenta inexistente,
+  contraseña incorrecta o cuenta suspendida/cerrada/inactiva también reciben el mismo 401
   `AUTHENTICATION_REQUIRED` y `WWW-Authenticate: Bearer`.
 - Access JWT usa `public_id` en `user_id`, `session_id`, `jti` y `token_type`; la API valida firma,
   expiración, cuenta y sesión en base de datos en cada solicitud. No confía en roles/permisos
@@ -526,7 +530,7 @@ Las respuestas bajo `/api/v1/auth/` llevan `Cache-Control: no-store`.
   recibe su renovación en JSON.
 - `RegistroSeguridadSesion` conserva solo eventos, usuario/sesión opcionales, hora y huella HMAC
   del origen; no registra IP cruda, contraseñas, códigos ni tokens. Los adaptadores de
-  `accounts/session_adapters.py` derivan sesión y frescura desde el servidor. Como no hay MFA,
+  `apps/accounts/session_adapters.py` derivan sesión y frescura desde el servidor. Como no hay MFA,
   password reciente no se presenta como TOTP y la política sensible de API-008 sigue denegando
   hasta que una implementación posterior verifique el factor independiente.
 
@@ -536,10 +540,10 @@ Las respuestas bajo `/api/v1/auth/` llevan `Cache-Control: no-store`.
 docker compose exec api python manage.py makemigrations --check
 docker compose exec api python manage.py migrate
 docker compose exec api python manage.py check
-docker compose exec api python manage.py test accounts.test_sessions
+docker compose exec api python manage.py test apps.accounts.test_sessions
 ```
 
-`accounts/test_sessions.py` comprueba login por teléfono/correo verificados, JWT de 15 minutos,
+`apps/accounts/test_sessions.py` comprueba login por teléfono/correo verificados, JWT de 15 minutos,
 rotación y reutilización concurrente, expiración absoluta, cookies/CSRF, bloqueo web, reautenticación,
 logout/logout-all, perfil versionado y adaptadores contra PostgreSQL. La suite completa se ejecuta
 con `docker compose exec api python manage.py test`.

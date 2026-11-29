@@ -95,11 +95,14 @@ def evidence_for_sensitive_policy(request):
     session = _live_session(request)
     if session is None:
         return None
+    freshness = reauthentication_freshness(request)
+    if freshness is Freshness.UNKNOWN:
+        return None
     return ReinforcedEvidence(
         identity=ActingIdentity(account_id=session.user.public_id, session_id=session.pk),
         independent_factor=Factor.PASSWORD,
         origin=(PolicyEvidenceOrigin.REAUTHENTICATION if session.reauthenticated_at else PolicyEvidenceOrigin.UNKNOWN),
-        freshness=reauthentication_freshness(request),
+        freshness=freshness,
     )
 
 

@@ -74,6 +74,9 @@ DAY = timedelta(days=1)
 CODE_DIGITS = 6
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_FAILURE_WINDOW = HOUR
+REAUTH_FAILURE_SESSION_LIMIT = 5
+REAUTH_FAILURE_ACCOUNT_LIMIT = 10
+REAUTH_FAILURE_WINDOW = timedelta(minutes=15)
 
 CHANNEL_FIELDS = {
     'PHONE': ('phone', 'phone_verified', 'phone_verified_at'),
@@ -492,6 +495,13 @@ def login_account(*, identifier, password, client_type, device_id, device_name, 
                 created_at=current,
             )
             return None
+        if not check_password(password, user.password):
+            _security_event(
+                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value,
+                user=user, created_at=current,
+            )
+            return None
+
         matching_contact = user.phone if channel == "PHONE" else user.email
         if channel == "PHONE":
             still_matches = matching_contact == canonical
@@ -720,8 +730,13 @@ def resolve_refresh_session(*, raw_token, origin_fingerprint_value):
         return None
     _, user_id, session_id, jti = decoded
     with transaction.atomic():
-        session = SesionDispositivo.objects.select_for_update().select_related("user").filter(
-            pk=session_id,
+        locked_user = User.objects.select_for_update().filter(
+            public_id=user_id, status="ACTIVE", is_active=True,
+        ).first()
+        if locked_user is None:
+            return None
+        session = SesionDispositivo.objects.select_for_update().filter(
+            pk=session_id, user=locked_user,
         ).first()
         if session is None:
             return None
@@ -736,9 +751,6 @@ def resolve_refresh_session(*, raw_token, origin_fingerprint_value):
             or token_record.expires_at <= current
             or session.absolute_expires_at <= current
             or session.status != "ACTIVE"
-            or session.user.public_id != user_id
-            or session.user.status != "ACTIVE"
-            or not session.user.is_active
         ):
             return None
         _revoke_locked_session(
@@ -749,10 +761,13 @@ def resolve_refresh_session(*, raw_token, origin_fingerprint_value):
 
 
 def revoke_device_session(*, session, origin_fingerprint_value, reason="LOGOUT"):
-    current = now()
     with transaction.atomic():
+        locked_user = User.objects.select_for_update().filter(pk=session.user_id).first()
+        if locked_user is None or locked_user.status != "ACTIVE" or not locked_user.is_active:
+            raise PermissionDenied()
+        current = now()
         locked = SesionDispositivo.objects.select_for_update().filter(
-            pk=session.pk, status="ACTIVE",
+            pk=session.pk, user=locked_user, status="ACTIVE",
         ).first()
         if locked is not None:
             _revoke_locked_session(
@@ -763,18 +778,18 @@ def revoke_device_session(*, session, origin_fingerprint_value, reason="LOGOUT")
 
 
 def revoke_user_sessions(*, user, acting_session, origin_fingerprint_value, reason="LOGOUT_ALL"):
-    """Revoca sesiones solo si la sesión actuante sigue autorizada bajo bloqueo."""
+    """Revoca sesiones solo si la cuenta y la sesión actuante siguen autorizadas."""
     with transaction.atomic():
-        # Serializa logout-all de dispositivos distintos y conserva el orden de
-        # bloqueo de sesiones sin depender de cuál petición llegue primero.
+        # Serializa primero los logout-all de esta cuenta; entre filas, el orden
+        # permanece User y después SesionDispositivo.
         _advisory_lock("logout-all-user", str(user.pk))
-        acting = SesionDispositivo.objects.select_for_update().filter(
-            pk=acting_session.pk, user=user,
-        ).first()
-        if acting is None:
-            raise PermissionDenied()
         locked_user = User.objects.select_for_update().filter(pk=user.pk).first()
         if locked_user is None or locked_user.status != "ACTIVE" or not locked_user.is_active:
+            raise PermissionDenied()
+        acting = SesionDispositivo.objects.select_for_update().filter(
+            pk=acting_session.pk, user=locked_user,
+        ).first()
+        if acting is None:
             raise PermissionDenied()
         current = now()
         reauthenticated_at = acting.reauthenticated_at
@@ -801,11 +816,13 @@ def revoke_user_sessions(*, user, acting_session, origin_fingerprint_value, reas
 def reauthenticate_session(
     *, session, password, origin_fingerprint_value, refresh_token_id=None,
 ):
-    """Revalida credenciales bajo bloqueo sin ampliar la vigencia de la sesión."""
+    """Revalida credenciales con límites por sesión y cuenta, sin ampliar su vigencia."""
     with transaction.atomic():
-        # Mantener el mismo orden de bloqueo que rotate_refresh_token: sesión y luego token.
-        locked = SesionDispositivo.objects.select_for_update().select_related("user").filter(
-            pk=session.pk, status="ACTIVE",
+        locked_user = User.objects.select_for_update().filter(pk=session.user_id).first()
+        if locked_user is None or locked_user.status != "ACTIVE" or not locked_user.is_active:
+            return None
+        locked = SesionDispositivo.objects.select_for_update().filter(
+            pk=session.pk, user=locked_user, status="ACTIVE",
         ).first()
         if locked is None:
             return None
@@ -825,18 +842,32 @@ def reauthenticate_session(
             or current >= token_record.expires_at
         ):
             raise AuthenticationFailed("Se requieren credenciales válidas.")
-        if (
-            locked.absolute_expires_at <= current
-            or locked.user.status != "ACTIVE"
-            or not locked.user.is_active
-            or not check_password(password, locked.user.password)
-        ):
+        if locked.absolute_expires_at <= current:
             return None
+
+        failures = RegistroSeguridadSesion.objects.filter(
+            event="LOGIN_FAILURE", user=locked_user,
+        )
+        _check_window(
+            failures.filter(session=locked), limit=REAUTH_FAILURE_SESSION_LIMIT,
+            window=REAUTH_FAILURE_WINDOW, current=current,
+        )
+        _check_window(
+            failures, limit=REAUTH_FAILURE_ACCOUNT_LIMIT,
+            window=REAUTH_FAILURE_WINDOW, current=current,
+        )
+        if not check_password(password, locked_user.password):
+            _security_event(
+                event="LOGIN_FAILURE", origin_fingerprint_value=origin_fingerprint_value,
+                user=locked_user, session=locked, created_at=current,
+            )
+            return None
+
         locked.reauthenticated_at = current
         locked.last_user_activity_at = current
         locked.save(update_fields=["reauthenticated_at", "last_user_activity_at"])
         _security_event(
             event="REAUTHENTICATED", origin_fingerprint_value=origin_fingerprint_value,
-            user=locked.user, session=locked, created_at=current,
+            user=locked_user, session=locked, created_at=current,
         )
         return current

@@ -160,6 +160,8 @@ class ContactVerificationView(AuthAPIView):
     field = None
 
     def post(self, request):
+        if AUTH_COOKIE in request.COOKIES:
+            enforce_csrf(request)
         serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
         challenge = services.request_challenge(
@@ -188,6 +190,8 @@ class ConfirmVerificationView(AuthAPIView):
     parser_classes = [SafeJSONParser]
 
     def post(self, request, challenge_id):
+        if AUTH_COOKIE in request.COOKIES:
+            enforce_csrf(request)
         serializer = ConfirmVerificationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         challenge = services.confirm_challenge(
@@ -272,16 +276,22 @@ class LogoutView(AuthAPIView):
         cookie_present = AUTH_COOKIE in request.COOKIES
         if cookie_present:
             enforce_csrf(request)
-        cookie_session_id = (
-            services.refresh_session_id(request.COOKIES[AUTH_COOKIE]) if cookie_present else None
-        )
 
         serializer = LogoutSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         body_token = serializer.validated_data.get("refresh_token")
+        if cookie_present and body_token is not None:
+            return _authentication_failure_response()
+
+        cookie_token = request.COOKIES.get(AUTH_COOKIE) if cookie_present else None
+        cookie_session_id = services.refresh_session_id(cookie_token) if cookie_token else None
+        if cookie_token and services.refresh_client_type(cookie_token) != "WEB":
+            return _authentication_failure_response()
+        if body_token and services.refresh_client_type(body_token) != "MOBILE":
+            return _authentication_failure_response()
 
         # Un Bearer vencido o inválido no debe impedir cerrar mediante una
-        # renovación vigente enviada en cookie o en el cuerpo.
+        # renovación WEB en cookie o MOBILE en el cuerpo JSON.
         try:
             authenticated = OviJWTAuthentication().authenticate(request)
         except AuthenticationFailed:
@@ -290,17 +300,21 @@ class LogoutView(AuthAPIView):
         if session is not None:
             if _must_check_csrf(request, session):
                 enforce_csrf(request)
+            if session.client_type == "WEB":
+                if not cookie_present or cookie_session_id != session.pk:
+                    return _authentication_failure_response()
+            elif cookie_present or (
+                body_token is not None and services.refresh_session_id(body_token) != session.pk
+            ):
+                return _authentication_failure_response()
             services.revoke_device_session(
                 session=session,
                 origin_fingerprint_value=client_origin(request),
             )
         else:
-            raw_token = request.COOKIES.get(AUTH_COOKIE) if cookie_present else body_token
+            raw_token = cookie_token if cookie_present else body_token
             if not raw_token:
                 return _authentication_failure_response()
-            client_type = services.refresh_client_type(raw_token)
-            if client_type == "WEB" and not cookie_present:
-                enforce_csrf(request)
             session = services.resolve_refresh_session(
                 raw_token=raw_token,
                 origin_fingerprint_value=client_origin(request),

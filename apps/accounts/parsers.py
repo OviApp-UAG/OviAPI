@@ -1,4 +1,5 @@
 import codecs
+import json as std_json
 
 from rest_framework.exceptions import ParseError
 from rest_framework.parsers import JSONParser, get_encoding
@@ -56,7 +57,7 @@ class SafeJSONParser(JSONParser):
             )
             if exceeds_depth(data):
                 raise ParseError()
-            json.dumps(data, ensure_ascii=False).encode('utf-8')
+            std_json.dumps(data, ensure_ascii=False).encode('utf-8')
         except ParseError:
             raise
         except (RecursionError, ValueError, TypeError, UnicodeError) as exc:
