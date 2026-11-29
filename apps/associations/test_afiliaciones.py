@@ -19,6 +19,7 @@ from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.accounts.access_policy import PROFILE_CATALOG
 from apps.accounts.models import User
 from apps.animals.models import Animal, EstanciaAnimal, FolioEstancia
 from apps.auditing.models import Auditoria
@@ -122,10 +123,10 @@ class BaseAfiliacion(TestCase):
         self.vincular(self.dueno_b, rancho=self.rancho_b, perfil='OWNER')
         self.vincular(self.admin_s1, asociacion=self.s1, perfil='ASSOCIATION_ADMIN')
         self.vincular(self.admin_s2, asociacion=self.s2, perfil='ASSOCIATION_ADMIN')
-        self.vincular(self.tecnico_s1, asociacion=self.s1, perfil='EVALUATOR')
-        self.vincular(self.vet_s1, asociacion=self.s1, perfil='ASSOCIATION_VETERINARIAN')
+        self.vincular(self.tecnico_s1, asociacion=self.s1, perfil='EVALUATOR_TECH')
+        self.vincular(self.vet_s1, asociacion=self.s1, perfil='ASSOCIATION_VET')
 
-    # Preparación por ORM (API-011 no existe).
+    # Preparación por ORM (las rutas de API-011 aún no se usan aquí).
 
     def usuario(self, nombre):
         return User.objects.create_user(username=f'qa-{uuid.uuid4().hex[:10]}', nombre=nombre)
@@ -139,6 +140,11 @@ class BaseAfiliacion(TestCase):
         )
 
     def vincular(self, usuario, *, rancho=None, asociacion=None, perfil, **extra):
+        # Por omisión se concede todo el techo del perfil en el catálogo de API-009; las pruebas de
+        # permisos pasan ``permissions`` para conceder menos.
+        if 'permissions' not in extra:
+            techo = PROFILE_CATALOG['1.0'].get(perfil)
+            extra['permissions'] = sorted(p.value for p in techo.max_permissions) if techo else []
         return Vinculo.objects.create(
             user=usuario, scope_type='RANCH' if rancho else 'ASSOCIATION', ranch=rancho, association=asociacion,
             profile=perfil, valid_from=extra.pop('valid_from', self.desde), created_by=usuario, updated_by=usuario,
@@ -480,6 +486,115 @@ class AltaAfiliacionTests(BaseAfiliacion):
         self.assertEqual(respuesta.json()['meta']['receipt']['status'], 'CONFLICT')
         self.assertEqual(Afiliacion.objects.filter(ranch=self.rancho_a, association=self.s1).count(), 1)
         self.assertEqual(Operacion.objects.get(operation_id=cuerpo['operation_id']).status, 'CONFLICT')
+
+
+# --- Política de API-009: catálogo de perfiles y permisos concedidos en el vínculo ------------
+
+
+class PoliticaApi009Tests(BaseAfiliacion):
+    """Cada ruta exige su permiso en el techo del perfil y concedido en ``Vinculo.permissions``."""
+
+    def conceder(self, usuario, permisos, **filtro):
+        actualizados = Vinculo.objects.filter(user=usuario, **filtro).update(permissions=sorted(permisos))
+        self.assertEqual(actualizados, 1)
+
+    def techo(self, perfil):
+        return {permiso.value for permiso in PROFILE_CATALOG['1.0'][perfil].max_permissions}
+
+    def test_el_dueno_necesita_affiliation_request_concedido_para_pedir_el_alta(self):
+        self.conceder(self.dueno_a, self.techo('OWNER') - {'affiliation.request'})
+        self.assert_error(self.post(self.dueno_a, self.url_afiliaciones(self.rancho_a), self.cuerpo_alta(self.s1)),
+                          403, 'PERMISSION_DENIED')
+        self.assertFalse(Afiliacion.objects.exists())
+        self.conceder(self.dueno_a, {'affiliation.request'})
+        self.solicitar()
+
+    def test_un_perfil_sin_permisos_concedidos_no_autoriza_nada(self):
+        self.conceder(self.dueno_a, [])
+        self.assert_error(self.post(self.dueno_a, self.url_afiliaciones(self.rancho_a), self.cuerpo_alta(self.s1)),
+                          403, 'PERMISSION_DENIED')
+        self.assert_error(self.get(self.dueno_a, self.url_afiliaciones(self.rancho_a)), 403, 'PERMISSION_DENIED')
+
+    def test_un_permiso_concedido_fuera_del_techo_del_perfil_no_vale(self):
+        self.conceder(self.trabajador_a, self.techo('WORKER') | {'affiliation.request', 'affiliation.request_withdrawal'})
+        self.assert_error(self.post(self.trabajador_a, self.url_afiliaciones(self.rancho_a), self.cuerpo_alta(self.s1)),
+                          403, 'PERMISSION_DENIED')
+
+    def test_la_baja_exige_affiliation_request_withdrawal_y_no_basta_el_permiso_de_alta(self):
+        afiliacion = self.afiliar()
+        self.conceder(self.codueno_a, self.techo('OWNER') - {'affiliation.request_withdrawal'})
+        self.assert_error(self.pedir_baja(afiliacion, dueno=self.codueno_a), 403, 'PERMISSION_DENIED')
+        self.assertFalse(Solicitud.objects.filter(kind='WITHDRAWAL').exists())
+        self.assertEqual(self.pedir_baja(afiliacion).status_code, 202)
+
+    def test_el_historial_del_dueno_exige_ranch_read(self):
+        self.solicitar()
+        self.conceder(self.dueno_a, self.techo('OWNER') - {'ranch.read'})
+        self.assert_error(self.get(self.dueno_a, self.url_afiliaciones(self.rancho_a)), 403, 'PERMISSION_DENIED')
+        self.assertEqual(self.get(self.codueno_a, self.url_afiliaciones(self.rancho_a)).status_code, 200)
+
+    def test_cada_ruta_de_la_asociacion_exige_su_propio_permiso(self):
+        afiliacion = self.afiliar()
+        pendiente = self.solicitar(rancho=self.rancho_b, dueno=self.dueno_b)
+        rutas = {
+            'affiliation.resolve': self.url_solicitudes(self.s1),
+            'affiliation.read_shared': self.url_ranchos(self.s1),
+        }
+        for permiso, url in rutas.items():
+            with self.subTest(sin=permiso):
+                self.conceder(self.admin_s1, self.techo('ASSOCIATION_ADMIN') - {permiso})
+                self.assert_error(self.get(self.admin_s1, url), 403, 'PERMISSION_DENIED')
+                for otro, otra_url in rutas.items():
+                    if otro != permiso:
+                        self.assertEqual(self.get(self.admin_s1, otra_url).status_code, 200)
+        self.conceder(self.admin_s1, self.techo('ASSOCIATION_ADMIN') - {'affiliation.resolve'})
+        self.assert_error(self.resolver(pendiente), 403, 'PERMISSION_DENIED')
+        self.assertEqual(Solicitud.objects.get(pk=pendiente['id']).status, 'PENDING')
+        # Sin affiliation.resolve tampoco alcanza el historial vivo del rancho por la vía institucional.
+        self.assert_error(self.get(self.admin_s1, self.url_afiliaciones(self.rancho_a)), 404, 'NOT_FOUND')
+        self.assertEqual(Afiliacion.objects.get(pk=afiliacion.pk).status, 'ACTIVE')
+
+    def test_el_expediente_congelado_exige_affiliation_read_frozen_archive(self):
+        afiliacion = self.afiliar()
+        baja = self.pedir_baja(afiliacion).json()['data']
+        self.assertEqual(self.confirmar(baja['withdrawal_request_id']).status_code, 200)
+        self.conceder(self.admin_s1, self.techo('ASSOCIATION_ADMIN') - {'affiliation.read_frozen_archive'})
+        self.assert_error(self.get(self.admin_s1, self.url_archivo(self.s1, afiliacion.pk)), 403, 'PERMISSION_DENIED')
+        self.conceder(self.admin_s1, {'affiliation.read_frozen_archive'})
+        self.assertEqual(self.get(self.admin_s1, self.url_archivo(self.s1, afiliacion.pk)).status_code, 200)
+
+    def test_tecnico_y_veterinaria_con_el_permiso_concedido_siguen_en_403_sin_acreditacion(self):
+        self.afiliar()
+        for usuario, perfil in ((self.tecnico_s1, 'EVALUATOR_TECH'), (self.vet_s1, 'ASSOCIATION_VET')):
+            with self.subTest(perfil=perfil):
+                self.assertIn('affiliation.read_shared', Vinculo.objects.get(user=usuario).permissions)
+                self.assert_error(self.get(usuario, self.url_ranchos(self.s1)), 403, 'PERMISSION_DENIED')
+                self.assert_error(self.get(usuario, self.url_solicitudes(self.s1)), 403, 'PERMISSION_DENIED')
+
+    def test_un_perfil_que_no_esta_en_el_catalogo_no_autoriza(self):
+        # Códigos de DOC-002 §1.6.2 que el catálogo de API-009 no reconoce.
+        for perfil in ('EVALUATOR', 'ASSOCIATION_VETERINARIAN', 'PERFIL_INVENTADO'):
+            with self.subTest(perfil=perfil):
+                Vinculo.objects.filter(user=self.admin_s1).update(profile=perfil)
+                self.assert_error(self.get(self.admin_s1, self.url_solicitudes(self.s1)), 403, 'PERMISSION_DENIED')
+
+    def test_la_politica_nunca_usa_staff_ni_superusuario(self):
+        intruso = self.usuario('Personal QA sin vínculo')
+        User.objects.filter(pk=intruso.pk).update(is_staff=True, is_superuser=True)
+        intruso.refresh_from_db()
+        self.assert_error(self.get(intruso, self.url_afiliaciones(self.rancho_a)), 404, 'NOT_FOUND')
+        self.assert_error(self.get(intruso, self.url_solicitudes(self.s1)), 404, 'NOT_FOUND')
+        self.assert_error(self.post(intruso, self.url_afiliaciones(self.rancho_a), self.cuerpo_alta(self.s1)),
+                          404, 'NOT_FOUND')
+
+    def test_cuenta_suspendida_recibe_lo_mismo_exista_o_no_el_recurso(self):
+        User.objects.filter(pk=self.admin_s1.pk).update(status='SUSPENDED')
+        self.admin_s1.refresh_from_db()
+        for url in (self.url_solicitudes(self.s1), self.url_solicitudes(self.s2),
+                    self.url_afiliaciones(self.rancho_a), self.url_ranchos(self.s1)):
+            with self.subTest(url=url):
+                # 401 del contrato; con SessionAuthentication DRF lo entrega como 403 hasta API-006.
+                self.assert_error(self.get(self.admin_s1, url), 403, 'PERMISSION_DENIED')
 
 
 # --- Acuses de ADR-005 ------------------------------------------------------------------------

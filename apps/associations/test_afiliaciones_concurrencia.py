@@ -17,6 +17,7 @@ from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.accounts.access_policy import PROFILE_CATALOG
 from apps.accounts.models import User
 from apps.auditing.models import Auditoria
 from apps.ranches.models import Ranch, Vinculo
@@ -27,6 +28,11 @@ from .models import Afiliacion, ArchivoAfiliacion, Association, Solicitud
 
 TERMINOS = '1.0'
 MOTIVO = 'Motivo suficiente para la decisión concurrente'
+
+
+def techo(perfil):
+    """Permisos concedidos en el vínculo: todo el techo del perfil en el catálogo de API-009."""
+    return sorted(p.value for p in PROFILE_CATALOG['1.0'][perfil].max_permissions)
 
 
 def en_paralelo(tareas):
@@ -57,10 +63,11 @@ class ConcurrenciaAfiliacionTests(TransactionTestCase):
         )
         self.asociaciones = [Association.objects.create(name=f'Asociación concurrente {i}') for i in (1, 2)]
         Vinculo.objects.create(user=self.dueno, scope_type='RANCH', ranch=self.rancho, profile='OWNER',
-                               valid_from=desde)
+                               permissions=techo('OWNER'), valid_from=desde)
         for admin, asociacion in zip(self.admins, self.asociaciones):
             Vinculo.objects.create(user=admin, scope_type='ASSOCIATION', association=asociacion,
-                                   profile='ASSOCIATION_ADMIN', valid_from=desde)
+                                   profile='ASSOCIATION_ADMIN', permissions=techo('ASSOCIATION_ADMIN'),
+                                   valid_from=desde)
 
     def post(self, usuario, url, cuerpo):
         cliente = APIClient()
@@ -136,7 +143,7 @@ class ConcurrenciaAfiliacionTests(TransactionTestCase):
     def test_dos_duenos_piden_la_baja_a_la_vez_y_queda_una_sola_solicitud(self):
         codueno = User.objects.create_user(username='qa-conc-codueno', nombre='Codueño concurrente')
         Vinculo.objects.create(user=codueno, scope_type='RANCH', ranch=self.rancho, profile='OWNER',
-                               valid_from=timezone.now() - timedelta(days=30))
+                               permissions=techo('OWNER'), valid_from=timezone.now() - timedelta(days=30))
         afiliacion = self.afiliar()
         respuestas = en_paralelo([self.pedir_baja(self.dueno, afiliacion, afiliacion.version),
                                   self.pedir_baja(codueno, afiliacion, afiliacion.version)])

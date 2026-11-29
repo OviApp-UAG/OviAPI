@@ -1131,10 +1131,11 @@ class Ensayo:
 
 
 PENDIENTES = [
-    ('api013_sesion_producto', 'API-013 con la sesión real del producto y la política de API-009',
-     ['RF-02', 'RF-03', 'API-006', 'API-009'],
-     'Sin inicio de sesión (API-006) ni permisos integrados (API-009): el ensayo autentica las rutas reales de '
-     'afiliación con las cuentas de ensayo (X-Ensayo-Cuenta) y la autorización es la local de API-013.'),
+    ('api013_sesion_producto', 'API-013 con la sesión real del producto',
+     ['RF-02', 'RF-03', 'API-006'],
+     'Sin inicio de sesión (API-006): el ensayo autentica las rutas reales de afiliación con las cuentas de '
+     'ensayo (X-Ensayo-Cuenta). La autorización ya es la política de API-009, con los permisos concedidos en '
+     'los vínculos de la base sintética.'),
     ('api013_tecnico_asignado', 'Revisión de afiliaciones por técnico asignado', ['RF-03', 'API-014'],
      'Las asignaciones de técnicos a ranchos son de API-014; hoy el técnico recibe 403 en estas rutas.'),
     ('api013_ranchos_por_ruta', 'Crear ranchos por POST ranches/ antes de afiliarlos', ['RF-02', 'API-011'],

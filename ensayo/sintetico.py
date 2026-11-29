@@ -6,6 +6,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounts.access_policy import PROFILE_CATALOG
 from apps.associations.services import SECCIONES_INSTITUCIONALES
 from apps.core.models import (
     Afiliacion, Animal, Association, EstanciaAnimal, FolioEstancia, Ranch, Solicitud, Vinculo,
@@ -15,6 +16,11 @@ from . import datos
 
 # Corte de creación de la base común de §11.4.1.
 CREACION_BASE = datetime(2025, 12, 1, 18, 0, tzinfo=dt_timezone.utc)
+
+# API-013: las rutas reales de afiliación deciden con la política de API-009, que exige el
+# permiso concedido en el vínculo. Se concede todo el techo del perfil.
+PERMISOS_DUENA = sorted(p.value for p in PROFILE_CATALOG['1.0']['OWNER'].max_permissions)
+PERMISOS_ADMINISTRADOR = sorted(p.value for p in PROFILE_CATALOG['1.0']['ASSOCIATION_ADMIN'].max_permissions)
 
 
 def cargar_base_sintetica():
@@ -156,7 +162,8 @@ def _cargar_afiliacion(User):
         )
         Vinculo.objects.get_or_create(
             user=cuentas[admin], association=asociacion, status='ACTIVE',
-            defaults={'scope_type': 'ASSOCIATION', 'profile': 'ASSOCIATION_ADMIN', 'valid_from': CREACION_BASE,
+            defaults={'scope_type': 'ASSOCIATION', 'profile': 'ASSOCIATION_ADMIN',
+                      'permissions': PERMISOS_ADMINISTRADOR, 'valid_from': CREACION_BASE,
                       'created_by': cuentas[admin], 'updated_by': cuentas[admin]},
         )
     asociacion_1 = Association.objects.get(pk=datos.ASOCIACION_1)
@@ -174,8 +181,8 @@ def _cargar_afiliacion(User):
         )
         Vinculo.objects.get_or_create(
             user=duena, ranch=ranchos[rancho_id], status='ACTIVE',
-            defaults={'scope_type': 'RANCH', 'profile': 'OWNER', 'valid_from': CREACION_BASE,
-                      'created_by': duena, 'updated_by': duena},
+            defaults={'scope_type': 'RANCH', 'profile': 'OWNER', 'permissions': PERMISOS_DUENA,
+                      'valid_from': CREACION_BASE, 'created_by': duena, 'updated_by': duena},
         )
     ahora = timezone.now()
     vencida_en = ahora - timedelta(hours=1)

@@ -1,6 +1,7 @@
 """Rutas de API-013 bajo /api/v1/ (DOC-002 §1.6.4, tabla de afiliación).
 
-Cada vista: autoriza con ``apps.associations.policy`` (404 fuera de ámbito, 403 sin facultad),
+Cada vista: autoriza con ``apps.associations.policy``, que decide con la política de API-009
+(404 fuera de ámbito, 403 sin facultad),
 valida la entrada con ``apps.associations.serializers`` y llama a ``apps.associations.services``. Las
 respuestas usan el envoltorio de ADR-001; las listas, la paginación estricta de ADR-003; las
 escrituras con resultado durable (aplicado, rechazado o en conflicto) devuelven además
@@ -57,6 +58,9 @@ def _validar_orden(valor):
 
 def traducir(exc):
     """Error de la política o del servicio → excepción de DRF con el código de ADR-002."""
+    if isinstance(exc, P.NoAutenticado):
+        # 401 del contrato; con SessionAuthentication DRF lo entrega como 403 hasta API-006.
+        return exceptions.NotAuthenticated()
     if isinstance(exc, P.NoEncontrado):
         return exceptions.NotFound()
     if isinstance(exc, P.PermisoDenegado):
@@ -182,7 +186,7 @@ class RanchosAsociacionView(VistaAfiliacion):
 
     def get(self, request, association_id):
         ahora = timezone.now()
-        asociacion = P.autorizar_revision(request.user, association_id, ahora)
+        asociacion = P.autorizar_expediente_compartido(request.user, association_id, ahora)
         consulta = A.anotar_estado_afiliacion(
             Afiliacion.objects.filter(association=asociacion).filter(A.q_viva(ahora)).select_related('ranch'), ahora,
         )
@@ -271,7 +275,7 @@ class ArchivoAfiliacionView(VistaAfiliacion):
     http_method_names = ['get', 'options']
 
     def get(self, request, association_id, affiliation_id):
-        asociacion = P.autorizar_revision(request.user, association_id)
+        asociacion = P.autorizar_archivo(request.user, association_id)
         afiliacion = Afiliacion.objects.filter(pk=affiliation_id, association=asociacion).first()
         if afiliacion is None:
             raise P.NoEncontrado()

@@ -872,7 +872,7 @@ regla de edición de nacimientos según el periodo de vínculo. Fuentes: REGLAS 
 «A-03/A-23 — desafiliación y archivo».
 
 Código, en `apps/associations/`: `models.py` (`Afiliacion`, `Solicitud`, `ArchivoAfiliacion`),
-`services.py` (servicios y reglas, sin HTTP), `policy.py` (autorización local), `serializers.py`,
+`services.py` (servicios y reglas, sin HTTP), `policy.py` (autorización sobre la política de API-009), `serializers.py`,
 `views.py`, `urls.py`, `routes.py` (nombres de las rutas) y `settings_checks.py`. El convertidor de
 ruta `uuid4` vive en `apps/core/converters.py`. El comando
 `apps/core/management/commands/vencer_bajas_afiliacion.py` y la migración
@@ -937,8 +937,9 @@ desconocido, repetido o inválido es `400 VALIDATION_ERROR` con el nombre en `de
 
 **Errores.** `400 VALIDATION_ERROR` (campos no enumerados, tipos, motivo, secciones, condiciones
 no aceptadas o distintas de las vigentes, asociación inexistente en `association_id`); `403
-PERMISSION_DENIED` (ámbito visible sin la facultad: trabajador del rancho, técnico o veterinario
-de la asociación, autoaprobación, cuenta suspendida o sin sesión); `404 NOT_FOUND` (rancho,
+PERMISSION_DENIED` (ámbito visible sin la facultad: permiso no concedido en el vínculo o fuera del
+techo de su perfil, trabajador del rancho, técnico o veterinario de la asociación, autoaprobación,
+cuenta suspendida o sin sesión); `404 NOT_FOUND` (rancho,
 asociación, solicitud, afiliación o archivo fuera del ámbito o inexistente, mismo mensaje y
 `details: []`); `409 STATE_CONFLICT` (afiliación activa o en salida, petición pendiente con la
 misma asociación, solicitud ya resuelta, tipo de solicitud equivocado, asociación no activa al
@@ -1067,23 +1068,45 @@ hay condiciones de afiliación publicadas). Sin sesión, `SessionAuthentication`
   `cierre_tramites_por_salida`. Las acciones del dueño van al ámbito del rancho; las de la
   asociación y del sistema, al de la asociación. Las cuentas se registran por `public_id`.
 
-### Autorización local
+### Autorización
 
-Estas rutas aún no usan la política de API-009. `apps/associations/policy.py` tiene una función de decisión por
-acción, deniega por omisión y decide sobre la base en vivo: vínculo `ACTIVE` dentro de
-`valid_from`/`valid_until` y cuenta activa (`is_active` y `status = ACTIVE`). Nunca usa
-`is_staff`/`is_superuser`.
+`apps/associations/policy.py` tiene una función de decisión por acción y todas pasan por la
+política de API-009 (`apps.accounts.access_policy.evaluate_access`): cuenta activa, vínculo
+`ACTIVE` dentro de `valid_from`/`valid_until`, perfil existente en el catálogo versionado y permiso
+presente a la vez en el techo del perfil y en `Vinculo.permissions`. La concesión es obligatoria:
+un vínculo `OWNER` o `ASSOCIATION_ADMIN` sin el permiso concedido recibe 403. Deniega por omisión
+y nunca usa `is_staff`/`is_superuser`.
 
-- **Dueño** = vínculo `RANCH` con perfil `OWNER` vigente. `Ranch.official_owner` sin vínculo
-  vigente no basta.
-- **Administrador** = vínculo `ASSOCIATION` con perfil `ASSOCIATION_ADMIN` vigente (códigos de
-  DOC-002 §1.6.2; la política de API-009 usa otros nombres, ver «Límites»).
-- **Técnico** (`EVALUATOR`) y veterinario de asociación: 403 en estas rutas. El contrato habla de
-  «técnico asignado», pero las asignaciones son de API-014; `tecnico_asignado` es el punto de
-  extensión.
-- Quien es trabajador (u otro perfil no dueño) del rancho y a la vez administrador de una
-  asociación con trámite o vínculo en curso con él ve en `GET ranches/{id}/affiliations/` solo las
-  afiliaciones con esa asociación (el alcance de su vínculo institucional, no el del dueño).
+| Ruta | Ámbito evaluado | Permiso | Regla propia de afiliación |
+|---|---|---|---|
+| `POST ranches/{id}/affiliations/` | Rancho | `affiliation.request` | Vínculo directo de perfil `OWNER` en el rancho |
+| `POST ranches/{id}/affiliations/{id}/withdraw/` | Rancho | `affiliation.request_withdrawal` | Vínculo directo de perfil `OWNER` en el rancho |
+| `GET ranches/{id}/affiliations/` (dueño) | Rancho | `ranch.read` | Vínculo directo de perfil `OWNER`; ve todo el historial |
+| `GET ranches/{id}/affiliations/` (asociación) | Asociación | `affiliation.resolve` | Solo con trámite o vínculo en curso con el rancho, y solo sus afiliaciones |
+| `GET associations/{id}/affiliation-requests/` | Asociación | `affiliation.resolve` | — |
+| `POST …/resolve/` y `…/confirm-withdrawal/` | Asociación | `affiliation.resolve` | No resuelve quien pidió el trámite ni un dueño vigente del rancho |
+| `GET associations/{id}/ranches/` | Asociación | `affiliation.read_shared` | — |
+| `GET associations/{id}/archives/{id}/` | Asociación | `affiliation.read_frozen_archive` | Solo afiliaciones terminadas de esa asociación |
+
+- **Dueño.** `Ranch.official_owner` sin vínculo vigente no basta. Un administrador institucional
+  no pide el alta ni la baja por el rancho aunque su perfil tenga `affiliation.request` en el
+  catálogo: sin vínculo directo en el rancho estas rutas responden 404.
+- **«Cualquier dueño» (REGLAS 2.4).** No hace falta el dueño oficial ni el acuerdo de todos: basta
+  un dueño. Pero API-009 hace obligatoria la concesión, así que un codueño al que no se concedió
+  `affiliation.request_withdrawal` recibe 403 al pedir la baja. API-011 concede al dueño oficial
+  todo el techo de `OWNER`, de modo que siempre queda al menos un dueño que puede pedirla.
+- **Técnico evaluador y veterinario institucional** (`EVALUATOR_TECH`, `ASSOCIATION_VET`): su perfil
+  exige acreditación profesional y nadie la verifica todavía, así que reciben 403 aunque tengan
+  `affiliation.read_shared` concedido. El contrato habla de «técnico asignado»; las asignaciones
+  son de API-014.
+- **Perfil fuera del catálogo**: 403. El catálogo de API-009 usa `EVALUATOR_TECH`, `PRIVATE_VET` y
+  `ASSOCIATION_VET`; los códigos de DOC-002 §1.6.2 (`EVALUATOR`, `PRIVATE_VETERINARIAN`,
+  `ASSOCIATION_VETERINARIAN`) no existen en él (ver «Límites»).
+- Quien es trabajador (u otro perfil no dueño) del rancho y a la vez revisor de una asociación con
+  trámite o vínculo en curso con él ve en `GET ranches/{id}/affiliations/` solo las afiliaciones
+  con esa asociación (el alcance de su vínculo institucional, no el del dueño).
+- **Cuenta suspendida o inactiva**: se rechaza antes de mirar ningún recurso, con la misma
+  respuesta exista o no. Es el 401 del contrato, que hoy se entrega como 403 (ver «Sin API-006»).
 - Recurso de otro ámbito → 404 genérico; ámbito visible sin la facultad → 403.
 
 ### Configuración nueva
@@ -1149,11 +1172,15 @@ ya tratan la baja como terminada.
   `materializar_vencimientos_del_rancho` ni registran `before`/versiones al editar el rancho, y sus
   lecturas tratan `WITHDRAWAL_PENDING` como vigente sin mirar el plazo (ver «Instantánea
   materializada tarde»).
-- **Autorización local**: la política de API-009 (`apps/accounts/access_policy.py`, con permisos
-  `affiliation.*`) ya está en la rama base, pero estas rutas aún no la usan. Al conectarla se
-  reemplazan las funciones de `apps/associations/policy.py`. API-009 usa los códigos
-  `EVALUATOR_TECH`, `PRIVATE_VET` y `ASSOCIATION_VET`; aquí se usan los de DOC-002 (`EVALUATOR`,
-  `PRIVATE_VETERINARIAN`, `ASSOCIATION_VETERINARIAN`), y hay que alinearlos al conectar.
+- **Códigos de perfil**: la autorización usa el catálogo de API-009, cuyos códigos
+  (`EVALUATOR_TECH`, `PRIVATE_VET`, `ASSOCIATION_VET`) difieren de los de DOC-002 §1.6.2
+  (`EVALUATOR`, `PRIVATE_VETERINARIAN`, `ASSOCIATION_VETERINARIAN`). Hay que alinear el contrato o
+  el catálogo; mientras tanto un vínculo con un código de DOC-002 recibe 403.
+- **Expediente congelado por asociación**: `S/archives/` evalúa `affiliation.read_frozen_archive`
+  en el ámbito de la asociación y la vista limita el archivo a esa asociación. No usa la variante
+  por rancho, fecha del hecho y sección de API-009, pensada para consultar hechos sueltos.
+- **Sin acreditación profesional**: no existe quien verifique la de técnicos y veterinarios
+  institucionales, así que la política les deniega estas rutas.
 - **Sin API-006** no hay sesión real: sin credenciales se responde 403 (no 401).
 - **`Operacion.device_id` nulo: desviación de MODELO_DE_DATOS** (tabla de `Operacion`, donde
   `device_id` es requerido). Las escrituras en línea de afiliación no tienen dispositivo hasta
@@ -1170,7 +1197,7 @@ ya tratan la baja como terminada.
   vez esas operaciones); conservan `device_id` nulo y su resultado en línea, que `0004` admite.
   Revertir elimina las tablas `Solicitud` y `ArchivoAfiliacion` y sus datos, como cualquier
   reversión de esquema.
-- **Técnicos** sin asignaciones hasta API-014: no resuelven ni consultan.
+- **Técnicos** sin acreditación verificable ni asignaciones (API-014): no resuelven ni consultan.
 - **Calendario de días inhábiles por definir**: la lista configurable está vacía por omisión.
 - **Plazo de conservación del archivo** pendiente de DOC-007 (REGLAS 7.1): no se borra nada ni hay
   vencimiento del archivo.
