@@ -586,7 +586,7 @@ def evaluate_access(
         else:
             lower, upper = offline_interval
 
-        review = uncertainty > timedelta(minutes=5)
+        review = uncertainty > timedelta(minutes=5) or offline_interval is None
         if valid_from is not None and upper is not None:
             if upper < valid_from:
                 return _decision(False, 403, "PERMISSION_DENIED", "offline_before_valid_from", effective, vinculo.access_revision)
@@ -604,10 +604,8 @@ def evaluate_access(
             reason = "offline_requires_review" if review else "offline_delivery_allowed"
             return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
 
-        if valid_until is None:
-            reason = "offline_requires_review" if review else "offline_delivery_allowed"
-            return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
-
+        reason = "offline_requires_review" if review else "offline_delivery_allowed"
+        return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
 
     return _decision(True, 200, None, "allowed", effective, vinculo.access_revision)
 

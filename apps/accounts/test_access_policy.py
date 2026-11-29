@@ -584,6 +584,32 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertTrue(decision.requires_review)
         self.assertEqual(decision.reason, "offline_requires_review")
 
+    def test_offline_missing_time_requires_review_with_valid_until(self):
+        link = self.ranch_link(
+            self.worker,
+            self.ranch_a,
+            permissions=[PermissionCode.RANCH_READ],
+            valid_until=self.now + timedelta(days=1),
+        )
+        offline = OfflineCaptureContext(
+            captured_at=None,
+            estimated_server_time=None,
+            clock_uncertainty=timedelta(0),
+            access_revision=link.access_revision,
+        )
+
+        decision = evaluate_access(
+            self.worker,
+            Scope(ScopeKind.RANCH, self.ranch_a.id),
+            PermissionCode.RANCH_READ,
+            offline_capture=offline,
+            now=self.now,
+        )
+
+        self.assertTrue(decision.allowed)
+        self.assertTrue(decision.requires_review)
+        self.assertEqual(decision.reason, "offline_requires_review")
+
     def test_grant_resolves_destination_profile_from_locked_row(self):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
@@ -650,6 +676,8 @@ class AccessPolicyIntegrationTests(TestCase):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=True)
         original_permissions = list(target.permissions)
         lock_acquired = False
@@ -725,7 +753,11 @@ class AccessPolicyIntegrationTests(TestCase):
                     self.owner,
                     self.ranch_a,
                     profile="OWNER",
-                    permissions=[PermissionCode.VINCULO_MANAGE_WORKERS],
+                    permissions=[
+                        PermissionCode.VINCULO_MANAGE_WORKERS,
+                        PermissionCode.RANCH_READ,
+                        PermissionCode.ANIMAL_CAPTURE,
+                    ],
                     principal=True,
                     valid_from=valid_from,
                     valid_until=valid_until,
@@ -740,7 +772,19 @@ class AccessPolicyIntegrationTests(TestCase):
 
         valid_delegate = self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=True)
+        granted = self.grant_at_test_time(
+            self.owner,
+            target,
+            [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
+        )
+        self.assertCountEqual(
+            granted.permissions,
+            [PermissionCode.RANCH_READ.value, PermissionCode.ANIMAL_CAPTURE.value],
+        )
+
         self.owner.is_active = False
         self.owner.save(update_fields=["is_active"])
         with self.assertRaises(PermissionError):
