@@ -174,9 +174,14 @@ class OperationsView(APIView):
             client_reference = context.get("server_reference_at")
             if client_reference is None or abs(client_reference - reference) > timedelta(minutes=5):
                 temporal_review = True
-            estimated = reference + timedelta(milliseconds=monotonic)
-            discrepancy = abs(declared - estimated)
-            lower_bound, upper_bound = estimated - discrepancy, estimated + discrepancy
+            try:
+                estimated = reference + timedelta(milliseconds=monotonic)
+                discrepancy = abs(declared - estimated)
+                lower_bound, upper_bound = estimated - discrepancy, estimated + discrepancy
+            except OverflowError:
+                raise serializers.ValidationError({
+                    "declared_at": ["Fecha de captura fuera de rango válido."]
+                }) from None
             cutoff = min(value for value in (auth.expires_at, auth.revoked_at) if value is not None)
             if lower_bound > cutoff:
                 raise PermissionDenied("La captura ocurrió después del corte de autorización.")
@@ -206,6 +211,17 @@ class OperationsView(APIView):
             review_data = {"kind": kind, "ranch_id": str(ranch_id),
                 "resource_id": str(data["resource_id"]) if data.get("resource_id") else None,
                 "fecha_efectiva": data["fecha_efectiva"].isoformat(), "payload": data["payload"]}
+            review_reasons = []
+            if discrepancy > timedelta(minutes=5):
+                review_reasons.append("clock_discrepancy")
+            if not boot_id or context.get("time_confidence") != "CONTRASTABLE":
+                review_reasons.append("time_continuity_uncertain")
+            if access.requires_review:
+                review_reasons.append("access_cutoff_uncertain")
+            if access.access_revision != auth.access_revision:
+                review_reasons.append("access_revision_changed")
+            if now > auth.expires_at or auth.revoked_at is not None:
+                review_reasons.append("authorization_cutoff")
             receipt = {"operation_id": str(data["operation_id"]), "status": status_code,
                 "received_at": timezone.now().isoformat(), "resource_id": None, "resource_version": None,
                 "requires_review": temporal_review, "review_data": review_data}
@@ -215,13 +231,22 @@ class OperationsView(APIView):
                     op = Operacion.objects.create(operation_id=data["operation_id"], author=request.user,
                         device_id=request.auth.device_id, ranch_id=ranch_id, kind=kind,
                         normalized_fingerprint=fingerprint, status=status_code, received_at=timezone.now(),
-                        base_version=data.get("base_version"), offline_authorization=auth,
+                        base_version=data.get("base_version"), resource_id=data.get("resource_id"),
+                        offline_authorization=auth,
                         declared_client_at=declared, server_reference_at=reference,
                         monotonic_elapsed_ms=context.get("monotonic_elapsed_ms"), boot_context_id=context.get("boot_context_id"),
                         time_confidence=context.get("time_confidence"), response_data=receipt)
                     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion="CREATE",
-                        actor=request.user, operacion=op, despues={"status": status_code,
-                        "operation_id": str(op.operation_id), "review_data": review_data}, version_despues=1)
+                        actor=request.user, operacion=op, despues={
+                            "operation_id": str(op.operation_id),
+                            "authorization_id": str(auth.pk),
+                            "kind": kind,
+                            "ranch_id": str(ranch_id),
+                            "resource_id": review_data["resource_id"],
+                            "fecha_efectiva": review_data["fecha_efectiva"],
+                            "status": status_code,
+                            "review_reasons": review_reasons,
+                        }, version_despues=1)
             except IntegrityError:
                 existing = Operacion.objects.filter(author=request.user, operation_id=data["operation_id"]).first()
                 if existing is None:
@@ -239,7 +264,8 @@ class OperationReceiptView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request, operation_id):
-        op = Operacion.objects.filter(author=request.user, operation_id=operation_id).first()
+        op = Operacion.objects.filter(author=request.user, operation_id=operation_id,
+            offline_authorization__isnull=False).first()
         if op is None:
             raise Http404
         return Response({"success": True, "data": op.response_data, "meta": {"receipt": op.response_data}})

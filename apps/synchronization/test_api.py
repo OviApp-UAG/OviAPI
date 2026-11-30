@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from uuid import uuid4
 from unittest.mock import patch
 
@@ -15,6 +15,7 @@ from apps.accounts.session_adapters import acting_session_for_sensitive_policy
 from apps.auditing.models import Auditoria
 from apps.core.models import Ranch, Vinculo
 from .models import AutorizacionOffline, Operacion
+from .services import fingerprint_payload
 
 
 @override_settings(ALLOWED_HOSTS=["testserver"])
@@ -102,12 +103,19 @@ class OfflineSyncApiTests(APITestCase):
     def test_operation_receipt_is_durable_idempotent_audited_and_private(self):
         auth = self.issue_authorization()
         data = self.payload(auth)
+        data["resource_id"] = str(uuid4())
         response = self.client.post("/api/v1/sync/operations/", data, format="json")
         self.assertEqual(response.status_code, 202, response.data)
         self.assertEqual(response.data["data"]["status"], "UNDER_REVIEW")
         operation_id = data["operation_id"]
         self.assertEqual(Operacion.objects.filter(author=self.user, operation_id=operation_id).count(), 1)
         self.assertEqual(Auditoria.objects.filter(actor=self.user, resource_id=Operacion.objects.get(operation_id=operation_id).pk).count(), 1)
+        audit = Auditoria.objects.get(actor=self.user, resource_id=Operacion.objects.get(operation_id=operation_id).pk)
+        self.assertNotIn("motivo", str(audit.changes))
+        self.assertNotIn(data["payload"]["motivo"], str(audit.changes))
+        for allowed in ("operation_id", "authorization_id", "kind", "ranch_id", "resource_id",
+                        "fecha_efectiva", "status", "review_reasons"):
+            self.assertIn(allowed, str(audit.changes))
         retry = self.client.post("/api/v1/sync/operations/", data, format="json")
         self.assertEqual(retry.status_code, 200)
         self.assertEqual(retry.data["data"], response.data["data"])
@@ -207,3 +215,22 @@ class OfflineSyncApiTests(APITestCase):
         denied_auth.save(update_fields=["effective_permissions"])
         denied_data = self.payload(denied_auth)
         self.assertEqual(self.client.post("/api/v1/sync/operations/", denied_data, format="json").status_code, 403)
+
+    def test_datetime_extremes_return_field_validation_error(self):
+        auth = self.issue_authorization()
+        for extreme in (datetime.max.replace(tzinfo=dt_timezone.utc), datetime.min.replace(tzinfo=dt_timezone.utc)):
+            with self.subTest(extreme=extreme):
+                data = self.payload(auth)
+                data["capture_context"]["declared_at"] = extreme.isoformat()
+                response = self.client.post("/api/v1/sync/operations/", data, format="json")
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn("declared_at", str(response.data))
+
+    def test_sync_receipt_hides_online_operation_without_offline_authorization(self):
+        operation_id = uuid4()
+        online = Operacion.objects.create(author=self.user, operation_id=operation_id, device_id=None,
+            ranch=self.ranch, kind="ONLINE_TEST", normalized_fingerprint=fingerprint_payload({"online": True}),
+            status="CONFIRMED", received_at=timezone.now(), response_data={"status": "CONFIRMED"})
+        response = self.client.get(f"/api/v1/sync/operations/{operation_id}/")
+        self.assertEqual(response.status_code, 404)
+        self.assertIsNone(online.offline_authorization_id)
