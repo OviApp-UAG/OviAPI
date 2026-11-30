@@ -843,6 +843,50 @@ class ImagenesTests(SimpleTestCase):
     def test_png_conserva_transparencia(self):
         salida = Image.open(BytesIO(procesar_imagen(png(color=(10, 20, 30, 0))).data))
         self.assertEqual((salida.mode, salida.getpixel((0, 0))), ('RGBA', (10, 20, 30, 0)))
+        paleta = Image.new('P', (8, 8))
+        paleta.putpalette([0, 0, 0, 255, 0, 0] + [0] * 762)
+        paleta.putpixel((1, 1), 1)
+        entrada = BytesIO()
+        paleta.save(entrada, 'PNG', transparency=0)
+        salida = Image.open(BytesIO(procesar_imagen(entrada.getvalue()).data))
+        self.assertEqual((salida.mode, salida.info.get('transparency'), salida.getpixel((1, 1))), ('P', 0, 1))
+
+    def test_modos_y_variantes_poco_comunes_se_reescriben(self):
+        def guardar(imagen, formato, **opciones):
+            salida = BytesIO()
+            imagen.save(salida, formato, **opciones)
+            return salida.getvalue()
+
+        cuadros = [Image.new('RGB', (16, 16), color) for color in ((250, 0, 0), (0, 250, 0))]
+        casos = {
+            'jpeg cmyk': (guardar(Image.new('CMYK', (40, 30), (10, 200, 30, 0)), 'JPEG', quality=80), 'JPEG', 'CMYK'),
+            'jpeg gris': (guardar(Image.new('L', (40, 30), 128), 'JPEG', quality=70), 'JPEG', 'L'),
+            'png 16 bits': (guardar(Image.new('I;16', (20, 20), 40000), 'PNG'), 'PNG', 'I;16'),
+            'webp con alfa': (guardar(Image.new('RGBA', (30, 30), (10, 20, 30, 80)), 'WEBP', quality=80), 'WEBP', 'RGBA'),
+            'webp animado': (guardar(cuadros[0], 'WEBP', save_all=True, append_images=cuadros[1:], duration=100), 'WEBP', 'RGB'),
+            'jpeg de varias tomas': (guardar(cuadros[0], 'MPO', save_all=True, append_images=cuadros[1:]), 'JPEG', 'RGB'),
+        }
+        for nombre, (contenido, formato, modo) in casos.items():
+            with self.subTest(nombre):
+                salida = Image.open(BytesIO(procesar_imagen(contenido).data))
+                salida.load()
+                # Queda solo la imagen principal, en su mismo formato y modo.
+                self.assertEqual((salida.format, salida.mode, getattr(salida, 'n_frames', 1)), (formato, modo, 1))
+
+    def test_tablas_que_el_codificador_rechaza_no_dejan_la_carga_sin_salida(self):
+        from . import images
+        original = jpeg(size=(48, 32))
+        guardar_real = Image.Image.save
+
+        def guardar(self, fp, format=None, **opciones):
+            if 'qtables' in opciones:
+                raise ValueError('tablas de cuantización no admitidas')
+            return guardar_real(self, fp, format, **opciones)
+
+        with patch.object(Image.Image, 'save', guardar):
+            procesada = images.procesar_imagen(original)
+        self.assertEqual(Image.open(BytesIO(procesada.data)).format, 'JPEG')
+        self.assertEqual(procesada.sha256, huella(procesada.data))
 
     def test_rechazos(self):
         self.assertIsNone(detectar_formato(b'GIF89a'))
@@ -893,7 +937,8 @@ class ConfiguracionTests(SimpleTestCase):
         for bucket, region in [('', 'us-east-1'), ('evidencias-qa', '')]:
             with self.subTest(bucket=bucket, region=region), override_settings(
                     EVIDENCE_STORAGE_BACKEND='apps.storage.backends.AlmacenS3', EVIDENCE_S3_BUCKET=bucket,
-                    EVIDENCE_S3_REGION=region), self.assertRaises(AlmacenNoDisponible):
+                    EVIDENCE_S3_REGION=region), self.assertLogs('apps.storage.backends', level='ERROR'), \
+                    self.assertRaises(AlmacenNoDisponible):
                 almacen()
 
     @override_settings(EVIDENCE_STORAGE_BACKEND='apps.storage.no_existe.Almacen')

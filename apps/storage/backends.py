@@ -92,9 +92,11 @@ class AlmacenS3(AlmacenEvidencias):
     def __init__(self, client=None, bucket=None):
         self.bucket = bucket or settings.EVIDENCE_S3_BUCKET
         if not self.bucket:
+            logger.error('Evidencias: AlmacenS3 sin EVIDENCE_S3_BUCKET; las rutas de archivos responden 503.')
             raise AlmacenNoDisponible('falta EVIDENCE_S3_BUCKET')
         if client is None and not settings.EVIDENCE_S3_REGION:
             # Sin región, la firma SigV4 se haría para otra región y el enlace no serviría.
+            logger.error('Evidencias: AlmacenS3 sin EVIDENCE_S3_REGION; las rutas de archivos responden 503.')
             raise AlmacenNoDisponible('falta EVIDENCE_S3_REGION')
         self.client = client or _cliente_s3(
             settings.EVIDENCE_S3_REGION, settings.EVIDENCE_S3_ENDPOINT_URL,

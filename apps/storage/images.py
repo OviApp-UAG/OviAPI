@@ -106,7 +106,15 @@ def _escribir(formato, limpia, opciones):
     if formato == 'JPEG':
         if limpia.mode not in ('L', 'RGB', 'CMYK'):
             limpia = limpia.convert('RGB')
-        limpia.save(salida, 'JPEG', optimize=True, exif=b'', icc_profile=perfil, **opciones)
+        try:
+            limpia.save(salida, 'JPEG', optimize=True, exif=b'', icc_profile=perfil, **opciones)
+        except (OSError, ValueError, TypeError):
+            if 'qtables' not in opciones:
+                raise
+            # Tablas que el codificador no acepta: un fallo que se repetiría en cada reintento.
+            # Se reescribe con calidad fija en lugar de dejar la carga sin salida.
+            salida = BytesIO()
+            limpia.save(salida, 'JPEG', optimize=True, exif=b'', icc_profile=perfil, quality=90)
     elif formato == 'PNG':
         limpia.save(salida, 'PNG', icc_profile=perfil)
     else:

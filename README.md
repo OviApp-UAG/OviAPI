@@ -926,7 +926,8 @@ es de otro rancho: ADR-006 pide ese código para «otra huella con el mismo iden
 
 Después la imagen se **reescribe** en su mismo formato: se aplica la orientación EXIF a los
 píxeles y se guarda sin EXIF, GPS, XMP ni textos; solo se conservan el perfil de color y la
-transparencia. Un JPEG se reescribe con sus mismas tablas de cuantización, para no inflarlo.
+transparencia. Un JPEG se reescribe con sus mismas tablas de cuantización, para no inflarlo
+(si el codificador no las acepta, con calidad 90).
 De un JPEG de varias tomas o una imagen animada se conserva la imagen principal. Por eso hay
 dos huellas: `input_sha256` (lo recibido) y `stored_sha256` (lo guardado, que es la `sha256`
 de las respuestas). El límite de 5 MB se aplica a los bytes recibidos; el objeto reescrito
