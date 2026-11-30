@@ -1117,8 +1117,10 @@ y nunca usa `is_staff`/`is_superuser`.
   `affiliation.request_withdrawal` recibe 403 al pedir la baja. API-011 concede al dueño oficial
   todo el techo de `OWNER`, de modo que siempre queda al menos un dueño que puede pedirla.
 - **Técnico evaluador y veterinario institucional** (`EVALUATOR_TECH`, `ASSOCIATION_VET`): su perfil
-  exige acreditación profesional y nadie la verifica todavía, así que reciben 403 aunque tengan
-  `affiliation.read_shared` concedido. El contrato habla de «técnico asignado»; las asignaciones
+  exige acreditación profesional y esta política no entrega a `evaluate_access` un lector de
+  acreditaciones (el de API-009, `apps/accounts/credentials.py`, las verifica por rancho y estas
+  rutas son de la asociación), así que reciben 403 aunque tengan `affiliation.read_shared`
+  concedido. El contrato habla de «técnico asignado»; las asignaciones
   son de API-014.
 - **Perfil fuera del catálogo**: 403. El catálogo de API-009 usa `EVALUATOR_TECH`, `PRIVATE_VET` y
   `ASSOCIATION_VET`; los códigos de DOC-002 §1.6.2 (`EVALUATOR`, `PRIVATE_VETERINARIAN`,
@@ -1180,7 +1182,7 @@ ya tratan la baja como terminada.
   disponible» sin bitácora, rancho renombrado o reubicado, materialización a tiempo), la
   restricción `operation_device_or_online_result` (sin dispositivo ni resultado en línea falla en
   la base), el resultado en línea que guarda cada operación aplicada o rechazada y la reversión de
-  `0005` con operaciones de afiliación ya guardadas.
+  `0013` con operaciones de afiliación ya guardadas.
 - `apps/associations/test_afiliaciones_concurrencia.py` (`TransactionTestCase`, hilos reales sobre PostgreSQL):
   dos aprobaciones simultáneas de afiliaciones del mismo rancho en dos asociaciones (tres rondas),
   la misma aprobación y la misma alta enviadas dos veces a la vez, confirmaciones de baja simultáneas con dos
@@ -1195,12 +1197,21 @@ ya tratan la baja como terminada.
 
 ### Límites de esta entrega
 
-- **Sin conectar todavía con API-011** (ranchos y codueños, ya en la rama base). Las pruebas y el
+- **Sin conectar todavía con API-011** (ranchos y codueños, ya en `testing`). Las pruebas y el
   ensayo de afiliación siguen creando ranchos, asociaciones y vínculos por ORM, y el ensayo prepara
   también por ORM las bajas con plazo vencido. Las escrituras de rancho de API-011 aún no llaman a
-  `materializar_vencimientos_del_rancho` ni registran `before`/versiones al editar el rancho, y sus
-  lecturas tratan `WITHDRAWAL_PENDING` como vigente sin mirar el plazo (ver «Instantánea
-  materializada tarde»).
+  `materializar_vencimientos_del_rancho` ni registran `before`/versiones al editar el rancho (ver
+  «Instantánea materializada tarde»).
+- **Una baja vencida y aún no registrada sigue contando como vigente fuera de estas rutas.** Solo
+  `apps/associations` calcula el estado efectivo con `withdrawal_due_at`. La política de API-009
+  (`apps/accounts/access_policy.py`), los ranchos de API-011 (`apps/ranches/services.py`) y los
+  animales y partos de API-012 (`apps/animals/parentage.py`, `apps/animals/views.py`,
+  `apps/animals/registration.py`, `apps/reproduction/births.py`) leen `status` en
+  `ACTIVE`/`WITHDRAWAL_PENDING` sin mirar el plazo. Entre el vencimiento y su registro, quien
+  tiene acceso institucional lo conserva, `GET ranches/` muestra `WITHDRAWAL_PENDING` mientras
+  `GET R/affiliations/` muestra `ENDED`, y los partos nuevos siguen yendo a revisión
+  institucional. Por eso **el comando `vencer_bajas_afiliacion` tiene que estar programado**
+  (ver «Comando de vencimiento»); el ajuste de esos módulos queda por acordar con sus autores.
 - **Códigos de perfil**: la autorización usa el catálogo de API-009, cuyos códigos
   (`EVALUATOR_TECH`, `PRIVATE_VET`, `ASSOCIATION_VET`) difieren de los de DOC-002 §1.6.2
   (`EVALUATOR`, `PRIVATE_VETERINARIAN`, `ASSOCIATION_VETERINARIAN`). Hay que alinear el contrato o
@@ -1208,13 +1219,15 @@ ya tratan la baja como terminada.
 - **Expediente congelado por asociación**: `S/archives/` evalúa `affiliation.read_frozen_archive`
   en el ámbito de la asociación y la vista limita el archivo a esa asociación. No usa la variante
   por rancho, fecha del hecho y sección de API-009, pensada para consultar hechos sueltos.
-- **Sin acreditación profesional**: no existe quien verifique la de técnicos y veterinarios
-  institucionales, así que la política les deniega estas rutas.
+- **Sin acreditación profesional en estas rutas**: API-009 ya verifica acreditaciones, pero por
+  rancho; para las rutas de la asociación no hay lector, así que la política deniega a técnicos y
+  veterinarios institucionales.
 - **Con API-006** (ya en `testing`) sin credenciales se responde el 401 del contrato. Las pruebas
   de afiliación siguen autenticando con `force_authenticate`, no con la sesión JWT real.
 - **`Operacion.device_id` nulo: desviación de MODELO_DE_DATOS** (tabla de `Operacion`, donde
-  `device_id` es requerido). Las escrituras en línea de afiliación no tienen dispositivo hasta
-  API-006/API-028, así que lo guardan nulo, igual que las de API-011. Se usa el mismo mecanismo que
+  `device_id` es requerido). Las escrituras en línea de afiliación no reciben dispositivo (no usan
+  el `device_id` de la sesión de API-006 ni la sincronización de API-028), así que lo guardan
+  nulo, igual que las de API-011. Se usa el mismo mecanismo que
   esa entrega dejó en `core.0004_ranch_owner_lifecycle`: la restricción
   `operation_device_or_online_result` exige `device_id` o un resultado en línea en `response_data`.
   Las operaciones de afiliación guardan ahí qué produjeron (`request_id` y `affiliation_id`) o el
@@ -1222,7 +1235,7 @@ ya tratan la baja como terminada.
   respuesta, porque una repetición responde con el recurso actual y el acuse de esa entrega. Hay
   que pedir el ajuste documental del modelo (dispositivo anulable para escrituras en línea, o un
   dispositivo «en línea» de API-006).
-- **Reversión de `0005` con datos**: las operaciones de afiliación no se borran ni se alteran (la
+- **Reversión de `0013` con datos**: las operaciones de afiliación no se borran ni se alteran (la
   bitácora las referencia con llave protegida y es inmutable, y borrarlas permitiría aplicar otra
   vez esas operaciones); conservan `device_id` nulo y su resultado en línea, que `0004` admite.
   Revertir elimina las tablas `Solicitud` y `ArchivoAfiliacion` y sus datos, como cualquier
@@ -1231,9 +1244,23 @@ ya tratan la baja como terminada.
 - **Calendario de días inhábiles por definir**: la lista configurable está vacía por omisión.
 - **Plazo de conservación del archivo** pendiente de DOC-007 (REGLAS 7.1): no se borra nada ni hay
   vencimiento del archivo.
-- **Regla de nacimientos**: su uso desde las rutas de corrección es de API-025/026; las
-  correcciones institucionales y sus trámites aún no existen, así que al salir solo se cierran los
-  trámites de esta entrega (altas pendientes con esa asociación).
+- **Regla de nacimientos: hay dos y no coinciden.** `services.regla_edicion_nacimiento` (esta
+  entrega) decide por la fecha de registro del parto frente a `active_from` y respeta el plazo de
+  la baja, pero ninguna ruta la llama todavía. API-012 ya aplica la suya: `apps/animals/parentage.py`
+  y `apps/animals/views.py` protegen la filiación cuando `active_from` es anterior o igual a la
+  fecha de nacimiento (fecha del hecho, sin mirar el plazo), y `apps/reproduction/births.py` manda
+  a revisión institucional los partos de un rancho afiliado. Un parto ocurrido antes de la
+  afiliación y registrado durante ella se puede editar directamente según API-012 y exige
+  corrección institucional según esta regla. Falta decidir una sola (API-025/026).
+- **Trámites de API-012 que no se cierran al salir.** Al terminar la afiliación solo se cierran
+  los trámites de esta entrega (altas pendientes con esa asociación). Las solicitudes de cambio de
+  filiación pendientes (`ParentageChangeRequest`) y los partos en revisión institucional
+  (`BirthReview`) quedan como estaban, aunque REGLAS 2.4 pide cerrar o remitir expresamente los
+  trámites pendientes. Cerrarlos toca modelos de API-012 y queda por acordar.
+- **Identidad del expediente derivada**: el `id` del expediente congelado tiene forma de UUID v4
+  pero se deriva de la afiliación con SHA-256 (`services.identidad_del_archivo`), no se genera al
+  azar como pide ADR-008 para los identificadores nuevos. Es lo que permite que `S/archives/`
+  muestre, antes de registrar el término, la misma identidad que tendrá el registro definitivo.
 - **Notificación** al responsable institucional (REGLAS 2.4) no implementada: no hay canal de
   avisos. La baja aparece en `S/affiliation-requests/` como `PENDING`.
 - **Condiciones de afiliación**: no existe su texto ni su catálogo; hay una sola versión vigente
@@ -1242,12 +1269,15 @@ ya tratan la baja como terminada.
   `Solicitud` (subconjunto compatible de «Solicitud y Resolucion»); `resolution_id` de la bitácora
   apunta a la solicitud. Una tabla de resoluciones propia, si hace falta, llegará con API-025/026.
 - **Instantánea materializada tarde**: los valores al corte se reconstruyen solo con la bitácora
-  (ver «Expediente congelado»). Hoy ningún servicio modifica animales, estancias, folios ni partos
-  después de crearlos. API-011 sí edita el rancho, sin materializar antes y sin `before`/versiones
-  en la bitácora: si un rancho se edita después de un plazo vencido y antes de que el término se
-  materialice, los campos editados de su identificación quedan «no disponible» en el expediente,
-  nunca con el valor nuevo. Los servicios que modifiquen datos del rancho deben materializar antes
-  y auditar sus cambios.
+  (ver «Expediente congelado»). Los módulos de `testing` ya modifican esos datos sin materializar
+  antes: API-011 edita el rancho sin `before`/versiones en la bitácora, y API-012 cierra estancias
+  en las salidas (`apps/health/services.py`), cambia corrales en los destetes
+  (`apps/animals/weaning.py`) y actualiza animales (`apps/animals/views.py`,
+  `apps/animals/parentage.py`). Si algo de eso ocurre después de un plazo vencido y antes de que
+  el término se materialice, los campos sin cadena de bitácora quedan «no disponible» en el
+  expediente, nunca con el valor nuevo: no se filtra información posterior al corte, pero el
+  expediente de una baja registrada tarde puede salir incompleto. Los servicios que modifiquen
+  datos del rancho deben materializar antes y auditar sus cambios.
 - Una baja que surte efecto por plazo queda como solicitud `APPROVED` con `decision: APPROVE` y sin
   revisor (`resolved_by_rule = vencimiento_baja_afiliacion`): DOC-002 no tiene un estado propio
   para «surtió efecto por plazo».

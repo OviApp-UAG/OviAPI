@@ -944,16 +944,17 @@ class AutenticacionEnsayoAfiliacionTests(APIAssertions, TestCase):
     """La clase que settings_ensayo agrega solo actúa en las rutas de afiliación de API-013."""
 
     def setUp(self):
-        from rest_framework.authentication import SessionAuthentication
-
+        from apps.accounts.authentication import OviJWTAuthentication
         from apps.associations.views import VistaAfiliacion
 
         from .autenticacion import AutenticacionEnsayoAfiliacion
         from .sintetico import cargar_base_sintetica
 
         cargar_base_sintetica()
+        # Como en settings_ensayo: el autenticador JWT del producto va primero y la clase de
+        # ensayo al final, así que una cuenta no admitida recibe el 401 del contrato.
         parche = mock.patch.object(VistaAfiliacion, 'authentication_classes',
-                                   [SessionAuthentication, AutenticacionEnsayoAfiliacion])
+                                   [OviJWTAuthentication, AutenticacionEnsayoAfiliacion])
         parche.start()
         self.addCleanup(parche.stop)
         self.ruta = f'/api/v1/associations/{D.ASOCIACION_1}/affiliation-requests/'
@@ -968,9 +969,9 @@ class AutenticacionEnsayoAfiliacionTests(APIAssertions, TestCase):
     def test_rechaza_cuentas_que_no_son_de_afiliacion(self):
         for cuenta in (D.CUENTA_A, D.VF_INTERVALO, 'qa-ensayo-as-9'):
             with self.subTest(cuenta=cuenta):
-                self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=cuenta).status_code, 403)
+                self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=cuenta).status_code, 401)
         with override_settings(OVIAPI_ENSAYO_ACTIVO=False):
-            self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1).status_code, 403)
+            self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1).status_code, 401)
 
     def test_no_actua_fuera_de_las_rutas_de_afiliacion(self):
         from .autenticacion import AutenticacionEnsayoAfiliacion

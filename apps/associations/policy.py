@@ -16,8 +16,9 @@ deniega por omisión. Este módulo solo agrega las reglas propias de la afiliaci
   ``affiliation.read_shared`` para el expediente compartido vivo y
   ``affiliation.read_frozen_archive`` para el expediente congelado, siempre con el vínculo de
   esa asociación. Los perfiles que exigen acreditación profesional (técnico evaluador y
-  veterinario institucional) reciben 403 mientras no exista quien la verifique ni las
-  asignaciones de API-014.
+  veterinario institucional) reciben 403: esta política no entrega a ``evaluate_access`` un
+  lector de acreditaciones (el de API-009 las verifica por rancho) y faltan las asignaciones de
+  API-014.
 - **Independencia del revisor** (REGLAS 2.3 y 3.4): quien pidió el trámite no lo resuelve
   (``self_resolution`` de API-009) y tampoco un dueño vigente del rancho.
 

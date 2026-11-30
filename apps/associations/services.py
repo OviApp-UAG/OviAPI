@@ -18,10 +18,13 @@ Ciclo de vida (MODELO_DE_DATOS §1.7, «Estados»):
   los trámites pendientes entre el rancho y esa asociación. Nada se borra.
 
 Vencimiento: una afiliación WITHDRAWAL_PENDING con ``withdrawal_due_at`` cumplido ya se trata
-como terminada en toda lectura (estado efectivo calculado, sin escribir) y toda acción
-institucional sobre ella primero la termina de forma atómica e idempotente
-(``vencer_si_corresponde``). El comando ``vencer_bajas_afiliacion`` hace lo mismo para todas.
-En ambos casos ``ended_at`` es la fecha límite exacta, no el instante en que se materializa.
+como terminada en toda lectura de las rutas de afiliación (estado efectivo calculado, sin
+escribir) y toda acción institucional sobre ella primero la termina de forma atómica e
+idempotente (``vencer_si_corresponde``). El comando ``vencer_bajas_afiliacion`` hace lo mismo
+para todas. En ambos casos ``ended_at`` es la fecha límite exacta, no el instante en que se
+materializa. Fuera de este módulo (política de API-009, ranchos de API-011, animales y partos de
+API-012) se lee ``status`` sin mirar el plazo: hasta que el término se registre, esas lecturas
+siguen viendo WITHDRAWAL_PENDING. Por eso el comando debe estar programado.
 """
 
 import hashlib
@@ -310,8 +313,8 @@ def _estado_http_registrado(tipo, operacion):
     return ESTADO_HTTP[tipo]
 
 
-#: Las escrituras de afiliación son en línea: no tienen dispositivo hasta API-006/API-028, así
-#: que guardan ``device_id`` nulo. La restricción ``operation_device_or_online_result`` (API-011,
+#: Las escrituras de afiliación son en línea y no reciben dispositivo (no usan el ``device_id``
+#: de la sesión de API-006 ni la sincronización de API-028), así que guardan ``device_id`` nulo. La restricción ``operation_device_or_online_result`` (API-011,
 #: ``core.0004``) exige entonces un resultado en línea no nulo en ``response_data``. Este valor
 #: acompaña a la fila solo dentro de la transacción que la crea; al terminar se reemplaza por el
 #: resultado durable (``_resultado_en_linea``) o la transacción entera se revierte.

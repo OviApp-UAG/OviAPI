@@ -832,9 +832,9 @@ class OperacionEnLineaTests(BaseAfiliacion):
 
 
 class ReversionMigracionTests(TransactionTestCase):
-    """La reversión de 0005 conserva las operaciones de afiliación ya guardadas."""
+    """La reversión de 0013 conserva las operaciones de afiliación ya guardadas."""
 
-    anterior = [('core', '0004_ranch_owner_lifecycle')]
+    anterior = [('core', '0012_transferproposal_transferproposalmember')]
 
     def tearDown(self):
         executor = MigrationExecutor(connection)
