@@ -904,3 +904,24 @@ Estado actual: el `Dockerfile` especifica dos workers sin activar explícitament
 Antes de compartir un entorno, genera una clave con python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())", guárdala en DJANGO_SECRET_KEY y configura las credenciales y los hosts de ese entorno. .env queda excluido de Git; nunca lo publiques.
 
 Las reglas de producto están en el [SRS de OviDocs](https://github.com/OviApp-UAG/OviDocs/blob/main/requerimientos/REQUERIMIENTOS.md). Trabaja en una rama por cambio y abre un PR hacia testing conforme al flujo del equipo.
+# API-028 — Sincronización offline
+
+`POST /api/v1/sync/authorization/` emite una autorización acotada a la sesión y al
+dispositivo autenticados. El cuerpo selecciona `ranch_ids`; el servidor vuelve a
+resolver los permisos efectivos por ámbito y fija el vencimiento al menor entre
+siete días y el vencimiento absoluto de la sesión. La respuesta incluye ámbitos,
+permisos, referencia temporal y vencimiento.
+
+`POST /api/v1/sync/operations/` recibe `operation_id`, `authorization_id`,
+`base_version`, `fecha_efectiva`, `capture_context` y `payload`. La identidad de
+operación es `(author, operation_id)` y la huella canónica excluye `request_id` y
+credenciales. Un reintento idéntico devuelve el acuse persistido; contenido distinto
+devuelve 409 `IDEMPOTENCY_CONFLICT`. `GET /api/v1/sync/operations/{operation_id}/`
+solo consulta operaciones de la cuenta autenticada y responde 404 para ids ajenos
+o inexistentes.
+
+El contexto de captura conserva `declared_at`, `server_reference_at`,
+`monotonic_elapsed_ms`, `boot_context_id` y `time_confidence`. La recepción sin
+evidencia temporal suficiente queda `UNDER_REVIEW`; ese estado no significa que el
+hecho de negocio haya sido aplicado. La ejecución tipada y atómica de los kinds
+offline del contrato sigue pendiente de conectarse a los servicios de dominio.
