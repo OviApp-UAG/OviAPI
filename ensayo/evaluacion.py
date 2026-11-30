@@ -984,7 +984,9 @@ def evaluar_parto_producto_otro_contenido(conflictos, conteos_antes, conteos_des
 
 def evaluar_parto_producto_rollback(respuestas, conteos_antes, conteos_despues, conteos_operacion, concurrencia=None):
     defectos = defectos_todos_con_error(respuestas, 404, 'NOT_FOUND')
-    defectos.extend(f'envío {i}: un rechazo sin operación guardada no lleva acuse'
+    # Límite actual declarado frente a ADR-005: el rechazo revierte la operación, así que un
+    # acuse en esta respuesta no correspondería a nada guardado.
+    defectos.extend(f'envío {i}: trae acuse, pero el rechazo no deja operación guardada'
                     for i, r in enumerate(respuestas) if acuse_de(r) is not None)
     if conteos_antes != conteos_despues:
         defectos.append(f'quedaron filas de un parto rechazado: antes {conteos_antes}, después {conteos_despues}')

@@ -1,10 +1,10 @@
 """Parto y crías por la ruta del producto: una transacción y un resultado durable (API-021)."""
 from django.db import transaction
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
 from apps.accounts.access_policy import PermissionCode
 from apps.accounts.serializers import instant
 from apps.accounts.services import _advisory_lock
-from apps.animals.models import Animal, EstanciaAnimal
+from apps.animals.models import EstanciaAnimal, Faltante
 from apps.core.domain import (
     actor_stay, metadata, json_data, ranch_today, require_access, require_responsible, evidence_for,
 )
@@ -13,13 +13,26 @@ from apps.ranches.services import lock_ranch, confirm_operation, audit_snapshot,
 from apps.synchronization.models import Operacion
 from apps.synchronization.services import fingerprint_payload
 from apps.associations.models import Afiliacion
-from apps.reproduction.models import Parto
+from apps.reproduction.models import CriaParto, Parto
 from .services import create_birth_atomic, BirthDomainError
 from .reservation_models import BirthReview
 
 # Tipos de operación que produce esta ruta. Una identidad ya usada por otro tipo de operación
 # no se puede reutilizar para un parto.
 BIRTH_KINDS = {'BIRTH_CREATE': 201, 'BIRTH_REVIEW': 202}
+# Nombres con los que el servicio de API-002 reconoce el faltante de peso. Lo guarda como
+# `birth_weight`; hacia afuera siempre sale con su nombre público (ADR-008).
+WEIGHT_FIELDS = {'birth_weight', 'birth_weight_kg', 'peso_nacimiento_kg', 'peso'}
+PUBLIC_MISSING_FIELD = {'birth_weight': 'peso_nacimiento_kg'}
+# Los datos de la ficha que una cría puede declarar como faltantes, y cuándo de verdad faltan.
+# El de peso lo guarda el servicio; los demás, esta ruta.
+DECLARABLE_MISSING = {
+    'peso_nacimiento_kg': lambda child, files: (
+        child['condicion_nacimiento'] == 'LIVE' and child.get('peso_nacimiento_kg') is None),
+    'evidence_ids': lambda child, files: not files,
+    'sexo': lambda child, files: child['sexo'] == 'UNDETERMINED',
+    'padre': lambda child, files: child['padre']['tipo'] in ('UNKNOWN', 'PRESUMED'),
+}
 
 
 def receipt_for(operation):
@@ -27,14 +40,14 @@ def receipt_for(operation):
 
     Identidad, recepción, recurso y versión son los que quedaron guardados con la operación.
     El estado dice cómo está hoy esa entrega: en revisión, confirmada o confirmada con la
-    evidencia del parto todavía pendiente (ninguna de sus crías tiene archivo adjunto).
+    evidencia del parto todavía pendiente (alguna de sus crías no tiene evidencia de parto).
     """
     if operation.kind == 'BIRTH_REVIEW':
         status = 'UNDER_REVIEW'
-    elif Animal.objects.filter(nacimiento__birth_id=operation.resource_id, evidence__isnull=False).exists():
-        status = 'CONFIRMED'
     else:
-        status = 'EVIDENCE_PENDING'
+        children = CriaParto.objects.filter(birth_id=operation.resource_id)
+        complete = children.exists() and not children.exclude(animal__evidence__purpose='BIRTH').exists()
+        status = 'CONFIRMED' if complete else 'EVIDENCE_PENDING'
     return {
         'operation_id': str(operation.operation_id), 'status': status,
         'received_at': instant(operation.received_at),
@@ -43,38 +56,59 @@ def receipt_for(operation):
     }
 
 
-def _replay(previous, ranch, fingerprint):
+def _visible(actor, ranch_id, body):
+    """Lo que el actor puede ver hoy del resultado guardado.
+
+    ADR-005: un resultado histórico no es permiso para leer datos ya retirados. Solo quita
+    campos; nunca cambia un valor. Vale igual para la primera respuesta y para cada repetición.
+    """
+    if 'crias' not in body:
+        return body
+    from apps.animals.projections import detail_visibility, permitted_detail
+    try:
+        require_access(actor, ranch_id, PermissionCode.ANIMAL_READ, section='IDENTIFICATION')
+    except APIException as exc:
+        if exc.status_code not in (403, 404):
+            raise
+        # Sin lectura de fichas quedan el parto, sus conteos y las identidades de sus crías.
+        return {key: value for key, value in body.items() if key != 'crias'}
+    visibility = detail_visibility(actor, ranch_id)
+    return {**body, 'crias': [permitted_detail(actor, ranch_id, child, visibility) for child in body['crias']]}
+
+
+def _replay(actor, previous, ranch, fingerprint):
     """Mismo `operation_id`: devuelve el resultado guardado sin volver a ejecutar ni a validar."""
     if (previous.kind not in BIRTH_KINDS or previous.ranch_id != ranch.pk
             or previous.normalized_fingerprint != fingerprint or previous.response_data is None):
         raise IdempotencyConflict()
-    return previous.response_data, BIRTH_KINDS[previous.kind], receipt_for(previous)
+    return _visible(actor, ranch.pk, previous.response_data), BIRTH_KINDS[previous.kind], receipt_for(previous)
 
 
 def _missing_data(animal):
     return [{
-        'field': item.field, 'motivo': item.motivo, 'responsable_id': str(item.responsable.public_id),
+        'field': PUBLIC_MISSING_FIELD.get(item.field, item.field), 'motivo': item.motivo,
+        'responsable_id': str(item.responsable.public_id),
         'status': item.status, 'recorded_at': instant(item.recorded_at),
         'resolved_at': instant(item.resolved_at), 'resolution_reason': item.resolution_reason or None,
     } for item in animal.faltantes.select_related('responsable').order_by('recorded_at', 'pk')]
 
 
 def birth_data(actor, ranch, birth, values):
-    """Parto de DOC-002 §1.6.2.F. Los conteos salen de las fichas guardadas, no de un contador."""
-    from apps.animals.projections import animal_data, detail_visibility, permitted_detail
+    """Resultado completo del alta, como queda guardado con la operación; `_visible` decide qué
+    parte se entrega. Los conteos salen de las fichas guardadas, no de un contador."""
+    from apps.animals.projections import animal_data
     order = {str(child['client_ref']): index for index, child in enumerate(values['crias'])}
     children = sorted(birth.crias.select_related('animal'), key=lambda child: order[str(child.client_ref)])
     stays = {stay.animal_id: stay for stay in EstanciaAnimal.objects.select_related('animal', 'ranch').filter(
         ranch=ranch, animal_id__in=[child.animal_id for child in children])}
     cut = ranch_today(ranch)
-    visibility = detail_visibility(actor, ranch.pk)
     offspring = []
     for child in children:
         stay = stays[child.animal_id]
         offspring.append({
-            **permitted_detail(actor, ranch.pk, animal_data(stay, cut), visibility),
-            'updated_at': instant(child.animal.updated_at), 'fecha_ingreso': stay.entry_date,
-            'condicion_nacimiento': child.birth_condition, 'faltantes': _missing_data(child.animal),
+            **animal_data(stay, cut),
+            'created_at': instant(child.animal.created_at), 'updated_at': instant(child.animal.updated_at),
+            'fecha_ingreso': stay.entry_date, 'faltantes': _missing_data(child.animal),
             'evidence_ids': sorted(str(pk) for pk in child.animal.evidence.values_list('pk', flat=True)),
         })
     return json_data({
@@ -102,7 +136,7 @@ def submit(actor, ranch_id, values, device_id, request_id):
     fingerprint = fingerprint_payload(normalized)
     previous = Operacion.objects.filter(author=actor, operation_id=values['operation_id']).first()
     if previous is not None:
-        return _replay(previous, ranch, fingerprint)
+        return _replay(actor, previous, ranch, fingerprint)
     _advisory_lock('parentage-graph', 'global')
     stay = actor_stay(actor, ranch_id, values['madre_id'], PermissionCode.BIRTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='BIRTHS')
     if stay.animal.sex != 'FEMALE' or values['fecha_efectiva'] > ranch_today(ranch):
@@ -125,14 +159,23 @@ def submit(actor, ranch_id, values, device_id, request_id):
         op = confirm_operation(actor, ranch, 'BIRTH_REVIEW', values, fingerprint, review, body)
         audit_snapshot(review, 'CREATE', actor, ranch, op, request_id, {'status': review.status, 'reason': reason})
         return body, 202, receipt_for(op)
-    offspring = []
-    for child in values['crias']:
+    offspring, declared = [], {}
+    for index, child in enumerate(values['crias']):
         from apps.animals.registration import check_catalogs
         check_catalogs(child)
-        missing = []
+        missing, fields = [], set()
         for item in child.get('faltantes', []):
             person = require_responsible(ranch_id, item['responsable_id'])
             missing.append({**item, 'responsable_id': person.pk})
+            # Un faltante declarado se guarda o se rechaza: no se acepta para después perderlo.
+            field = 'peso_nacimiento_kg' if item['field'] in WEIGHT_FIELDS else item['field']
+            applies = DECLARABLE_MISSING.get(field)
+            if field in fields or applies is None or not applies(child, files):
+                raise ValidationError({'crias': {index: {
+                    'faltantes': 'El faltante se repite o no corresponde a un dato pendiente de la ficha.'}}})
+            fields.add(field)
+            if field != 'peso_nacimiento_kg':
+                declared.setdefault(str(child['client_ref']), []).append((field, item['motivo'], person))
         offspring.append({'client_ref': str(child['client_ref']), 'folio': child['folio'],
             'sex': child['sexo'], 'breed_code': child['raza_codigo'], 'color_code': child['color_codigo'],
             'birth_condition': child['condicion_nacimiento'], 'birth_weight': child.get('peso_nacimiento_kg'),
@@ -159,9 +202,11 @@ def submit(actor, ranch_id, values, device_id, request_id):
     birth = Parto.objects.select_related('responsible').get(pk=birth_id)
     for child in birth.crias.select_related('animal'):
         child.animal.evidence.add(*files)
+        for field, motive, person in declared.get(str(child.client_ref), []):
+            Faltante.objects.create(**metadata(actor), animal=child.animal, field=field, motivo=motive, responsable=person)
     # El resultado se guarda con la operación en esta misma transacción: un reintento lo
     # devuelve tal cual, aunque después cambien el parto, sus crías o el rancho.
     body = birth_data(actor, ranch, birth, values)
     op.response_data = body
     op.save(update_fields=['response_data', 'updated_at'])
-    return body, 201, receipt_for(op)
+    return _visible(actor, ranch.pk, body), 201, receipt_for(op)

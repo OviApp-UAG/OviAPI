@@ -1,7 +1,12 @@
 """API-021: parto y crías atómicos e idempotentes por la ruta del producto (RF-06, RNF-07, A-05, A-06).
 
-Todas las pruebas usan la vista real `POST /api/v1/ranches/{id}/births/`, sesiones reales y
-PostgreSQL. Los datos son sintéticos.
+Las pruebas usan la vista real `POST /api/v1/ranches/{id}/births/`, sesiones reales y
+PostgreSQL; solo la última de `PartoAtomicoTests` llama directamente al servicio. Los datos son
+sintéticos.
+
+Sobre `meta.receipt` en los errores: hoy un rechazo no deja operación guardada ni acuse. Las
+aserciones que comprueban esa ausencia fijan el comportamiento actual, declarado como límite
+frente a ADR-005 en el README; no son un requisito.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -22,7 +27,7 @@ from apps.animals.models import Animal, EstanciaAnimal, Faltante, FolioEstancia,
 from apps.auditing.models import Auditoria
 from apps.core.test_integrated_domains import seed_animal, seed_owner
 from apps.ranches.models import Vinculo
-from apps.reproduction.models import CriaParto, Parto
+from apps.reproduction.models import CriaParto, Gestacion, Parto
 from apps.reproduction.reservation_models import BirthReservation, BirthReview
 from apps.storage.models import EvidenceFile
 from apps.synchronization.models import Operacion
@@ -95,7 +100,7 @@ class PartoAtomicoTests(BaseParto, TestCase):
 
     # --- resultado y acuse
 
-    def test_parto_de_dos_crias_devuelve_el_parto_del_contrato_y_su_acuse(self):
+    def test_parto_de_dos_crias_devuelve_el_parto_con_sus_conteos_y_su_acuse(self):
         cuerpo = self.cuerpo([ficha('QA-CRIA-001'), ficha('QA-CRIA-002', sexo='MALE', peso_nacimiento_kg=3.8)])
         antes = conteos()
         respuesta = self.enviar(cuerpo)
@@ -121,7 +126,8 @@ class PartoAtomicoTests(BaseParto, TestCase):
             [{'client_ref': f['client_ref'], 'animal_id': c['id']} for f, c in zip(cuerpo['crias'], parto['crias'])])
         for cria in parto['crias']:
             self.assertEqual(cria['estado_inventario'], 'ACTIVE')
-            self.assertEqual(cria['condicion_nacimiento'], 'LIVE')
+            self.assertRegex(cria['created_at'], INSTANTE_UTC)
+            self.assertRegex(cria['updated_at'], INSTANTE_UTC)
             self.assertEqual(cria['fecha_nacimiento'], '2026-11-10')
             self.assertEqual(cria['fecha_ingreso'], '2026-11-10')
             self.assertEqual((cria['faltantes'], cria['evidence_ids']), ([], []))
@@ -156,6 +162,86 @@ class PartoAtomicoTests(BaseParto, TestCase):
         self.assertEqual([c['evidence_ids'] for c in primero['data']['crias']], [[str(archivo.pk)]] * 2)
         self.assertEqual(self.confirmar(cuerpo)['meta']['receipt'], primero['meta']['receipt'])
 
+    def test_el_acuse_sigue_pendiente_hasta_que_todas_las_crias_tienen_evidencia_de_parto(self):
+        def archivo(proposito):
+            return EvidenceFile.objects.create(
+                ranch=self.rancho, uploader=self.duena, purpose=proposito, status='CONFIRMED',
+                content_type='image/jpeg', size_bytes=1024, sha256='c' * 64, object_key=f'ensayo/{proposito}.jpg')
+        cuerpo = self.cuerpo([ficha('QA-CRIA-001'), ficha('QA-CRIA-002')])
+        primero = self.confirmar(cuerpo)
+        self.assertEqual(primero['meta']['receipt']['status'], 'EVIDENCE_PENDING')
+        primera, segunda = (Animal.objects.get(pk=c['id']) for c in primero['data']['crias'])
+        primera.evidence.add(archivo('FILIATION'))  # Un archivo de otro propósito no es la foto del parto.
+        self.assertEqual(self.confirmar(cuerpo)['meta']['receipt']['status'], 'EVIDENCE_PENDING')
+        foto = archivo('BIRTH')
+        primera.evidence.add(foto)  # Falta la otra cría.
+        self.assertEqual(self.confirmar(cuerpo)['meta']['receipt']['status'], 'EVIDENCE_PENDING')
+        segunda.evidence.add(foto)
+        completo = self.confirmar(cuerpo)
+        # El acuse se actualiza (ADR-005); `data` sigue siendo el resultado del alta.
+        self.assertEqual(completo['meta']['receipt'], {**primero['meta']['receipt'], 'status': 'CONFIRMED'})
+        self.assertEqual(completo['data'], primero['data'])
+
+    def test_parto_con_gestacion_y_sin_hora_conocida(self):
+        gestacion = Gestacion.objects.create(mother=self.madre, ranch=self.rancho, status='CONFIRMED')
+        cuerpo = self.cuerpo([ficha('QA-CRIA-001')], gestacion_id=str(gestacion.pk))
+        del cuerpo['motivo_sin_gestacion'], cuerpo['hora_efectiva']
+        primero = self.confirmar(cuerpo)
+        self.assertEqual(primero['data']['gestacion_id'], str(gestacion.pk))
+        # La hora desconocida queda ausente: no se fabrica una medianoche.
+        self.assertIsNone(primero['data']['hora_efectiva'])
+        self.assertIsNone(Parto.objects.get().effective_time)
+        self.assertEqual(Parto.objects.get().pregnancy_id, gestacion.pk)
+        self.assertEqual(self.confirmar(cuerpo)['data'], primero['data'])
+
+    def test_faltantes_declarados_se_guardan_con_su_nombre_publico(self):
+        # El cuerpo de DOC-002 §1.6.14.B: foto pendiente declarada en cada cría.
+        def pendiente(campo, motivo):
+            return {'field': campo, 'motivo': motivo, 'responsable_id': str(self.duena.public_id)}
+        primera = ficha('QA-CRIA-001', faltantes=[pendiente('evidence_ids', 'La fotografía está pendiente de envío por conectividad.')])
+        segunda = ficha('QA-CRIA-002', sexo='UNDETERMINED', faltantes=[
+            pendiente('sexo', 'No se pudo identificar el sexo en campo'),
+            pendiente('padre', 'Hubo varios sementales en el empadre'),
+            pendiente('evidence_ids', 'La fotografía está pendiente de envío por conectividad.')])
+        cuerpo = self.cuerpo([primera, segunda])
+        respuesta = self.confirmar(cuerpo)
+        crias = respuesta['data']['crias']
+        self.assertEqual([[f['field'] for f in c['faltantes']] for c in crias], [['evidence_ids'], ['sexo', 'padre', 'evidence_ids']])
+        for faltante in crias[0]['faltantes'] + crias[1]['faltantes']:
+            self.assertEqual((faltante['status'], faltante['responsable_id'], faltante['resolved_at'], faltante['resolution_reason']),
+                             ('PENDING', str(self.duena.public_id), None, None))
+            self.assertRegex(faltante['recorded_at'], INSTANTE_UTC)
+        self.assertEqual(crias[0]['faltantes'][0]['motivo'], 'La fotografía está pendiente de envío por conectividad.')
+        self.assertEqual(Faltante.objects.count(), 4)
+        self.assertEqual(self.confirmar(cuerpo)['data'], respuesta['data'])
+        self.assertEqual(Faltante.objects.count(), 4)
+
+    def test_faltante_que_no_se_puede_guardar_se_rechaza_sin_guardar_nada(self):
+        def pendiente(campo):
+            return {'field': campo, 'motivo': 'Dato pendiente declarado en el ensayo', 'responsable_id': str(self.duena.public_id)}
+        foto = EvidenceFile.objects.create(
+            ranch=self.rancho, uploader=self.duena, purpose='BIRTH', status='CONFIRMED',
+            content_type='image/jpeg', size_bytes=1024, sha256='d' * 64, object_key='ensayo/parto.jpg')
+        sin_peso = {k: v for k, v in ficha('QA-CRIA-002').items() if k != 'peso_nacimiento_kg'}
+        casos = {
+            'campo que no es de la ficha': (ficha('QA-CRIA-002', faltantes=[pendiente('color_codigo')]), {}),
+            'nombre interno': (ficha('QA-CRIA-002', faltantes=[pendiente('registry_status')]), {}),
+            'sexo conocido': (ficha('QA-CRIA-002', faltantes=[pendiente('sexo')]), {}),
+            'padre identificado': (ficha('QA-CRIA-002', padre={'tipo': 'INTERNAL', 'animal_id': str(self.madre.pk), 'certeza': 'DECLARED'},
+                                         faltantes=[pendiente('padre')]), {}),
+            'evidencia ya enviada': (ficha('QA-CRIA-002', faltantes=[pendiente('evidence_ids')]), {'evidence_ids': [str(foto.pk)]}),
+            'peso ya capturado': (ficha('QA-CRIA-002', faltantes=[pendiente('peso_nacimiento_kg')]), {}),
+            'peso de un mortinato': (mortinato('QA-CRIA-002', faltantes=[pendiente('peso_nacimiento_kg')]), {}),
+            'el mismo faltante dos veces': ({**sin_peso, 'faltantes': [pendiente('peso_nacimiento_kg'), pendiente('peso')]}, {}),
+        }
+        antes = conteos()
+        for nombre, (segunda, extra) in casos.items():
+            with self.subTest(caso=nombre):
+                respuesta = self.enviar(self.cuerpo([ficha('QA-CRIA-001'), segunda], **extra))
+                self.assertEqual(respuesta.status_code, 400, respuesta.content)
+                self.assertEqual(respuesta.json()['error']['details'][0]['field'], 'crias[1].faltantes')
+                self.assertEqual(conteos(), antes)
+
     def test_peso_faltante_declarado_se_devuelve_con_su_estado_y_responsable(self):
         sin_peso = ficha('QA-CRIA-001', faltantes=[{
             'field': 'peso_nacimiento_kg', 'motivo': 'Báscula no disponible en el ensayo',
@@ -166,7 +252,7 @@ class PartoAtomicoTests(BaseParto, TestCase):
         self.assertEqual(len(cria['faltantes']), 1)
         faltante = cria['faltantes'][0]
         self.assertEqual((faltante['field'], faltante['status'], faltante['responsable_id']),
-                         ('birth_weight', 'PENDING', str(self.duena.public_id)))
+                         ('peso_nacimiento_kg', 'PENDING', str(self.duena.public_id)))
         self.assertEqual((faltante['resolved_at'], faltante['resolution_reason']), (None, None))
         self.assertRegex(faltante['recorded_at'], INSTANTE_UTC)
         self.assertEqual(Medicion.objects.count(), 0)
@@ -214,8 +300,8 @@ class PartoAtomicoTests(BaseParto, TestCase):
         parto = self.confirmar(self.cuerpo([ficha('QA-CRIA-001'), mortinato('QA-MORT-001')]))['data']
         self.assertEqual((parto['nacidos_vivos'], parto['mortinatos']), (1, 1))
         viva, muerta = parto['crias']
-        self.assertEqual((viva['condicion_nacimiento'], viva['estado_inventario']), ('LIVE', 'ACTIVE'))
-        self.assertEqual((muerta['condicion_nacimiento'], muerta['estado_inventario']), ('STILLBORN', 'DEAD'))
+        self.assertEqual((viva['folio'], viva['estado_inventario']), ('QA-CRIA-001', 'ACTIVE'))
+        self.assertEqual((muerta['folio'], muerta['estado_inventario']), ('QA-MORT-001', 'DEAD'))
         # No se exige inventar un peso para el mortinato (REGLAS 3.1).
         self.assertEqual(muerta['faltantes'], [])
         self.assertFalse(Medicion.objects.filter(animal_id=muerta['id']).exists())
@@ -244,9 +330,19 @@ class PartoAtomicoTests(BaseParto, TestCase):
     # --- A-06: repetir la misma operación
 
     def test_veinte_reintentos_devuelven_el_mismo_resultado_sin_crear_animales(self):
-        cuerpo = self.cuerpo([ficha('QA-CRIA-001'), ficha('QA-CRIA-002', sexo='MALE', peso_nacimiento_kg=3.8)])
+        # D4-PARTO (ACEPTACION §11.4.7): la trabajadora captura y es la responsable, madre
+        # QA-MADRE-001 nacida el 2024-01-01 e ingresada el 2026-10-01, parto del 2026-11-10 a las
+        # 18:00 UTC sin gestación previa, con la reserva en línea obtenida por su ruta.
+        trabajadora, _, cliente = self.trabajador()
+        reserva = cliente.post(f'{self.raiz}/animals/{self.madre.pk}/birth-reservations/', {}, format='json')
+        self.assertEqual(reserva.status_code, 201, reserva.content)
+        cuerpo = self.cuerpo([ficha('QA-CRIA-001'), ficha('QA-CRIA-002', sexo='MALE', peso_nacimiento_kg=3.8)],
+                             responsable_id=str(trabajadora.public_id), reservation_id=reserva.json()['data']['id'])
+        self.client = cliente
         primero = self.enviar(cuerpo)
         self.assertEqual(primero.status_code, 201, primero.content)
+        self.assertEqual((primero.json()['data']['actor_id'], primero.json()['data']['responsable_id']),
+                         (str(trabajadora.public_id),) * 2)
         esperado, despues_del_primero = primero.json(), conteos()
         solicitudes = {esperado['meta']['request_id']}
         for intento in range(1, 21):
@@ -263,16 +359,17 @@ class PartoAtomicoTests(BaseParto, TestCase):
         self.assertEqual((Parto.objects.count(), CriaParto.objects.count()), (1, 2))
         self.assertEqual(Animal.objects.exclude(pk=self.madre.pk).count(), 2)
         self.assertEqual(Auditoria.objects.filter(action='BIRTH_CREATED').count(), 1)
+        self.assertEqual(BirthReservation.objects.get().status, 'CONSUMED')
 
-    def test_el_reintento_no_consume_ni_exige_otra_vez_la_reserva(self):
+    def test_el_reintento_no_vuelve_a_pasar_por_la_reserva_ya_consumida(self):
         reserva = self.client.post(f'{self.raiz}/animals/{self.madre.pk}/birth-reservations/', {}, format='json').json()['data']
         cuerpo = self.cuerpo([ficha('QA-CRIA-001')], reservation_id=reserva['id'])
         primero = self.confirmar(cuerpo)
         self.assertEqual(BirthReservation.objects.get(pk=reserva['id']).status, 'CONSUMED')
-        # Pasado el vencimiento de la reserva, repetir sigue devolviendo el mismo resultado.
-        with patch('apps.reproduction.reservations.timezone.now', return_value=timezone.now() + timedelta(minutes=5)):
-            repetido = self.confirmar(cuerpo)
+        # Una reserva consumida ya no se puede usar: si la repetición la exigiera, sería un 409.
+        repetido = self.confirmar(cuerpo)
         self.assertEqual((repetido['data'], repetido['meta']['receipt']), (primero['data'], primero['meta']['receipt']))
+        self.assertEqual(BirthReservation.objects.get(pk=reserva['id']).version, 1)
 
     def _repetir_tras(self, cambio, cuerpo=None):
         cuerpo = cuerpo or self.cuerpo([ficha('QA-CRIA-001'), ficha('QA-CRIA-002')])
@@ -321,6 +418,46 @@ class PartoAtomicoTests(BaseParto, TestCase):
         self.assertEqual(repetido.status_code, 201, repetido.content)
         self.assertEqual(repetido.json()['data'], primero['data'])
         self.assertEqual(Parto.objects.count(), 1)
+
+    def test_el_resultado_solo_entrega_lo_que_el_actor_puede_ver_hoy(self):
+        _, vinculo, cliente = self.trabajador()
+        cuerpo = self.cuerpo([ficha('QA-CRIA-001')])
+        primero = self.enviar(cuerpo, cliente=cliente).json()
+        protegidos = {'sanidad', 'aptitud_reproductiva', 'gestacion', 'lactancia'}
+        self.assertLessEqual({'sanidad', 'aptitud_reproductiva', 'gestacion'}, set(primero['data']['crias'][0]))
+
+        def repetir_sin(*permisos):
+            vinculo.permissions = [p for p in vinculo.permissions if p not in permisos]
+            vinculo.access_revision += 1
+            vinculo.save()
+            respuesta = self.enviar(cuerpo, cliente=cliente)
+            self.assertEqual(respuesta.status_code, 201, respuesta.content)
+            self.assertEqual(respuesta.json()['meta']['receipt'], primero['meta']['receipt'])
+            return respuesta.json()['data']
+        # ADR-005: el resultado guardado no es permiso para leer lo que ya se retiró.
+        sin_reproduccion = repetir_sin('reproduction.read')
+        self.assertEqual(set(primero['data']['crias'][0]) - set(sin_reproduccion['crias'][0]),
+                         {'aptitud_reproductiva', 'gestacion', 'lactancia'} & set(primero['data']['crias'][0]))
+        sin_sanidad = repetir_sin('health.read')
+        self.assertFalse(protegidos & set(sin_sanidad['crias'][0]))
+        # Lo que queda no cambia de valor: solo se quitaron campos.
+        self.assertEqual(sin_sanidad['crias'][0], {k: v for k, v in primero['data']['crias'][0].items() if k not in protegidos})
+        sin_fichas = repetir_sin('animal.read')
+        self.assertNotIn('crias', sin_fichas)
+        self.assertEqual(sin_fichas, {k: v for k, v in primero['data'].items() if k != 'crias'})
+        self.assertEqual((sin_fichas['nacidos_vivos'], len(sin_fichas['client_refs'])), (1, 1))
+        # Lo guardado sigue completo: si el permiso vuelve, vuelve el resultado entero.
+        self.assertEqual(Operacion.objects.get().response_data, primero['data'])
+
+    def test_quien_captura_sin_lectura_de_fichas_recibe_conteos_e_identidades(self):
+        _, _, cliente = self.trabajador(permisos=['ranch.read', 'birth.capture'])
+        respuesta = self.enviar(self.cuerpo([ficha('QA-CRIA-001'), mortinato('QA-MORT-001')]), cliente=cliente)
+        self.assertEqual(respuesta.status_code, 201, respuesta.content)
+        datos = respuesta.json()['data']
+        self.assertNotIn('crias', datos)
+        self.assertEqual((datos['nacidos_vivos'], datos['mortinatos'], len(datos['client_refs'])), (1, 1, 2))
+        self.assertEqual(respuesta.json()['meta']['receipt']['resource_id'], datos['id'])
+        self.assertEqual(len(Operacion.objects.get().response_data['crias']), 2)
 
     def test_reintento_sin_permiso_vigente_no_devuelve_el_resultado(self):
         _, vinculo, cliente = self.trabajador()
