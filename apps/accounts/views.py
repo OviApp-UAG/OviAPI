@@ -28,6 +28,7 @@ from .serializers import (
     ReauthenticateSerializer,
     RefreshSerializer,
     RegisterSerializer,
+    StrictSerializer,
     challenge_data,
     confirmation_data,
     instant,
@@ -411,6 +412,19 @@ class MeView(APIView):
             ),
         )
         return Response(self._response_data(user), status=200)
+
+
+class ActivityView(JWTAuthAPIView):
+    def post(self, request):
+        session = _session_required(request)
+        enforce_csrf(request)
+        serializer = StrictSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        resolved = services.resolve_reauthentication_refresh(request.COOKIES.get(AUTH_COOKIE))
+        if resolved is None or resolved[1].pk != session.pk:
+            raise AuthenticationFailed(BEARER_ERROR)
+        services.record_web_activity(session=session, refresh_token_id=resolved[2].pk)
+        return Response(status=204)
 
 
 class ReauthenticateView(JWTAuthAPIView):

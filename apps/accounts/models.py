@@ -235,3 +235,6 @@ class RegistroSeguridadSesion(models.Model):
 
     class Meta:
         indexes = [models.Index(fields=["user", "created_at"], name="session_event_user_time_idx")]
+
+
+from .credentials import ProfessionalAccreditation

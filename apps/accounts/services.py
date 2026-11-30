@@ -670,11 +670,16 @@ def rotate_refresh_token(*, raw_token, origin_fingerprint_value):
     reused = False
     result = None
     with transaction.atomic():
-        session = SesionDispositivo.objects.select_for_update().select_related("user").filter(
-            pk=session_id,
+        # Same lock order as logout, reauthentication and explicit WEB activity.
+        user = User.objects.select_for_update().filter(public_id=user_id).first()
+        if user is None:
+            return None
+        session = SesionDispositivo.objects.select_for_update().filter(
+            pk=session_id, user=user,
         ).first()
         if session is None:
             return None
+        session.user = user
         token_record = TokenRenovacion.objects.select_for_update().filter(
             jti=jti, session=session,
         ).first()
@@ -811,6 +816,37 @@ def revoke_user_sessions(*, user, acting_session, origin_fingerprint_value, reas
                 origin_fingerprint_value=origin_fingerprint_value,
             )
     return current
+
+
+def record_web_activity(*, session, refresh_token_id):
+    """Record an explicit user action without unlocking or reauthenticating."""
+    with transaction.atomic():
+        user = User.objects.select_for_update().filter(
+            pk=session.user_id, status="ACTIVE", is_active=True,
+        ).first()
+        if user is None or not (user.phone_verified or user.email_verified):
+            raise AuthenticationFailed("Se requieren credenciales válidas.")
+        locked = SesionDispositivo.objects.select_for_update().filter(
+            pk=session.pk, user=user, client_type="WEB", status="ACTIVE",
+        ).first()
+        if locked is None:
+            raise AuthenticationFailed("Se requieren credenciales válidas.")
+        token = TokenRenovacion.objects.select_for_update().filter(
+            pk=refresh_token_id, session=locked,
+        ).first()
+        current = now()
+        if (
+            token is None
+            or token.consumed_at is not None
+            or token.revoked_at is not None
+            or current >= token.expires_at
+            or current >= locked.absolute_expires_at
+            or current - locked.last_user_activity_at >= WEB_IDLE_TTL
+        ):
+            raise AuthenticationFailed("Se requieren credenciales válidas.")
+        if current > locked.last_user_activity_at:
+            locked.last_user_activity_at = current
+            locked.save(update_fields=["last_user_activity_at"])
 
 
 def reauthenticate_session(

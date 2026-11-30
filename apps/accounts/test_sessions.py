@@ -1,7 +1,8 @@
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 from threading import Barrier, Event
 from unittest.mock import patch
@@ -11,7 +12,7 @@ import jwt
 from django.conf import settings
 from django.db import connection, connections, transaction
 from django.middleware.csrf import _mask_cipher_secret, _get_new_csrf_string
-from django.test import RequestFactory, TransactionTestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.exceptions import ParseError, PermissionDenied
 from rest_framework.test import APIClient
@@ -24,7 +25,7 @@ from .contact_security import EvidenceOrigin as ContactEvidenceOrigin
 from .models import RegistroSeguridadSesion, SesionDispositivo, TokenRenovacion, User
 from .parsers import SafeJSONParser
 from .sensitive_action_policy import ActingSessionState, Factor, Freshness
-from .serializers import instant
+from .serializers import instant, LoginSerializer, RefreshSerializer, LogoutSerializer
 from .session_adapters import (
     SessionAuthorizationContext,
     acting_session_for_contact_security,
@@ -32,6 +33,21 @@ from .session_adapters import (
     reauthentication_for_contact_security,
     reauthentication_freshness,
 )
+
+
+@contextmanager
+def session_clock(tick):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return tick.astimezone(tz) if tz else tick.replace(tzinfo=None)
+
+    with (
+        patch('apps.accounts.services.now', return_value=tick),
+        patch('rest_framework_simplejwt.tokens.aware_utcnow', return_value=tick),
+        patch('jwt.api_jwt.datetime', FixedDateTime),
+    ):
+        yield
 
 
 class SessionTestDelivery:
@@ -42,6 +58,36 @@ class SessionTestDelivery:
 
     def send(self, *, channel, destination, code):
         self.outbox.append({"channel": channel, "destination": destination, "code": code})
+
+
+class SessionInputContractTests(APIAssertions, SimpleTestCase):
+    def test_login_accepts_only_canonical_uuid4_device_ids(self):
+        identifier = uuid4()
+        base = {'identifier': 'persona@example.com', 'password': 'contraseña de ensayo', 'client_type': 'MOBILE'}
+        for value in (str(identifier), str(identifier).upper()):
+            serializer = LoginSerializer(data={**base, 'device_id': value})
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            self.assertEqual(str(serializer.validated_data['device_id']), str(identifier))
+        for value in (0, 1, True, None, '', str(UUID(int=0)), identifier.hex,
+                      '6ba7b810-9dad-11d1-80b4-00c04fd430c8', '00000000-0000-4000-7000-000000000001'):
+            with self.subTest(value=value):
+                serializer = LoginSerializer(data={**base, 'device_id': value})
+                self.assertFalse(serializer.is_valid())
+                self.assertIn('device_id', serializer.errors)
+                response = APIClient().post('/api/v1/auth/login/', {**base, 'device_id': value}, format='json')
+                self.assert_api_error(response, 400, 'VALIDATION_ERROR')
+
+    def test_refresh_and_logout_enforce_4096_character_token_limit(self):
+        for serializer_type, route in ((RefreshSerializer, 'refresh'), (LogoutSerializer, 'logout')):
+            serializer = serializer_type(data={'refresh_token': 'x' * 4096})
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            for value in ('x' * 4097, 'x' * 8192, '', 1, True):
+                with self.subTest(route=route, length=len(value) if isinstance(value, str) else None):
+                    serializer = serializer_type(data={'refresh_token': value})
+                    self.assertFalse(serializer.is_valid())
+                    self.assertIn('refresh_token', serializer.errors)
+                    response = APIClient().post(f'/api/v1/auth/{route}/', {'refresh_token': value}, format='json')
+                    self.assert_api_error(response, 400, 'VALIDATION_ERROR')
 
 
 class SessionAPITests(APIAssertions, TransactionTestCase):
@@ -296,6 +342,16 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         self.assertEqual(decoded["session_id"], str(session.pk))
         self.assertEqual(TokenRenovacion.objects.get(session=session).jti,
                          jwt.decode(data["refresh_token"], options={"verify_signature": False})["jti"])
+
+    def test_login_stores_uppercase_uuid4_device_id_canonically(self):
+        device = uuid4()
+        response = self.client.post('/api/v1/auth/login/', {
+            'identifier': self.user.email, 'password': self.password, 'client_type': 'MOBILE',
+            'device_id': str(device).upper(),
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        session = SesionDispositivo.objects.get(pk=self.data(response)['session_id'])
+        self.assertEqual(str(session.device_id), str(device))
 
     def test_access_token_expiration_returns_401_bearer(self):
         response = self.login()
@@ -657,6 +713,135 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         self.assertIsNone(record.consumed_at)
         self.assertEqual(record.session.status, "ACTIVE")
         self.assertEqual(cookie_client.cookies["ovi_refresh_token"].value, mobile_token)
+
+    def test_django_session_cookie_cannot_bypass_product_session_revocation(self):
+        ranch = Ranch.objects.create(name='Rancho QA', country='MX', state='Jalisco',
+            municipality='QA', locality='QA', descriptive_location='QA', official_owner=self.user)
+        Vinculo.objects.create(user=self.user, ranch=ranch, scope_type='RANCH', profile='OWNER',
+            permissions=['ranch.read'], status='ACTIVE', valid_from=self.current - timedelta(days=1))
+        legacy = APIClient()
+        legacy.force_login(self.user)
+        self.assert_api_error(legacy.get('/api/v1/ranches/'), 401, 'AUTHENTICATION_REQUIRED')
+        login = self.login()
+        self.auth(self.client, self.data(login)['access_token'])
+        self.assertEqual(self.client.get('/api/v1/ranches/').status_code, 200)
+        logout = self.client.post('/api/v1/auth/logout-all/', {}, format='json')
+        self.assertEqual(logout.status_code, 204, logout.content)
+        self.assertFalse(SesionDispositivo.objects.filter(user=self.user, status='ACTIVE').exists())
+        self.assert_api_error(legacy.get('/api/v1/ranches/'), 401, 'AUTHENTICATION_REQUIRED')
+        self.assert_api_error(self.client.get('/api/v1/ranches/'), 401, 'AUTHENTICATION_REQUIRED')
+
+    def web_activity_client(self):
+        client = APIClient(enforce_csrf_checks=True)
+        csrf = self.csrf(client)
+        with session_clock(self.current):
+            login = self.login(client_type='WEB', client=client, **csrf)
+        self.assertEqual(login.status_code, 200, login.content)
+        data = self.data(login)
+        self.auth(client, data['access_token'])
+        return client, csrf, SesionDispositivo.objects.get(pk=data['session_id'])
+
+    def test_background_polling_and_refresh_do_not_prevent_web_idle_lock(self):
+        client, csrf, session = self.web_activity_client()
+        for minutes in (10, 20):
+            with session_clock(self.current + timedelta(minutes=minutes)):
+                # A background poll must not turn an automatic refresh into user activity.
+                poll = client.get('/api/v1/auth/me/')
+                self.assertEqual(poll.status_code, 200, poll.content)
+                refreshed = client.post('/api/v1/auth/refresh/', {}, format='json', **csrf)
+                self.assertEqual(refreshed.status_code, 200, refreshed.content)
+                self.auth(client, self.data(refreshed)['access_token'])
+                self.assertEqual(client.get('/api/v1/auth/me/').status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.last_user_activity_at, self.current)
+        with session_clock(self.current + timedelta(minutes=31)):
+            self.assert_api_error(client.get('/api/v1/auth/me/'), 401, 'AUTHENTICATION_REQUIRED')
+            locked = client.post('/api/v1/auth/activity/', {}, format='json', **csrf)
+            self.assert_api_error(locked, 401, 'AUTHENTICATION_REQUIRED')
+            refreshed = client.post('/api/v1/auth/refresh/', {}, format='json', **csrf)
+            self.assert_api_error(refreshed, 401, 'AUTHENTICATION_REQUIRED')
+        session.refresh_from_db()
+        self.assertEqual(session.last_user_activity_at, self.current)
+
+    def test_explicit_web_activity_keeps_session_alive_without_reauthenticating(self):
+        client, csrf, session = self.web_activity_client()
+        for minutes in (10, 20, 31):
+            with session_clock(self.current + timedelta(minutes=minutes)):
+                refreshed = client.post('/api/v1/auth/refresh/', {}, format='json', **csrf)
+                self.assertEqual(refreshed.status_code, 200, refreshed.content)
+                self.auth(client, self.data(refreshed)['access_token'])
+                activity = client.post('/api/v1/auth/activity/', {}, format='json', **csrf)
+                self.assertEqual(activity.status_code, 204, activity.content)
+                self.assertEqual(activity['Cache-Control'], 'no-store')
+        session.refresh_from_db()
+        self.assertEqual(session.last_user_activity_at, self.current + timedelta(minutes=31))
+        self.assertEqual(session.reauthenticated_at, self.current)
+        self.assertEqual(session.absolute_expires_at, self.current + timedelta(days=30))
+
+    def test_activity_requires_csrf_and_current_refresh_of_the_same_session(self):
+        client, csrf, session = self.web_activity_client()
+        with session_clock(self.current + timedelta(minutes=1)):
+            self.assert_api_error(client.post('/api/v1/auth/activity/', {}, format='json'), 403, 'PERMISSION_DENIED')
+            raw = client.cookies['ovi_refresh_token'].value
+            del client.cookies['ovi_refresh_token']
+            missing = client.post('/api/v1/auth/activity/', {}, format='json', **csrf)
+            self.assert_api_error(missing, 401, 'AUTHENTICATION_REQUIRED')
+            other, _, _ = self.web_activity_client()
+            client.cookies['ovi_refresh_token'] = other.cookies['ovi_refresh_token'].value
+            foreign = client.post('/api/v1/auth/activity/', {}, format='json', **csrf)
+            self.assert_api_error(foreign, 401, 'AUTHENTICATION_REQUIRED')
+            client.cookies['ovi_refresh_token'] = raw
+            extra = client.post('/api/v1/auth/activity/', {'timestamp': instant(self.current)}, format='json', **csrf)
+            self.assert_api_error(extra, 400, 'VALIDATION_ERROR')
+            TokenRenovacion.objects.filter(pk=self.refresh_record(raw).pk).update(consumed_at=self.current)
+            consumed = client.post('/api/v1/auth/activity/', {}, format='json', **csrf)
+            self.assert_api_error(consumed, 401, 'AUTHENTICATION_REQUIRED')
+        session.refresh_from_db()
+        self.assertEqual(session.last_user_activity_at, self.current)
+
+    def test_activity_rechecks_refresh_after_cookie_resolution(self):
+        client, csrf, session = self.web_activity_client()
+        original = services.resolve_reauthentication_refresh
+
+        def consume_after_resolution(raw):
+            resolved = original(raw)
+            self.assertIsNotNone(resolved)
+            TokenRenovacion.objects.filter(pk=resolved[2].pk).update(consumed_at=self.current)
+            return resolved
+
+        with session_clock(self.current + timedelta(minutes=1)), patch(
+            'apps.accounts.services.resolve_reauthentication_refresh', side_effect=consume_after_resolution,
+        ):
+            response = client.post('/api/v1/auth/activity/', {}, format='json', **csrf)
+        self.assert_api_error(response, 401, 'AUTHENTICATION_REQUIRED')
+        session.refresh_from_db()
+        self.assertEqual(session.last_user_activity_at, self.current)
+
+    def test_activity_racing_refresh_never_deadlocks_or_revokes_the_session(self):
+        client, csrf, session = self.web_activity_client()
+        authorization = client._credentials['HTTP_AUTHORIZATION']
+        cookies = {key: value.value for key, value in client.cookies.items()}
+        barrier = Barrier(2)
+
+        def send(action):
+            concurrent_client = APIClient(enforce_csrf_checks=True)
+            for key, value in cookies.items():
+                concurrent_client.cookies[key] = value
+            concurrent_client.credentials(HTTP_AUTHORIZATION=authorization)
+            try:
+                barrier.wait(timeout=10)
+                response = concurrent_client.post(f'/api/v1/auth/{action}/', {}, format='json', **csrf)
+                return action, response.status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = dict(executor.map(send, ('activity', 'refresh')))
+        self.assertEqual(results['refresh'], 200)
+        self.assertIn(results['activity'], (204, 401))
+        session.refresh_from_db()
+        self.assertEqual(session.status, 'ACTIVE')
+        self.assertEqual(TokenRenovacion.objects.filter(session=session, consumed_at__isnull=True, revoked_at__isnull=True).count(), 1)
 
     def test_web_idle_blocks_business_and_refresh_without_resetting_activity_then_reauth_unlocks(self):
         # A WEB session and cookie path are created with valid CSRF, for direct inactivity checks.

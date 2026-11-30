@@ -116,7 +116,7 @@ class RanchUpdate(RanchCreate, VersionedOperation):
 
 class OwnerInvitationCreate(OnlineOperation):
     telefono = PhoneField(source='phone')
-    profile = serializers.ChoiceField(choices=['OWNER'])
+    profile = serializers.ChoiceField(choices=['OWNER', 'WORKER', 'PRIVATE_VETERINARIAN', 'ASSOCIATION_VETERINARIAN', 'PRIVATE_VET', 'ASSOCIATION_VET'])
     permissions = serializers.ListField(
         child=serializers.ChoiceField(choices=[item.value for item in PermissionCode]),
         max_length=len(PermissionCode),

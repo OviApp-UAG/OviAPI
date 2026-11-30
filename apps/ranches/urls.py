@@ -5,8 +5,10 @@ from .views import (
     CoOwnerRevokeView, InvitationActionView, OwnInvitationsView, RanchCollectionView, RanchDetailView,
     RanchInvitationsView, RanchMembersView,
 )
+from .views import PermissionProfilesView
 
 urlpatterns = [
+    path('permission-profiles/', PermissionProfilesView.as_view()),
     path('ranches/', RanchCollectionView.as_view(), name='ranch-list'),
     path('ranches/<uuid:ranch_id>/', RanchDetailView.as_view(), name='ranch-detail'),
     path('ranches/<uuid:ranch_id>/members/', RanchMembersView.as_view(), name='ranch-members'),

@@ -106,20 +106,32 @@ class StrictBooleanField(serializers.BooleanField):
         return data
 
 
+class UUID4Field(serializers.UUIDField):
+    """UUID v4 in its canonical string form; never coerce JSON integers."""
+
+    def to_internal_value(self, value):
+        if not isinstance(value, str) or re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value) is None:
+            self.fail('invalid')
+        result = super().to_internal_value(value)
+        if result.version != 4:
+            self.fail('invalid')
+        return result
+
+
 class LoginSerializer(StrictSerializer):
     identifier = StrictCharField(trim_whitespace=False, min_length=1, max_length=254)
     password = StrictCharField(trim_whitespace=False, min_length=1, max_length=128, write_only=True)
     client_type = serializers.ChoiceField(choices=("WEB", "MOBILE"))
-    device_id = serializers.UUIDField()
+    device_id = UUID4Field()
     device_name = StrictCharField(max_length=120, required=False, allow_blank=True, default="")
 
 
 class RefreshSerializer(StrictSerializer):
-    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=8192, required=False)
+    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=4096, required=False)
 
 
 class LogoutSerializer(StrictSerializer):
-    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=8192, required=False)
+    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=4096, required=False)
 
 
 class ReauthenticateSerializer(StrictSerializer):

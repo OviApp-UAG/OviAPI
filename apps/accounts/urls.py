@@ -3,6 +3,7 @@ import uuid
 from django.urls import path, register_converter
 
 from .views import (
+    ActivityView,
     ConfirmVerificationView,
     EmailVerificationView,
     LoginView,
@@ -43,6 +44,7 @@ urlpatterns = [
     path('auth/logout-all/', LogoutAllView.as_view(), name='auth-logout-all'),
     path('auth/me/', MeView.as_view(), name='auth-me'),
     path('auth/reauthenticate/', ReauthenticateView.as_view(), name='auth-reauthenticate'),
+    path('auth/activity/', ActivityView.as_view(), name='auth-activity'),
     path('auth/phone-verifications/', PhoneVerificationView.as_view(), name='auth-phone-verifications'),
     path('auth/email-verifications/', EmailVerificationView.as_view(), name='auth-email-verifications'),
     path(

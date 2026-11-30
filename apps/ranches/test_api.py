@@ -9,6 +9,8 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.accounts.test_helpers import authenticate_client
+
 from apps.core.models import Auditoria, Operacion, Ranch, RanchOwnerInvitation, Vinculo
 
 
@@ -36,7 +38,7 @@ class RanchLifecycleTests(TestCase):
 
     def setUp(self):
         self.client = APIClient()
-        self.client.force_login(self.official)
+        authenticate_client(self.client, self.official)
 
     def post(self, url, status=200, **data):
         data.setdefault('operation_id', str(uuid4()))
@@ -72,7 +74,7 @@ class RanchLifecycleTests(TestCase):
 
     def test_duplicate_warns_without_identifying_foreign_ranch(self):
         existing = self.create_ranch()
-        self.client.force_login(self.outsider)
+        authenticate_client(self.client, self.outsider)
         for values in (
             ranch_values(nombre='Otro predio', localidad='Otra localidad'),
             ranch_values(upp=None, nombre='RANCHO SINTÉTICO'),
@@ -102,16 +104,16 @@ class RanchLifecycleTests(TestCase):
 
     def test_invitation_requires_verified_phone_and_live_issuer_permission(self):
         ranch = self.create_ranch()
-        self.client.force_login(self.outsider)
+        authenticate_client(self.client, self.outsider)
         self.invite(ranch, status=404)
-        self.client.force_login(self.official)
+        authenticate_client(self.client, self.official)
         invitation = self.invite(ranch)['data']
         self.assertEqual(Vinculo.objects.count(), 1)
-        self.client.force_login(self.outsider)
+        authenticate_client(self.client, self.outsider)
         self.act(invitation, status=404)
-        self.client.force_login(self.partner)
+        authenticate_client(self.client, self.partner)
         get_user_model().objects.filter(pk=self.partner.pk).update(phone_verified=False)
-        self.act(invitation, status=404)
+        self.act(invitation, status=403)
         get_user_model().objects.filter(pk=self.partner.pk).update(phone_verified=True)
         Vinculo.objects.filter(user=self.official).update(permissions=['ranch.read'])
         self.act(invitation, status=403)
@@ -120,9 +122,9 @@ class RanchLifecycleTests(TestCase):
     def test_only_official_revokes_and_history_is_preserved(self):
         ranch = self.create_ranch()
         invitations = [self.invite(ranch)['data'], self.invite(ranch, self.outsider.phone)['data']]
-        self.client.force_login(self.partner)
+        authenticate_client(self.client, self.partner)
         partner_link = self.act(invitations[0])['data']['membership']
-        self.client.force_login(self.outsider)
+        authenticate_client(self.client, self.outsider)
         outsider_link = self.act(invitations[1])['data']['membership']
 
         def revoke(ranch_id, link, status, **data):
@@ -131,9 +133,9 @@ class RanchLifecycleTests(TestCase):
                 base_version=link['version'], motivo='Finalizó la colaboración.', **data,
             )
 
-        self.client.force_login(self.partner)
+        authenticate_client(self.client, self.partner)
         revoke(ranch['id'], outsider_link, 403)
-        self.client.force_login(self.official)
+        authenticate_client(self.client, self.official)
         other = self.create_ranch(nombre='Segundo rancho', upp=None)
         revoke(other['id'], partner_link, 404)
         operation_id = str(uuid4())
@@ -144,18 +146,18 @@ class RanchLifecycleTests(TestCase):
         self.assertIsNotNone(first['data']['valid_until'])
         self.assertEqual(Vinculo.objects.get(pk=partner_link['id']).created_by_id, self.partner.pk)
         self.assertEqual(Auditoria.objects.filter(resource_id=partner_link['id'], action='REVOKE').count(), 1)
-        self.client.force_login(self.partner)
+        authenticate_client(self.client, self.partner)
         self.assertEqual(self.client.get(f'{RANCHES}{ranch["id"]}/').status_code, 404)
 
     def test_expiry_resend_and_cancel(self):
         ranch = self.create_ranch()
         invitation = self.invite(ranch)['data']
         RanchOwnerInvitation.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
-        self.client.force_login(self.partner)
+        authenticate_client(self.client, self.partner)
         page = self.client.get(f'{INVITATIONS}?status=EXPIRED').json()
         self.assertEqual(page['data'][0]['id'], invitation['id'])
         self.act(invitation, status=409)
-        self.client.force_login(self.official)
+        authenticate_client(self.client, self.official)
         url = f'{RANCHES}{ranch["id"]}/invitations/{invitation["id"]}/'
         resent = self.post(url + 'resend/', base_version=1)['data']
         self.assertEqual(resent['status'], 'PENDING')
@@ -169,7 +171,7 @@ class RanchLifecycleTests(TestCase):
             ranch_id=ranch['id'], user=self.partner, scope_type='RANCH', profile='WORKER',
             permissions=GRANTS, valid_from=timezone.now(),
         )
-        self.client.force_login(self.partner)
+        authenticate_client(self.client, self.partner)
         self.invite(ranch, status=403)
         response = self.client.get(f'{RANCHES}{ranch["id"]}/')
         self.assertEqual(response.status_code, 200, response.content)
@@ -182,7 +184,7 @@ class RanchLifecycleTests(TestCase):
         user = get_user_model()
         user.objects.filter(pk=self.partner.pk).update(phone_verified=False)
         user.objects.filter(pk=self.outsider.pk).update(phone=self.partner.phone)
-        self.client.force_login(self.outsider)
+        authenticate_client(self.client, self.outsider)
         self.assertEqual(self.client.get(INVITATIONS).json()['data'], [])
         self.act(invitation, status=404)
 
@@ -191,8 +193,8 @@ class RanchLifecycleTests(TestCase):
         invitation = self.invite(ranch, '+12025550144')['data']
         user = get_user_model()
         recipient = user.objects.create_user(phone='+12025550144')
-        self.client.force_login(recipient)
-        self.assertEqual(self.client.get(INVITATIONS).json()['data'], [])
+        authenticate_client(self.client, recipient)
+        self.assertEqual(self.client.get(INVITATIONS).status_code, 403)
         user.objects.filter(pk=recipient.pk).update(phone_verified=True)
         self.assertEqual(self.act(invitation, 'reject')['data']['status'], 'REJECTED')
         self.assertFalse(Vinculo.objects.filter(user=recipient).exists())
@@ -203,7 +205,7 @@ class RanchLifecycleTests(TestCase):
         first = self.invite(ranch, operation_id=operation_id)['data']
         self.assertEqual(self.invite(ranch, operation_id=operation_id)['data'], first)
         self.assertNotIn('telefono', Operacion.objects.get(operation_id=operation_id).response_data)
-        self.client.force_login(self.partner)
+        authenticate_client(self.client, self.partner)
         accept_id = str(uuid4())
         accepted = self.act(first, operation_id=accept_id)['data']
         self.assertEqual(self.act(first, operation_id=accept_id)['data'], accepted)
@@ -212,14 +214,16 @@ class RanchLifecycleTests(TestCase):
 
 class RanchCreateConcurrencyTests(TransactionTestCase):
     def test_concurrent_retries_and_independent_matches(self):
-        first, second = [get_user_model().objects.create_user(nombre=name) for name in ('Productor A', 'Productor B')]
+        first, second = [get_user_model().objects.create_user(
+            nombre=name, email=f'producer-{index}@example.com', email_verified=True,
+        ) for index, name in enumerate(('Productor A', 'Productor B'))]
         payload = ranch_values(operation_id=str(uuid4()))
         barrier = Barrier(3)
 
         def create(actor, data):
             client = APIClient()
             try:
-                client.force_login(actor)
+                authenticate_client(client, actor)
                 barrier.wait(timeout=10)
                 response = client.post(RANCHES, data, format='json')
                 return response.status_code, response.json()

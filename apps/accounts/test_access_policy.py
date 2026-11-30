@@ -16,6 +16,7 @@ from .sensitive_action_policy import (
     EvidenceOrigin,
     Factor,
     Freshness,
+    PolicyDecision,
     ReinforcedEvidence,
     Scope,
     ScopeKind,
@@ -164,10 +165,61 @@ class AccessPolicyIntegrationTests(TestCase):
         with self.assertRaises(PermissionError):
             grant_vinculo_permissions(self.worker, other, [PermissionCode.ANIMAL_CAPTURE])
 
+    def test_grant_rejects_permission_actor_does_not_effectively_hold_atomically(self):
+        target = self.ranch_link(
+            self.worker,
+            self.ranch_a,
+            permissions=[PermissionCode.RANCH_READ],
+            access_revision=4,
+        )
+        actor_link = self.ranch_link(
+            self.owner,
+            self.ranch_a,
+            profile="OWNER",
+            permissions=[PermissionCode.VINCULO_MANAGE_WORKERS, PermissionCode.RANCH_READ],
+            principal=True,
+        )
+        target.version = 8
+        target.save(update_fields=["version"])
+        before_permissions = list(target.permissions)
+        before_revision = target.access_revision
+        before_version = target.version
+        before_audits = list(Auditoria.objects.filter(
+            resource_type="Vinculo",
+            resource_id=target.id,
+        ).values_list("pk", "action", "before_version", "after_version"))
+
+        self.assertIn(PermissionCode.VINCULO_MANAGE_WORKERS.value, actor_link.permissions)
+        self.assertNotIn(PermissionCode.ANIMAL_CAPTURE.value, actor_link.permissions)
+        self.assertIn(
+            PermissionCode.ANIMAL_CAPTURE,
+            PROFILE_CATALOG["1.0"]["WORKER"].max_permissions,
+        )
+        with self.assertRaises(PermissionError) as denied:
+            grant_vinculo_permissions(
+                self.owner,
+                target,
+                [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
+            )
+
+        self.assertEqual(str(denied.exception), "PERMISSION_DENIED")
+        target.refresh_from_db()
+        self.assertEqual(target.permissions, before_permissions)
+        self.assertEqual(target.access_revision, before_revision)
+        self.assertEqual(target.version, before_version)
+        after_audits = list(Auditoria.objects.filter(
+            resource_type="Vinculo",
+            resource_id=target.id,
+        ).values_list("pk", "action", "before_version", "after_version"))
+        self.assertEqual(after_audits, before_audits)
+
     def test_profile_version_reduction_expansion_and_audit(self):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.ANIMAL_CAPTURE])
         owner = self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
-            PermissionCode.VINCULO_MANAGE_WORKERS, PermissionCode.VINCULO_INVITE_CO_OWNER,
+            PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.VINCULO_INVITE_CO_OWNER,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=True)
 
         custom = {
@@ -533,10 +585,38 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertTrue(decision.requires_review)
         self.assertEqual(decision.reason, "offline_requires_review")
 
+    def test_offline_missing_time_requires_review_with_valid_until(self):
+        link = self.ranch_link(
+            self.worker,
+            self.ranch_a,
+            permissions=[PermissionCode.RANCH_READ],
+            valid_until=self.now + timedelta(days=1),
+        )
+        offline = OfflineCaptureContext(
+            captured_at=None,
+            estimated_server_time=None,
+            clock_uncertainty=timedelta(0),
+            access_revision=link.access_revision,
+        )
+
+        decision = evaluate_access(
+            self.worker,
+            Scope(ScopeKind.RANCH, self.ranch_a.id),
+            PermissionCode.RANCH_READ,
+            offline_capture=offline,
+            now=self.now,
+        )
+
+        self.assertTrue(decision.allowed)
+        self.assertTrue(decision.requires_review)
+        self.assertEqual(decision.reason, "offline_requires_review")
+
     def test_grant_resolves_destination_profile_from_locked_row(self):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=True)
         target.profile_version = "unknown-stale-version"
 
@@ -552,6 +632,8 @@ class AccessPolicyIntegrationTests(TestCase):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=True)
 
         def capture_locks(operation):
@@ -595,6 +677,8 @@ class AccessPolicyIntegrationTests(TestCase):
         target = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ])
         self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=True)
         original_permissions = list(target.permissions)
         lock_acquired = False
@@ -670,7 +754,11 @@ class AccessPolicyIntegrationTests(TestCase):
                     self.owner,
                     self.ranch_a,
                     profile="OWNER",
-                    permissions=[PermissionCode.VINCULO_MANAGE_WORKERS],
+                    permissions=[
+                        PermissionCode.VINCULO_MANAGE_WORKERS,
+                        PermissionCode.RANCH_READ,
+                        PermissionCode.ANIMAL_CAPTURE,
+                    ],
                     principal=True,
                     valid_from=valid_from,
                     valid_until=valid_until,
@@ -685,7 +773,19 @@ class AccessPolicyIntegrationTests(TestCase):
 
         valid_delegate = self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
             PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=True)
+        granted = self.grant_at_test_time(
+            self.owner,
+            target,
+            [PermissionCode.RANCH_READ, PermissionCode.ANIMAL_CAPTURE],
+        )
+        self.assertCountEqual(
+            granted.permissions,
+            [PermissionCode.RANCH_READ.value, PermissionCode.ANIMAL_CAPTURE.value],
+        )
+
         self.owner.is_active = False
         self.owner.save(update_fields=["is_active"])
         with self.assertRaises(PermissionError):
@@ -777,7 +877,10 @@ class AccessPolicyIntegrationTests(TestCase):
             PermissionCode.VINCULO_REVOKE_CO_OWNER,
         ], principal=True)
         coowner_link = self.ranch_link(self.coowner, self.ranch_a, profile="OWNER", permissions=[
-            PermissionCode.VINCULO_MANAGE_WORKERS, PermissionCode.VINCULO_INVITE_CO_OWNER,
+            PermissionCode.VINCULO_MANAGE_WORKERS,
+            PermissionCode.VINCULO_INVITE_CO_OWNER,
+            PermissionCode.RANCH_READ,
+            PermissionCode.ANIMAL_CAPTURE,
         ], principal=False)
         target = self.ranch_link(self.worker, self.ranch_a, profile="WORKER", permissions=[PermissionCode.RANCH_READ])
 
@@ -814,29 +917,59 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertGreaterEqual(len(revoke_audit.reason.strip()), 10)
         self.assertLessEqual(len(revoke_audit.reason), 1000)
 
-    def test_offline_post_revocation(self):
+    def test_offline_revocation_uses_full_uncertainty_interval(self):
         valid_until = self.now
-        link = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.RANCH_READ],
-                               status="REVOKED", valid_until=valid_until)
+        link = self.ranch_link(
+            self.worker,
+            self.ranch_a,
+            permissions=[PermissionCode.RANCH_READ],
+            status="REVOKED",
+            valid_until=valid_until,
+        )
+        scope = Scope(ScopeKind.RANCH, self.ranch_a.id)
 
-        before = OfflineCaptureContext(valid_until - timedelta(minutes=1), valid_until,
-                                       timedelta(minutes=1), link.access_revision)
-        decision = evaluate_access(self.worker, Scope(ScopeKind.RANCH, self.ranch_a.id),
-                                  PermissionCode.RANCH_READ, offline_capture=before, now=self.now)
-        self.assertTrue(decision.allowed)
-        self.assertFalse(decision.requires_review)
+        completely_before = OfflineCaptureContext(
+            captured_at=valid_until - timedelta(minutes=5),
+            estimated_server_time=valid_until - timedelta(minutes=5),
+            clock_uncertainty=timedelta(minutes=1),
+            access_revision=link.access_revision,
+        )
+        before_decision = evaluate_access(
+            self.worker, scope, PermissionCode.RANCH_READ,
+            offline_capture=completely_before, now=self.now,
+        )
+        self.assertTrue(before_decision.allowed)
+        self.assertFalse(before_decision.requires_review)
+        self.assertEqual(before_decision.reason, "offline_delivery_allowed")
 
-        after = OfflineCaptureContext(valid_until + timedelta(minutes=1), valid_until,
-                                      timedelta(minutes=1), link.access_revision)
-        decision = evaluate_access(self.worker, Scope(ScopeKind.RANCH, self.ranch_a.id),
-                                  PermissionCode.RANCH_READ, offline_capture=after, now=self.now)
-        self.assertEqual(decision.http_status, 403)
+        completely_after = OfflineCaptureContext(
+            captured_at=valid_until + timedelta(minutes=5),
+            estimated_server_time=valid_until + timedelta(minutes=5),
+            clock_uncertainty=timedelta(minutes=1),
+            access_revision=link.access_revision,
+        )
+        after_decision = evaluate_access(
+            self.worker, scope, PermissionCode.RANCH_READ,
+            offline_capture=completely_after, now=self.now,
+        )
+        self.assertFalse(after_decision.allowed)
+        self.assertEqual(after_decision.http_status, 403)
+        self.assertEqual(after_decision.reason, "offline_revocation_elapsed")
 
-        crossing = OfflineCaptureContext(valid_until, valid_until,
-                                         timedelta(minutes=2), link.access_revision)
-        decision = evaluate_access(self.worker, Scope(ScopeKind.RANCH, self.ranch_a.id),
-                                  PermissionCode.RANCH_READ, offline_capture=crossing, now=self.now)
-        self.assertTrue(decision.allowed)
+        crossing_cut = OfflineCaptureContext(
+            captured_at=valid_until + timedelta(minutes=1),
+            estimated_server_time=valid_until + timedelta(minutes=1),
+            clock_uncertainty=timedelta(minutes=2),
+            access_revision=link.access_revision,
+        )
+        crossing_decision = evaluate_access(
+            self.worker, scope, PermissionCode.RANCH_READ,
+            offline_capture=crossing_cut, now=self.now,
+        )
+        self.assertGreater(crossing_cut.estimated_server_time, valid_until)
+        self.assertTrue(crossing_decision.allowed)
+        self.assertTrue(crossing_decision.requires_review)
+        self.assertEqual(crossing_decision.reason, "offline_requires_review")
 
     def test_api008_owner_finance_grant_and_denials(self):
         owner_link = self.ranch_link(self.owner, self.ranch_a, profile="OWNER", permissions=[
@@ -862,7 +995,7 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertEqual(context.evidence_for(identity), evidence)
         from .sensitive_action_policy import evaluate_sensitive_operation
         decision = evaluate_sensitive_operation(operation, context=context)
-        self.assertEqual(decision, __import__("apps.accounts.sensitive_action_policy", fromlist=["PolicyDecision"]).PolicyDecision.INTERNAL_CHECK_PASSED)
+        self.assertEqual(decision, PolicyDecision.INTERNAL_CHECK_PASSED)
 
         worker_link = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.FINANCE_AUTHORIZE])
         worker_identity = ActingIdentity(self.worker.public_id, uuid4())

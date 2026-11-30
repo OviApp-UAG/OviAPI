@@ -116,16 +116,8 @@ class OviJWTAuthentication(BaseAuthentication):
         if blocked and not allowed_while_blocked:
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
-        if (
-            not blocked
-            and route not in {
-                "/api/v1/auth/refresh/",
-                "/api/v1/auth/reauthenticate/",
-            }
-        ):
-            SesionDispositivo.objects.filter(
-                pk=session.pk, last_user_activity_at__lt=current,
-            ).update(last_user_activity_at=current)
+        # Authenticate requests without treating polling or refresh as human
+        # activity. WEB activity is reported explicitly through auth/activity/.
         return user, session
 
 

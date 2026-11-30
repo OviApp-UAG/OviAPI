@@ -490,6 +490,9 @@ renovación rotatoria y revocable, bloqueo web por inactividad, reautenticación
 
 Todas las rutas usan `SafeJSONParser`, `StrictSerializer` para cuerpos y el envoltorio común.
 Las respuestas bajo `/api/v1/auth/` llevan `Cache-Control: no-store`.
+`device_id` exige una cadena UUID v4 canónica con guiones (mayúsculas admitidas,
+salida en minúsculas); no acepta números, UUID nulos u otras versiones. El
+`refresh_token` enviado en JSON a renovación o cierre admite de 1 a 4,096 caracteres.
 
 ### Rutas
 
@@ -502,6 +505,7 @@ Las respuestas bajo `/api/v1/auth/` llevan `Cache-Control: no-store`.
 | `GET /api/v1/auth/me/` | Bearer válido | Sin cuerpo | 200 perfil propio y vínculos activos/vigentes |
 | `PATCH /api/v1/auth/me/` | Bearer válido; WEB/cookie requiere CSRF | `nombre`, `base_version` | 200 perfil/versionado; versión obsoleta devuelve 409 `VERSION_CONFLICT` |
 | `POST /api/v1/auth/reauthenticate/` | Bearer válido; también cookie de refresh WEB vigente con CSRF, incluso con Bearer vencido de esa misma sesión | `password` | 200 `authenticated_at` y `valid_until` (5 min); no extiende sesión absoluta |
+| `POST /api/v1/auth/activity/` | Bearer WEB, cookie de refresh actual de la misma sesión y CSRF | `{}` | 204, registra actividad explícita del usuario con hora del servidor; no desbloquea ni reautentica |
 
 Antes del primer login WEB, el cliente debe hacer un GET a una página HTML servida por Django bajo el mismo origen que establece `csrftoken` (por ejemplo, una página Django que renderice `{% csrf_token %}` o use `ensure_csrf_cookie`). Después envía el valor de esa cookie en `X-CSRFToken` en el login y en cada escritura protegida por cookies. No se agrega una ruta de API para obtener CSRF.
 
@@ -517,13 +521,23 @@ Antes del primer login WEB, el cliente debe hacer un GET a una página HTML serv
   `AUTHENTICATION_REQUIRED` y `WWW-Authenticate: Bearer`.
 - Access JWT usa `public_id` en `user_id`, `session_id`, `jti` y `token_type`; la API valida firma,
   expiración, cuenta y sesión en base de datos en cada solicitud. No confía en roles/permisos
-  dentro del JWT. `SessionAuthentication` se conserva después del autenticador Ovi JWT.
+  dentro del JWT. Las rutas del producto solo aceptan autenticación Ovi JWT: una cookie
+  de sesión Django del administrador no concede acceso a la API ni evita su revocación.
 - `SesionDispositivo.absolute_expires_at` es `started_at + 30 días` e inmutable. Cada renovación
   bloquea en PostgreSQL el token y la sesión, consume una sola vez el `jti` y registra el nuevo
   `jti` sin guardar credenciales en claro. Reutilizar un token consumido revoca toda la sesión
   con motivo `REFRESH_REUSE_DETECTED`; los registros consumidos se conservan hasta el límite
   absoluto. La revocación se comprueba en línea.
-- WEB se bloquea al alcanzar 30 minutos sin actividad. Renovar no cambia el reloj de actividad;
+- WEB se bloquea al alcanzar 30 minutos sin actividad. Consultar, sondear y renovar no cambian
+  el reloj de actividad. El portal envía `POST auth/activity/` solo ante interacción real
+  (teclado, puntero o tacto), agrupando eventos; nunca desde un temporizador ni al recibir
+  respuestas o hacer tareas de fondo. Se usa la hora del servidor, sin aceptar timestamps
+  del cliente. La señal requiere Bearer, refresh vigente de la misma sesión y CSRF; no
+  renueva tokens, no concede autenticación reciente y no desbloquea una sesión vencida.
+  La aplicación del portal debe integrar esta señal al conectar las sesiones del producto;
+  mientras no la envíe, la sesión exige reautenticación a los 30 minutos del último login
+  o reautenticación. La señal autenticada es una declaración del cliente, no prueba física
+  de presencia de una persona. Como antes,
   mientras está bloqueada solo se permite reautenticar o cerrar sesión. Una contraseña correcta
   reinicia actividad y concede una ventana de 5 minutos, sin ampliar la sesión absoluta.
 - WEB recibe renovación únicamente en `ovi_refresh_token` (`HttpOnly`, `SameSite=Lax`, sin
@@ -594,10 +608,11 @@ rechazo es un `RESOLVE` con su motivo (A-13).
 - `CORRECT` es la corrección de un hecho confirmado; `UPDATE`, la edición
   ordinaria de un dato mutable, no exige motivo, aunque un servicio puede pedirlo
   con `exigir_motivo=True`.
-- **Cambio de permisos.** El servicio futuro de `PATCH R/members/{id}/permissions/`
-  debe registrar `CHANGE_PERMISSIONS` (no `UPDATE`) con el motivo recibido, en el
-  mismo bloque atómico que el cambio del `Vinculo` y su `access_revision`; así la
-  base exige el motivo. La concesión inicial es `GRANT` y el retiro, `REVOKE`.
+- **Cambio de permisos.** `apps.accounts.access_policy.grant_vinculo_permissions`
+  registra `CHANGE_PERMISSIONS` (no `UPDATE`) con motivo, versión y
+  `access_revision` en el mismo bloque atómico. La concesión inicial queda como
+  `GRANT`; la revocación como `REVOKE`. El endpoint público de permisos aún no está
+  implementado.
 - En una captura factual ordinaria (`CREATE`, `BIRTH_CREATED`, `PAYMENT`…) no se
   inventa un motivo: va vacío salvo que la persona haya escrito uno. Una regla de
   sistema se identifica por `system_rule` y no recibe texto inventado.
@@ -861,6 +876,22 @@ El modelo `accounts.User` se configura desde la primera migración para permitir
 
 El flujo de alta de ranchos independientes y administración de codueños se
 describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-codueños).
+
+### API-009: perfiles versionados y permisos por ámbito
+
+La política de dominio vive en `apps/accounts/access_policy.py` y reutiliza los
+modelos registrados con la etiqueta histórica `core` desde `apps.core.models`.
+`evaluate_access` aplica denegación por defecto y la intersección del perfil
+versionado, las concesiones del vínculo y su vigencia; también comprueba ámbito,
+afiliación, acreditación y el corte/estado de una captura offline. Las mutaciones
+`grant_vinculo_permissions` y `revoke_vinculo` vuelven a validar al actor y sus
+vínculos bajo bloqueo ordenado, aumentan `version`/`access_revision` y escriben
+la auditoría en la misma transacción.
+
+No se agregan rutas HTTP en API-009. El flujo HTTP de revocación del codueño que
+ya existe en API-011 conserva su operación/idempotencia y auditoría propias; la
+política general no duplica ese endpoint. Las pruebas específicas están en
+`apps/accounts/test_access_policy.py` y usan PostgreSQL.
 
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 

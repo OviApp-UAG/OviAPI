@@ -96,6 +96,30 @@ altas concurrentes, reintentos, vigencia y retiro. Usan sesiones de Django,
 vistas reales y PostgreSQL. El inicio de sesión de producto y el trámite de
 afiliación pertenecen a sus respectivas entregas.
 
+## API-006 · Sesiones y bloqueo por inactividad
+
+Las rutas del producto aceptan Ovi JWT con comprobación de cuenta y sesión central;
+una cookie de sesión Django del administrador no permite consultar ranchos ni evitar
+la revocación de `auth/logout-all/`.
+
+Las consultas, sondeos y renovaciones WEB no reinician la actividad. El cliente
+comunica interacción explícita mediante `POST /api/v1/auth/activity/` con cuerpo
+vacío, Bearer, refresh actual de la misma sesión y CSRF. La señal usa el reloj
+del servidor; no desbloquea una sesión ni concede autenticación reciente.
+El portal debe emitirla únicamente ante interacción del usuario, nunca desde
+tareas de fondo. El contrato de integración se detalla en el README.
+
+`apps.accounts.test_sessions` cubre cookies antiguas, bloqueo a los 30 minutos
+con sondeo y renovación automáticos, actividad explícita, CSRF, cookie ajena o
+consumida, y la carrera entre actividad y renovación sobre PostgreSQL. Las
+mutaciones de sesión bloquean usuario, sesión y token en ese orden.
+`accounts.0009_merge_sessions_and_accreditation` une las dos ramas de migraciones
+sin eliminar sesiones ni acreditaciones.
+
+La verificación reproducible es `python tools/verificar.py --concurrencia hilos`
+con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
+queda acreditado por una ejecución con hilos en Windows.
+
 ## Ensayo de concurrencia
 
 ```powershell

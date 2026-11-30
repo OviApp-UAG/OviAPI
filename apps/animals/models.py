@@ -64,6 +64,7 @@ class Animal(BaseRegistro):
     estimation_date = models.DateField(null=True, blank=True)
     breeder = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="bred_animals")
     observations = models.CharField(max_length=2000, blank=True, default="")
+    evidence = models.ManyToManyField('core.EvidenceFile', blank=True)
 
     class Meta:
         app_label = 'core'
@@ -93,6 +94,7 @@ class EstanciaAnimal(BaseRegistro):
     custodian = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="estancias_custodiadas")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="OPEN")
     exit_date = models.DateField(null=True, blank=True)
+    entry_lactation = models.CharField(max_length=30, null=True, blank=True)
     corral = models.ForeignKey(Corral, on_delete=models.PROTECT, null=True, blank=True, related_name="estancias")
 
     def clean(self):
