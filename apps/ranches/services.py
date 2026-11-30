@@ -426,38 +426,34 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
 
 
 @transaction.atomic
-def revoke_owner(actor, ranch_id, member_id, values, request_id):
-    kind = 'OWNER_REVOKE'
-    permission = PermissionCode.VINCULO_REVOKE_CO_OWNER
-    require_ranch_access(actor, ranch_id, permission, owner=True)
-    fingerprint, replay = operation_replay(actor, kind, values, [ranch_id, member_id])
-    ranch = lock_ranch(ranch_id)
-    require_ranch_access(actor, ranch_id, permission, owner=True)
-    link = Vinculo.objects.filter(pk=member_id, ranch=ranch, profile='OWNER').first()
-    if link is None:
+def revoke_member(actor, ranch_id, member_id, values, request_id, *, authorization):
+    from apps.accounts.account_lifecycle import revoke_ranch_link
+    from apps.accounts.revocation_adapters import REVOCATION_PERMISSIONS
+    from apps.accounts.sensitive_action_policy import ActingSessionState
+
+    session = authorization.acting_session()
+    if (session is None or session.state is not ActingSessionState.ACTIVE
+            or authorization.user_pk_for(session.identity) != actor.pk):
+        raise NotAuthenticated()
+    target = Vinculo.objects.filter(pk=member_id, ranch_id=ranch_id, scope_type='RANCH').first()
+    if target is None:
         raise NotFound()
-    if actor.pk != ranch.official_owner_id or link.user_id == ranch.official_owner_id:
+    permission = REVOCATION_PERMISSIONS.get(target.profile)
+    if permission is None:
         raise PermissionDenied()
+    require_ranch_access(actor, ranch_id, permission, owner=True)
+    kind = 'OWNER_REVOKE' if target.profile == 'OWNER' else 'MEMBER_REVOKE'
+    fingerprint, replay = operation_replay(actor, kind, values, [ranch_id, member_id])
     if replay is not None:
         return replay
+    ranch = lock_ranch(ranch_id)
 
-    assert_version(link, values)
-    now = timezone.now()
-    if link.status != 'ACTIVE' or link.valid_from > now or (link.valid_until and link.valid_until <= now):
-        raise StateConflict()
-    before = {'status': link.status, 'valid_until': link.valid_until, 'access_revision': link.access_revision}
-    link.status = 'REVOKED'
-    link.valid_until = now
-    link.revocation_reason = values['motivo']
-    link.access_revision += 1
-    link.version += 1
-    link.updated_by = actor
-    link.save(update_fields=[
-        'status', 'valid_until', 'revocation_reason', 'access_revision', 'version', 'updated_by', 'updated_at',
-    ])
-    body = member_data(link)
-    operation = confirm_operation(actor, ranch, kind, values, fingerprint, link, body)
-    audit_snapshot(link, 'REVOKE', actor, ranch, operation, request_id, {
-        'status': link.status, 'valid_until': link.valid_until, 'access_revision': link.access_revision,
-    }, before=before, motivo=values['motivo'])
-    return body
+    def record(link):
+        return confirm_operation(actor, ranch, kind, values, fingerprint, link, member_data(link))
+
+    revoked = revoke_ranch_link(
+        ranch_id=ranch_id, link_id=member_id, reason=values['motivo'],
+        authorization=authorization, base_version=values['base_version'],
+        record_operation=record, request_id=request_id,
+    )
+    return member_data(revoked)

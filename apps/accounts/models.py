@@ -83,6 +83,10 @@ class User(AbstractUser):
             models.CheckConstraint(condition=Q(version__gte=1), name="user_version_positive"),
         ]
 
+    @property
+    def allows_protected_access(self):
+        return self.is_active and self.status == "ACTIVE"
+
     def save(self, *args, **kwargs):
         if not self.username:
             self.username = opaque_username()

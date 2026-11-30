@@ -135,11 +135,19 @@ class RanchLifecycleTests(TestCase):
 
         authenticate_client(self.client, self.partner)
         revoke(ranch['id'], outsider_link, 403)
-        authenticate_client(self.client, self.official)
+        official_session = authenticate_client(self.client, self.official)
         other = self.create_ranch(nombre='Segundo rancho', upp=None)
         revoke(other['id'], partner_link, 404)
         operation_id = str(uuid4())
-        first = revoke(ranch['id'], partner_link, 200, operation_id=operation_id)
+        from unittest.mock import patch
+        from apps.accounts.sensitive_action_policy import ActingIdentity, ReinforcedEvidence, Factor, EvidenceOrigin, Freshness
+        evidence = ReinforcedEvidence(
+            ActingIdentity(self.official.public_id, official_session.pk),
+            Factor.AUTHENTICATOR_TOTP, EvidenceOrigin.REAUTHENTICATION, Freshness.CURRENT,
+        )
+        # Simulate only the trusted MFA attestation; JWT, permissions and writes are real.
+        with patch('apps.accounts.session_adapters.evidence_for_sensitive_policy', return_value=evidence):
+            first = revoke(ranch['id'], partner_link, 200, operation_id=operation_id)
         replay = revoke(ranch['id'], partner_link, 200, operation_id=operation_id)
         self.assertEqual(first['data'], replay['data'])
         self.assertEqual(first['data']['status'], 'REVOKED')

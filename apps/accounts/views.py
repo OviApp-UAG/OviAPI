@@ -388,7 +388,10 @@ class MeView(APIView):
 
     def _response_data(self, user):
         current = services.now()
-        return own_user_data(user, memberships=self._memberships(user, current))
+        return {
+            **own_user_data(user, memberships=self._memberships(user, current)),
+            'contact_verification_required': settings.CONTACT_VERIFICATION_REQUIRED,
+        }
 
     def get(self, request):
         _session_required(request)

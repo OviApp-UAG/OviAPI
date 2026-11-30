@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.access_policy import PermissionCode, ProfileCode, filter_authorized_ranch_ids
 from apps.accounts.parsers import SafeJSONParser
+from apps.accounts.revocation_adapters import RanchRevocationContext
 
 from . import serializers as inputs
 from . import services as ranches
@@ -122,9 +123,9 @@ class RanchMembersView(RanchAPIView):
 
 class CoOwnerRevokeView(RanchAPIView):
     def post(self, request, ranch_id, member_id):
-        ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_REVOKE_CO_OWNER, owner=True)
-        return Response(ranches.revoke_owner(
+        return Response(ranches.revoke_member(
             request.user, ranch_id, member_id, self.input(inputs.ReasonOperation), request_id_for(request),
+            authorization=RanchRevocationContext(request, link_id=member_id),
         ))
 
 
