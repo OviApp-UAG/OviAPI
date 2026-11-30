@@ -861,6 +861,135 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
   quita el servicio pero la `CHECK` de la base depende de la configuración de
   caracteres de PostgreSQL.
 
+## API-021: parto y crías atómicos e idempotentes
+
+[OviAPI #30](https://github.com/OviApp-UAG/OviAPI/issues/30). Desarrolla RF-06 y
+RNF-07 (A-05 y A-06) sobre la ruta `POST /api/v1/ranches/{ranch_id}/births/`, que
+API-012 ya había conectado con el servicio atómico de API-002. Esta entrega no
+agrega rutas, modelos ni migraciones: cambia qué devuelve esa ruta y qué pasa
+cuando la misma operación se repite. La lógica está en
+`apps/reproduction/births.py`.
+
+### Qué garantiza
+
+- **Una sola transacción.** El parto, sus crías (ficha, estancia, folio, filiación,
+  peso o faltante), el consumo de la reserva, la evidencia adjunta, la auditoría,
+  la operación y el resultado que se devolverá se confirman juntos. Si falla
+  cualquier cría o cualquier paso posterior, no queda nada: ni el parto, ni la
+  primera cría, ni la operación, y la reserva sigue vigente. Como la operación
+  también se revierte, el mismo envío se puede repetir con su misma identidad.
+- **El total sale de la lista.** No existe un contador de crías en la entrada: un
+  campo como `cantidad` se rechaza con 400. Cancelar una ficha antes del alta es
+  cosa del dispositivo; al servidor solo llegan las fichas que quedaron, y
+  `nacidos_vivos` y `mortinatos` se calculan de las fichas guardadas. Una lista
+  vacía se rechaza: no se guarda un parto sin crías (REGLAS 3.1).
+- **Mortinato.** Conserva su ficha, su folio y su madre, y cuenta en `mortinatos`,
+  pero no suma al inventario vivo ni a las entradas de la conciliación, y su
+  ficha responde `estado_inventario: DEAD`. No se le exige peso ni un faltante
+  de peso.
+- **Repetir devuelve lo mismo.** Con el mismo `operation_id` y el mismo contenido
+  la ruta devuelve el resultado que quedó guardado con la operación, con el mismo
+  estado HTTP y un `request_id` nuevo. No vuelve a ejecutar ni a validar: el
+  resultado no cambia aunque después se retire al responsable, cambie el custodio
+  oficial, se retire un código del catálogo, venza la reserva, se corrija una cría
+  o se anule el parto. La unicidad es por cuenta, sin importar el dispositivo.
+- **Antes de repetir se revisa el acceso de hoy** (ADR-005): cuenta activa y
+  permiso `birth.capture` vigente en el rancho, dentro de la misma transacción
+  (ADR-004). Sin ese permiso la repetición responde 403 o 404 y no entrega el
+  resultado.
+- **La misma identidad con otra cosa es 409** `IDEMPOTENCY_CONFLICT`, sin tocar
+  el primer resultado: otro contenido, otro rancho, o una identidad que ya usó
+  otro tipo de operación.
+
+La huella de la operación se calcula solo con el contenido que envió el cliente
+(todo el cuerpo menos `operation_id`). Antes incluía datos que resuelve el
+servidor, como el custodio oficial, y un reintento legítimo podía recibir 409.
+
+### Respuesta y acuse
+
+`data` es el Parto de DOC-002 §1.6.2.F: `id`, `version`, `created_at`,
+`updated_at`, `tipo: "BIRTH"`, `status`, `fecha_efectiva`, `hora_efectiva` (la
+que se envió, o `null`), `responsable_id`, `actor_id`, `madre_id`,
+`gestacion_id`, `nacidos_vivos`, `mortinatos`, `crias` y `client_refs`.
+
+- `crias` trae, en el orden capturado, la ficha de cada cría como la devuelve
+  `GET ranches/{id}/animals/{animal_id}/` para quien capturó (los bloques de
+  sanidad y reproducción dependen de sus permisos), más `updated_at`,
+  `fecha_ingreso`, `condicion_nacimiento`, `faltantes` y `evidence_ids`.
+- `client_refs` relaciona cada `client_ref` del dispositivo con su `animal_id`.
+
+`meta.receipt` es el acuse de ADR-005, con cinco campos y sin el expediente:
+
+```json
+{
+  "operation_id": "00000000-0000-4000-8000-000000000014",
+  "status": "EVIDENCE_PENDING",
+  "received_at": "2026-11-17T18:00:00.123456Z",
+  "resource_id": "00000000-0000-4000-8000-000000000017",
+  "resource_version": 1
+}
+```
+
+| Respuesta | `status` del acuse | Significado |
+|---|---|---|
+| 201 | `CONFIRMED` | Parto y crías guardados, con evidencia del parto adjunta |
+| 201 | `EVIDENCE_PENDING` | Parto y crías guardados; ninguna cría tiene archivo adjunto. No hay que repetir el alta |
+| 202 | `UNDER_REVIEW` | Posible duplicado o excepción institucional (reglas de API-012): la captura quedó en revisión y no creó animales. `resource_id` es el de la revisión |
+
+`operation_id`, `received_at`, `resource_id` y `resource_version` son los que se
+guardaron con la operación. El `status` del 201 se lee al responder: pasa de
+`EVIDENCE_PENDING` a `CONFIRMED` cuando alguna cría del parto tiene evidencia.
+
+Un rechazo (400, 403, 404 o 409) no lleva acuse, porque no deja operación
+guardada; ver «Límites de esta entrega».
+
+### Cómo se prueba
+
+`apps/reproduction/test_parto_atomico.py` usa la vista real, sesiones reales y
+PostgreSQL: forma del resultado y del acuse, A-05 (tres fichas menos una
+cancelada), mortinato e inventario, 20 reintentos, repetición después de cada
+cambio posterior, permiso retirado, las tres variantes del 409, siete defectos
+distintos en la segunda cría, tres fallos internos a media escritura y tres
+casos con peticiones simultáneas por conexiones separadas.
+
+```powershell
+.\.venv\Scripts\python.exe manage.py test apps.reproduction.test_parto_atomico
+```
+
+El ensayo de concurrencia agrega cuatro comprobaciones por la ruta real, con
+reserva vigente (ver [docs/VERIFICACIONES.md](docs/VERIFICACIONES.md#api-021--parto-y-crías-atómicos-e-idempotentes)).
+
+### Límites de esta entrega
+
+- **Entrega sin conexión.** `POST sync/operations/` y la autorización offline son
+  de API-028, que no está integrado. Aquí solo queda la ruta en línea. Cuando ese
+  canal despache partos debe llamar a `apps.reproduction.births.submit` o
+  reproducir su orden (identidad, permiso, repetición), para no abrir una segunda
+  ruta que ignore el registro de operaciones.
+- **Un rechazo no deja acuse durable.** ADR-005 pide conservar también los
+  rechazos de negocio. Hoy el rechazo revierte la operación junto con el parto, la
+  identidad no se consume y la respuesta de error no trae `meta.receipt`
+  (DOC-002 §1.6.14.B lo muestra con `REJECTED`). Guardarlo cambia el contrato de
+  corrección (una captura corregida necesitaría otro `operation_id` y
+  `supersedes_operation_id`), así que se deja para el canal de entrega.
+- **Consulta del acuse.** `GET sync/operations/{operation_id}/` tampoco existe:
+  tras perder la respuesta, el cliente recupera el resultado reenviando la misma
+  operación.
+- **Operaciones anteriores a esta entrega.** Los partos confirmados antes
+  conservan su huella anterior y no tienen resultado guardado; repetir una de esas
+  operaciones responde 409. No hay datos de producción en ese caso.
+- **Quién actualiza el acuse.** Completar la evidencia (API-020) y resolver una
+  revisión de duplicado (`duplicate-reviews/`, sin implementar) deben mantener el
+  acuse. El de evidencia ya se refleja si el archivo se adjunta a las crías; el de
+  una revisión resuelta seguirá diciendo `UNDER_REVIEW` hasta que exista esa ruta.
+- **Faltantes declarados.** El servicio de API-002 solo guarda el faltante de
+  peso. Otros faltantes que declare una cría (por ejemplo `evidence_ids`) se
+  validan pero no se guardan, y por eso no aparecen en `faltantes` de la
+  respuesta, que muestra lo que realmente quedó en la base.
+- **Reglas de API-012 que no cambian.** Qué se manda a revisión (posible
+  duplicado, rancho afiliado fuera del mes o sin gestación), la reserva y la
+  elegibilidad de la madre siguen como estaban.
+
 ## Estructura
 
 ```text

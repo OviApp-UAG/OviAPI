@@ -120,6 +120,61 @@ La verificación reproducible es `python tools/verificar.py --concurrencia hilos
 con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
 queda acreditado por una ejecución con hilos en Windows.
 
+## API-021 · Parto y crías atómicos e idempotentes
+
+[OviAPI #30](https://github.com/OviApp-UAG/OviAPI/issues/30) (RF-06, RNF-07, A-05 y
+A-06) sobre la ruta real `POST /api/v1/ranches/{ranch_id}/births/`. El
+comportamiento y sus límites están en el README, «API-021: parto y crías atómicos
+e idempotentes». No agrega migraciones.
+
+```bash
+python manage.py test apps.reproduction.test_parto_atomico --noinput
+```
+
+Las 30 pruebas usan la vista real, sesiones JWT reales y PostgreSQL; tres de ellas
+lanzan peticiones simultáneas por conexiones separadas.
+
+| Qué se comprueba | Casos | Esperado |
+|---|---|---|
+| Parto de dos crías | RF-06, DOC-002 §1.6.2.F, ADR-005 | 201 con el Parto del contrato (conteos, crías en el orden capturado, `client_refs`) y `meta.receipt` de cinco campos; en base 1 parto, 2 crías, 2 estancias, 2 folios, 2 pesos, 1 operación con ese mismo resultado guardado y 1 evento `BIRTH_CREATED` |
+| Tres fichas menos una cancelada | A-05 | Dos fichas y total dos; ningún animal sin parto, estancia y folio; ninguna solicitud de corrección ni revisión; un contador en la entrada se rechaza con 400; una lista vacía no guarda parto |
+| Mortinato | RF-06, REGLAS 3.1 | Cuenta en `mortinatos`, conserva ficha, folio y madre, responde `DEAD`, y no aparece en el inventario vivo, en el listado ni en las entradas de la conciliación; no se le exige peso |
+| El mismo envío 20 veces más | A-06, RNF-07 | 21 respuestas 201 con el mismo `data` y el mismo acuse, cada una con su `request_id`; ninguna fila nueva |
+| Repetir después de un cambio posterior | A-06, ADR-005 | El mismo resultado tras cambiar el custodio oficial, retirar al responsable, retirar un código del catálogo, vencer la reserva, corregir una cría o anular el parto; también desde otro dispositivo de la misma cuenta |
+| Repetir sin permiso vigente | ADR-005, ADR-004 | 403 al quitar `birth.capture` y 403 o 404 al retirar el vínculo; la respuesta no trae el resultado ni el acuse |
+| La misma identidad con otra cosa | A-06, ADR-005 | 409 `IDEMPOTENCY_CONFLICT` sin filas nuevas con otro contenido (4 variantes), en otro rancho o si la identidad es de otro tipo de operación; desde otra cuenta es un parto independiente |
+| Segunda cría inválida | A-06, RNF-07 | Con 7 defectos distintos (peso cero, viva sin peso ni faltante, folio repetido en el parto, folio ocupado, código fuera del catálogo, padre interno inexistente, responsable del faltante ajeno): el error que corresponde, cero filas y la reserva sigue `ACTIVE` |
+| Fallo interno a media escritura | RNF-07, ADR-005 | Al fallar la escritura de la segunda cría, la auditoría o el guardado del resultado: 500, cero filas, sin operación y con la reserva vigente; el mismo envío repetido después se confirma una sola vez |
+| Otra captura del mismo parto | REGLAS 3.5, ADR-005 | 202 con acuse `UNDER_REVIEW` y sin animales; repetirla devuelve lo mismo |
+| Peticiones simultáneas | A-06, RNF-07 | 20 envíos a la vez de la misma operación: 20 respuestas 201 iguales y 1 parto. Dos operaciones distintas del mismo parto a la vez: una 201 y una 202, 1 cría. El mismo folio en dos partos a la vez: una 201 y un 409, 1 fila |
+
+### Cómo se sabe que detectan fallos
+
+El 2026-11-30, en el árbol de trabajo sobre `ffe2e4c`, se quitó un control a la vez,
+se corrió `manage.py test apps.reproduction.test_parto_atomico` y se restauró el
+archivo con `git checkout`. Con cada control en su lugar las 30 pasan.
+
+| Control quitado | Resultado |
+|---|---|
+| Repetición temprana del resultado guardado (el reintento vuelve a validar y a ejecutar) | Código 1: 13 pruebas fallan |
+| Huella solo del contenido del cliente (vuelve la huella con datos del servidor) | Código 1: 11 pruebas fallan |
+| Guardado del resultado con la operación | Código 1: 12 pruebas fallan |
+| Revisión del permiso vigente antes de repetir | Código 1: falla la del permiso retirado |
+| Comparación del rancho de la operación | Código 1: falla la de otro rancho |
+| Comparación del tipo de operación | Código 1: error en la de otro tipo de operación. La primera versión de esa prueba **no lo detectaba** (la huella distinta ya daba 409); se le agregó el caso con la misma huella |
+| Comparación de la huella al repetir | Código 1: fallan las 4 variantes de otro contenido |
+| `@transaction.atomic` de la ruta | Código 1: 1 falla y 3 errores (resultado sin guardar con el parto ya escrito y las tres simultáneas) |
+| Estado del acuse según la evidencia (siempre `CONFIRMED`) | Código 1: 2 pruebas fallan |
+| Conteo de mortinatos calculado de las fichas | Código 1: 2 pruebas fallan |
+| Orden de las fichas como se capturaron | Código 1: 2 pruebas fallan |
+| Exclusión del mortinato del inventario vivo (`apps/animals/projections.py`) | Código 1: 2 pruebas fallan |
+| `meta.receipt` en la respuesta de la vista | Código 1: 12 pruebas con error |
+
+Y en el ensayo de concurrencia en modo `hilos`, quitando la repetición temprana o
+el guardado del resultado: código 1 en los dos casos, con «parto de dos crías por
+la ruta del producto» y «misma operación con otro contenido» en FALLÓ (1 respuesta
+201 y 39 con 409); las otras 26 pasaron.
+
 ## Ensayo de concurrencia
 
 ```powershell
@@ -193,6 +248,17 @@ Comprobaciones de API-055 (auditoría inmutable), sobre los mismos servicios rea
 Además, una fila **INFORMATIVA** (no pasa ni falla): «Privilegios de la cuenta de base de datos sobre la auditoría» registra si la cuenta del ensayo es superusuario, dueña de `core_auditoria` o de sus funciones, o tiene `TRUNCATE`. Con cualquiera de ellos la inmutabilidad se puede saltar (ver README, «API-055», «Lo que no impide»); en desarrollo y en CI hoy es así, y corregirlo es tarea de OPS.
 
 La lectura de la auditoría en el ensayo usa su ruta propia (`/api/ensayo/conteos/?auditoria_recurso=<uuid>`): las rutas del producto `R/audit-events/` y `A/history/` no existen (ver «Casos pendientes»).
+
+Comprobaciones de API-021 por las rutas reales `POST ranches/{id}/births/` y `POST ranches/{id}/animals/{animal_id}/birth-reservations/`, con la cuenta, el rancho y las madres de ensayo de partos (ver «Datos y secretos de ensayo»). Las ráfagas se liberan a la vez con una barrera y corren en ambos modos.
+
+| Comprobación | Casos | Concurrencia | Esperado |
+|---|---|---|---|
+| Parto de dos crías por la ruta del producto, con reserva, reenviado | A-06, RF-06, RNF-07, ADR-005 | Una reserva vigente por su ruta real; el mismo parto 20 veces a la vez y 20 más | 40 HTTP 201 con el mismo Parto y el mismo acuse `EVIDENCE_PENDING` (cinco campos, `received_at` en UTC, apunta al parto y su versión); 2 nacidos vivos y `client_refs` en el orden de las crías; en base 1 parto, 2 crías, 2 folios, 2 pesos, 1 operación, 1 evento `BIRTH_CREATED` y la reserva `CONSUMED` |
+| Misma operación con otro contenido por la ruta del producto | A-06, ADR-005 | 10 envíos simultáneos con otro peso y después 1 con el contenido original | 10 HTTP 409 `IDEMPOTENCY_CONFLICT` sin acuse ni filas nuevas; el original sigue devolviendo el primer resultado y el primer acuse |
+| Segunda cría inválida a media transacción por la ruta del producto | A-06, RF-06, RNF-07 | 10 envíos simultáneos de un parto cuya segunda cría declara un padre interno inexistente (se detecta al guardar su filiación, con la primera cría ya escrita) | 10 HTTP 404 `NOT_FOUND` sin acuse; cero filas: ni parto, ni primera cría, ni operación, ni revisión |
+| Capturas distintas del mismo parto enviadas a la vez | RF-06, RNF-07, REGLAS 3.5, ADR-005 | 8 operaciones distintas de la misma madre y fecha, con folios distintos, a la vez | Exactamente 1 HTTP 201 y 7 HTTP 202 `UNDER_REVIEW`, cada una con su acuse; 1 parto, 1 cría y 7 revisiones: las capturas en revisión no agregan animales |
+
+El estado de la reserva y las revisiones de una madre se leen por la ruta propia `/api/ensayo/conteos/?madre=<uuid>&reserva=<uuid>`. El reparto de estas ráfagas entre procesos queda en el detalle de la evidencia, sin exigirlo.
 
 El segundo desafío del teléfono en disputa debe esperar el intervalo de 60 s por destino; para no alargar la corrida, el primero se pide al empezar el ensayo y el conductor solo espera lo que falte. Los códigos los genera el servicio real; el conductor los lee del buzón de ensayo (ver abajo).
 
@@ -275,6 +341,7 @@ Cada corrida escribe en `build/evidencia/` un Markdown y un JSON con fecha y hor
 - **La autenticación de ensayo no es una sesión.** Identifica a una de tres cuentas sintéticas, sin contraseña utilizable, mediante el encabezado `X-Ensayo-Cuenta`. Solo existe con `settings_ensayo`.
 - **Rutas reales de verificación en el ensayo.** API-006 configura autenticación JWT con consulta en línea; el ensayo de concurrencia conserva además `AutenticacionEnsayoVerificacion` para las cuentas sintéticas `qa-ensayo-vf-NN` (teléfono `+52 33 1200 NNNN` y correo `@example.invalid`, declarados y sin verificar), solo con `OVIAPI_ENSAYO_ACTIVO`. Esa clase actúa en las tres rutas de verificación y no autentica otras rutas. `accounts.test_sessions` cubre el flujo JWT, cookie y CSRF del producto; el ensayo usa la cuenta sintética por separado.
 - **Entrega de códigos de ensayo.** `ensayo.entrega.EntregaEnsayo` guarda el código que generó el servicio real en la tabla `ensayo_codigoensayo` de la base de ensayo, dentro de la misma transacción del desafío, y el conductor lo lee por `/api/ensayo/verificacion/`. Se niega a funcionar (503 sin crear desafío) sin `OVIAPI_ENSAYO_ACTIVO`, sin la app `ensayo` instalada o con una base que no termine en `_ensayo`. En `accounts/` no hay código fijo ni atajo.
+- **Rutas reales de partos y reservas (API-021).** Con el mismo mecanismo, `settings_ensayo` agrega al final `AutenticacionEnsayoPartos`: solo actúa en las rutas `births` y `birth-reservations` del espacio de nombres v1, solo acepta `qa-ensayo-us-p` y exige `OVIAPI_ENSAYO_ACTIVO`. No emite sesión: entrega el dispositivo sintético fijo de esa cuenta, que es lo que la reserva y el parto comparan. El rancho `U(9)`, su dueña (con los permisos de su perfil en el vínculo y una identidad pública fija), el catálogo `PELIBUEY`/`BLANCO` y sus tres madres son ficticios y solo existen en la base `*_ensayo`; la base común de API-004 no cambia. Las demás rutas del rancho siguen exigiendo la sesión del producto (`ensayo/tests.py` lo comprueba).
 - **Proceso que atendió.** `ensayo.middleware.ProcesoEnsayoMiddleware` agrega `X-Ensayo-Pid` y `X-Ensayo-Hilo` a cada respuesta para medir el reparto también en las rutas del producto. Con otra configuración se niega a cargarse.
 - **La imagen de producción no lleva material de ensayo.** `.dockerignore` excluye `.env`, `build`, `.github`, `tools`, `ensayo`, `config/settings_ensayo.py`, el cargador sintético `load_d4_parto` y los archivos de prueba. En la imagen no se puede correr `manage.py test`; en desarrollo `compose.yaml` monta el repositorio y todo sigue disponible.
 - **`core/test_configuracion.py`** falla si alguien rompe estas reglas: un `.env` real versionado, un secreto con formato de credencial en `.env.example`, una variable de `settings.py` sin documentar en la plantilla, una configuración de producción que arranque con clave vacía o de desarrollo, `DEBUG` verdadero por omisión, rutas o apps de ensayo en la configuración normal, o material de ensayo dentro de la imagen. Cada prueba se comprobó rompiendo su regla a propósito.
@@ -286,10 +353,13 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Caso | Motivo |
 |---|---|
 | A-03 completo: elevación propia y consulta del rancho B rechazadas por la API | No existen rutas de negocio con la autenticación del producto ni permisos por ámbito; `Vinculo` solo existe como modelo |
-| A-06 por la ruta del producto, con reserva vigente | No existe la ruta de partos del producto ni la de reservas |
-| A-06 sin conexión, por `sync/operations/` | No existe esa ruta ni la autorización offline |
-| Acuse durable de rechazos y conflictos | Ver «Defectos encontrados», punto 1 |
-| Revisión de cuenta, sesión y permisos antes de repetir un acuse | No hay sesión ni permisos del producto que revisar |
+| A-06 sin conexión, por `sync/operations/` | No existe esa ruta ni la autorización offline (API-028, sin integrar). El parto en línea sí se ensaya por su ruta real desde API-021 |
+| Acuse durable de rechazos y conflictos | Ver «Defectos encontrados», punto 1. API-021 no lo cambia: en la ruta del producto un rechazo tampoco deja operación ni acuse. Corresponde al canal de entrega (API-028 y API-029) |
+| Revisión de cuenta, sesión y permisos antes de repetir un acuse, bajo el servidor | La ruta de partos ya lo hace (API-021) y se prueba con sesiones reales en `apps/reproduction/test_parto_atomico.py`. El ensayo entra con su autenticación sintética, sin sesión ni vínculo que retirar a media corrida |
+| Consulta del acuse por `GET sync/operations/{operation_id}/` | No existe (API-028). Tras perder la respuesta de un parto, el resultado se recupera reenviando la misma operación |
+| Acuse de un parto en revisión ya resuelta | `duplicate-reviews/` no existe: el acuse de una captura en revisión dice `UNDER_REVIEW` hasta que esa ruta lo actualice |
+| Parto con evidencia adjuntada después | Adjuntar la evidencia a un parto ya guardado es de API-020. El acuse pasa a `CONFIRMED` cuando alguna cría tiene archivo; solo se probó con la evidencia enviada en el mismo parto |
+| A-06 por la ruta del producto con la sesión real, bajo el servidor | El ensayo no inicia la sesión JWT de API-006 en las rutas de partos: usa la cuenta de ensayo de partos. Los permisos sí son los del vínculo (política de API-009) |
 | A-24: combinar campos independientes o conservar la propuesta rechazada | `update_versioned` no combina (ADR-005 decide no hacerlo en la primera implementación); conservar la propuesta corresponde a los clientes |
 | Reinicio controlado de Gunicorn con peticiones en curso | Requiere el artefacto de despliegue de OPS-002 |
 | Configuración efectiva dentro del contenedor | Ver «Defectos encontrados», punto 4 |
@@ -324,6 +394,12 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 9. **Fecha efectiva del parto sin tipar** (API-002, `core/services.py`, `create_birth_atomic`): tras validar la fecha, `effective_date` se reasigna con el texto original del cuerpo. La hora (`effective_time`) también llegaba sin validar; **corregido en `testing` con el PR #68**, que la valida como hora con zona y la combina con la fecha. Desde entonces la auditoría del parto copia ese mismo instante (revisión del PR #71).
 10. **Motivo de revocación y de folio más cortos que el contrato** (API-002, `core/models.py`, líneas 114 y 252): `Vinculo.revocation_reason` y `FolioEstancia.motivo` admiten 500 caracteres; el tipo Motivo de CONTRATOS_API §1.6.2 admite hasta 1,000. **Corregido en `testing` con el PR #68** (1,000 caracteres, editando `core/0001`).
 11. **Borrado en cascada de las crías de un parto** (API-002, `core/models.py`, línea 400): `CriaParto.birth` usa `CASCADE`. Ninguna ruta borra partos, pero REGLAS 7.1 descarta borrar hechos guardados; `PROTECT` sería coherente con el resto del esquema. **Corregido en `testing` con el PR #68** (`PROTECT`).
+
+Puntos encontrados durante API-021 en código que no es de esa tarea. No se corrigieron; se registran para sus responsables:
+
+12. **Los faltantes declarados que no son de peso no se guardan** (API-002/API-012, `apps/reproduction/services.py`, `create_birth_atomic`). La ruta valida el responsable de cada faltante, pero el servicio solo crea el de peso. Una cría con `faltantes` de `evidence_ids` o de `sexo` responde 201 con `faltantes: []`, y una cría con sexo `UNDETERMINED` se acepta sin faltante declarado. DOC-002 §1.6.14.B devuelve el faltante de `evidence_ids` con su estado; REGLAS 3.1 pide estado y responsable por cada faltante. Comprobado el 2026-11-30 con una prueba desechable.
+13. **Un mortinato se puede reservar y declarar como madre** (API-012/API-023, `apps/reproduction/reservations.py` y `births.py`). El mortinato conserva una estancia `OPEN`; el inventario lo excluye por proyección, pero la reserva y el parto leen la estancia directamente y solo miran sexo, estado de registro y hechos de muerte o salida. Con una mortinata hembra, `birth-reservations/` responde 201 y `births/` también. Comprobado el 2026-11-30 con una prueba desechable. La elegibilidad de la madre no es de API-021.
+14. **Dos textos quedaron atrás** (API-003 y API-004): en el README, «Errores» dice que la conexión del servicio de parto con la vista «queda pendiente»; y el pendiente «A-03 completo» del ensayo y de esta página dice que no existen rutas de negocio con permisos por ámbito. Ambas cosas existen desde que `testing` integró API-009 y API-012.
 
 ## Registro de evidencia
 
@@ -369,4 +445,6 @@ Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin co
 - La detección de las comprobaciones de API-005 se demostró rompiendo controles a mano (tabla en «Cómo se sabe que el ensayo detecta fallos»), no con un canario permanente. Quitar solo el `select_for_update` del desafío no se detecta, porque otros dos bloqueos lo cubren.
 - La imagen Docker se construyó y se revisó a mano una vez; la prueba automática de `.dockerignore` interpreta sus reglas, no construye la imagen.
 - No mide capacidad: memoria, CPU y latencias bajo carga corresponden a OPS-010.
+- API-021 se ensayó en modo `hilos` en Windows (un solo proceso). No se corrió en `gthread`: aquí no hay Docker y Gunicorn no corre en Windows; el flujo de GitHub lo ejecuta al abrir el Pull Request. Las pruebas con peticiones simultáneas de `test_parto_atomico.py` sí usan conexiones separadas a PostgreSQL, pero dentro de un proceso.
+- API-021: la entrega sin conexión, el acuse de un rechazo y la consulta del acuse no existen todavía (ver «Casos pendientes»); lo comprobado es la ruta en línea.
 - API-055: la inmutabilidad se comprobó con la cuenta de base de datos de desarrollo y de CI, que es dueña de las tablas; con ella `TRUNCATE` y desactivar disparadores siguen siendo posibles. El rastro de permisos, resoluciones y anulaciones se probó con los modelos y el servicio, no por rutas del producto, que no existen.
