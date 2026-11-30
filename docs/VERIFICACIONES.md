@@ -131,17 +131,22 @@ e idempotentes». No agrega migraciones.
 python manage.py test apps.reproduction.test_parto_atomico --noinput
 ```
 
-Las 30 pruebas usan la vista real, sesiones JWT reales y PostgreSQL; tres de ellas
-lanzan peticiones simultáneas por conexiones separadas.
+Son 36 pruebas. Usan la vista real, sesiones JWT reales y PostgreSQL, salvo una que
+llama directo al servicio; tres lanzan peticiones simultáneas por conexiones
+separadas.
 
 | Qué se comprueba | Casos | Esperado |
 |---|---|---|
-| Parto de dos crías | RF-06, DOC-002 §1.6.2.F, ADR-005 | 201 con el Parto del contrato (conteos, crías en el orden capturado, `client_refs`) y `meta.receipt` de cinco campos; en base 1 parto, 2 crías, 2 estancias, 2 folios, 2 pesos, 1 operación con ese mismo resultado guardado y 1 evento `BIRTH_CREATED` |
+| Parto de dos crías | RF-06, DOC-002 §1.6.2.F, ADR-005 | 201 con el parto, sus conteos, las crías en el orden capturado, `client_refs` e instantes en UTC con `Z`, y `meta.receipt` de cinco campos; en base 1 parto, 2 crías, 2 estancias, 2 folios, 2 pesos, 1 operación con ese mismo resultado guardado y 1 evento `BIRTH_CREATED` |
+| Parto con gestación y sin hora | DOC-002 §1.6.14.B, §1.6.2.B | `gestacion_id` ligado al parto y `hora_efectiva: null`, sin fabricar una hora |
+| Evidencia y estado del acuse | ADR-005, REGLAS 3.1 | Con la foto enviada en el parto: `CONFIRMED` y la misma foto en todas las crías. Sin foto: `EVIDENCE_PENDING`, que sigue así con un archivo de otro propósito o con la foto en una sola cría, y pasa a `CONFIRMED` cuando todas la tienen; `data` no cambia |
+| Faltantes declarados | REGLAS 3.1, DOC-002 §1.6.2.D, ADR-008 | Los de `evidence_ids`, `sexo`, `padre` y `peso_nacimiento_kg` se guardan y vuelven con su nombre público, estado `PENDING` y responsable. Con 8 faltantes que no se pueden guardar (otro campo, nombre interno, dato que sí viene, peso de un mortinato, repetido): 400 en `crias[1].faltantes` y cero filas |
 | Tres fichas menos una cancelada | A-05 | Dos fichas y total dos; ningún animal sin parto, estancia y folio; ninguna solicitud de corrección ni revisión; un contador en la entrada se rechaza con 400; una lista vacía no guarda parto |
 | Mortinato | RF-06, REGLAS 3.1 | Cuenta en `mortinatos`, conserva ficha, folio y madre, responde `DEAD`, y no aparece en el inventario vivo, en el listado ni en las entradas de la conciliación; no se le exige peso |
-| El mismo envío 20 veces más | A-06, RNF-07 | 21 respuestas 201 con el mismo `data` y el mismo acuse, cada una con su `request_id`; ninguna fila nueva |
-| Repetir después de un cambio posterior | A-06, ADR-005 | El mismo resultado tras cambiar el custodio oficial, retirar al responsable, retirar un código del catálogo, vencer la reserva, corregir una cría o anular el parto; también desde otro dispositivo de la misma cuenta |
+| El mismo envío 20 veces más, con los datos de D4-PARTO | A-06, RNF-07, ACEPTACION §11.4.7 | La trabajadora captura y es la responsable; madre `QA-MADRE-001` nacida el 2024-01-01 e ingresada el 2026-10-01; parto del 2026-11-10 a las 18:00 UTC sin gestación previa y con la reserva obtenida por su ruta. 21 respuestas 201 con el mismo `data` y el mismo acuse, cada una con su `request_id`; ninguna fila nueva y la reserva consumida una vez. Los identificadores son aleatorios, no los `U(6001)` del documento |
+| Repetir después de un cambio posterior | A-06, ADR-005 | El mismo resultado tras cambiar el custodio oficial, retirar al responsable, retirar un código del catálogo, corregir una cría o anular el parto; también desde otro dispositivo de la misma cuenta y con la reserva ya consumida |
 | Repetir sin permiso vigente | ADR-005, ADR-004 | 403 al quitar `birth.capture` y 403 o 404 al retirar el vínculo; la respuesta no trae el resultado ni el acuse |
+| Repetir con menos permisos de lectura | ADR-005, DOC-002 §1.6.2.F | Al quitar `reproduction.read` y `health.read` las fichas pierden esos bloques y nada más; al quitar `animal.read` no viaja `crias` y quedan el parto, los conteos y `client_refs`; el acuse no cambia y lo guardado sigue completo. Quien captura solo con `birth.capture` recibe lo mismo desde la primera respuesta |
 | La misma identidad con otra cosa | A-06, ADR-005 | 409 `IDEMPOTENCY_CONFLICT` sin filas nuevas con otro contenido (4 variantes), en otro rancho o si la identidad es de otro tipo de operación; desde otra cuenta es un parto independiente |
 | Segunda cría inválida | A-06, RNF-07 | Con 7 defectos distintos (peso cero, viva sin peso ni faltante, folio repetido en el parto, folio ocupado, código fuera del catálogo, padre interno inexistente, responsable del faltante ajeno): el error que corresponde, cero filas y la reserva sigue `ACTIVE` |
 | Fallo interno a media escritura | RNF-07, ADR-005 | Al fallar la escritura de la segunda cría, la auditoría o el guardado del resultado: 500, cero filas, sin operación y con la reserva vigente; el mismo envío repetido después se confirma una sola vez |
@@ -150,30 +155,37 @@ lanzan peticiones simultáneas por conexiones separadas.
 
 ### Cómo se sabe que detectan fallos
 
-El 2026-11-30, en el árbol de trabajo sobre `ffe2e4c`, se quitó un control a la vez,
+El 2026-11-30, en el árbol de trabajo sobre `a5ab306`, se quitó un control a la vez,
 se corrió `manage.py test apps.reproduction.test_parto_atomico` y se restauró el
-archivo con `git checkout`. Con cada control en su lugar las 30 pasan.
+archivo con `git checkout`. Con cada control en su lugar las 36 pasan.
 
 | Control quitado | Resultado |
 |---|---|
-| Repetición temprana del resultado guardado (el reintento vuelve a validar y a ejecutar) | Código 1: 13 pruebas fallan |
-| Huella solo del contenido del cliente (vuelve la huella con datos del servidor) | Código 1: 11 pruebas fallan |
-| Guardado del resultado con la operación | Código 1: 12 pruebas fallan |
-| Revisión del permiso vigente antes de repetir | Código 1: falla la del permiso retirado |
+| Repetición temprana del resultado guardado (el reintento vuelve a validar y a ejecutar) | Código 1: 18 pruebas fallan |
+| Huella solo del contenido del cliente (vuelve la huella con datos del servidor) | Código 1: 15 pruebas fallan |
+| Guardado del resultado con la operación | Código 1: 17 pruebas fallan |
+| Revisión del permiso vigente antes de repetir | Código 1: falla la del permiso de captura retirado |
 | Comparación del rancho de la operación | Código 1: falla la de otro rancho |
 | Comparación del tipo de operación | Código 1: error en la de otro tipo de operación. La primera versión de esa prueba **no lo detectaba** (la huella distinta ya daba 409); se le agregó el caso con la misma huella |
 | Comparación de la huella al repetir | Código 1: fallan las 4 variantes de otro contenido |
 | `@transaction.atomic` de la ruta | Código 1: 1 falla y 3 errores (resultado sin guardar con el parto ya escrito y las tres simultáneas) |
-| Estado del acuse según la evidencia (siempre `CONFIRMED`) | Código 1: 2 pruebas fallan |
-| Conteo de mortinatos calculado de las fichas | Código 1: 2 pruebas fallan |
-| Orden de las fichas como se capturaron | Código 1: 2 pruebas fallan |
+| Estado del acuse según la evidencia (siempre `CONFIRMED`) | Código 1: 3 pruebas fallan |
+| Evidencia de parto en todas las crías (basta cualquier archivo en una) | Código 1: falla la del acuse pendiente |
+| Conteo de mortinatos calculado de las fichas | Código 1: 3 pruebas fallan |
+| Orden de las fichas como se capturaron | Código 1: 3 pruebas fallan |
 | Exclusión del mortinato del inventario vivo (`apps/animals/projections.py`) | Código 1: 2 pruebas fallan |
-| `meta.receipt` en la respuesta de la vista | Código 1: 12 pruebas con error |
+| `meta.receipt` en la respuesta de la vista | Código 1: 15 pruebas con error |
+| Filtro de lo visible al repetir | Código 1: falla la de permisos de lectura retirados |
+| Filtro de lo visible en la primera respuesta | Código 1: falla la de captura sin lectura de fichas |
+| Guardado de los faltantes declarados | Código 1: falla la de faltantes guardados |
+| Rechazo del faltante que no corresponde | Código 1: fallan los 8 casos |
+| Nombre público del faltante de peso | Código 1: falla la del peso faltante |
+| Instante UTC en `created_at` de cada cría | Código 1: falla la del parto de dos crías |
 
-Y en el ensayo de concurrencia en modo `hilos`, quitando la repetición temprana o
-el guardado del resultado: código 1 en los dos casos, con «parto de dos crías por
-la ruta del producto» y «misma operación con otro contenido» en FALLÓ (1 respuesta
-201 y 39 con 409); las otras 26 pasaron.
+Y en el ensayo de concurrencia en modo `hilos` (sobre `ffe2e4c`), quitando la
+repetición temprana o el guardado del resultado: código 1 en los dos casos, con
+«parto de dos crías por la ruta del producto» y «misma operación con otro
+contenido» en FALLÓ (1 respuesta 201 y 39 con 409); las otras 26 pasaron.
 
 ## Ensayo de concurrencia
 
@@ -359,7 +371,7 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Consulta del acuse por `GET sync/operations/{operation_id}/` | No existe (API-028). Tras perder la respuesta de un parto, el resultado se recupera reenviando la misma operación |
 | Acuse de un parto en revisión ya resuelta | `duplicate-reviews/` no existe: el acuse de una captura en revisión dice `UNDER_REVIEW` hasta que esa ruta lo actualice |
 | Parto con evidencia adjuntada después | Adjuntar la evidencia a un parto ya guardado es de API-020. El acuse pasa a `CONFIRMED` cuando alguna cría tiene archivo; solo se probó con la evidencia enviada en el mismo parto |
-| A-06 por la ruta del producto con la sesión real, bajo el servidor | El ensayo no inicia la sesión JWT de API-006 en las rutas de partos: usa la cuenta de ensayo de partos. Los permisos sí son los del vínculo (política de API-009) |
+| A-06 bajo el servidor con los datos literales de D4-PARTO y la sesión real | El ensayo ejercita la ruta real con datos equivalentes (rancho `U(9)`, su dueña `qa-ensayo-us-p` y la madre `U(9001)`), no con la madre `U(6001)` ni la trabajadora US-W: esa madre ya recibe el parto de la ruta de ensayo, y un segundo parto suyo en la misma fecha iría a revisión. Tampoco inicia la sesión JWT de API-006; los permisos sí son los del vínculo (política de API-009). El escenario D4-PARTO con trabajadora, reserva y sesión real se prueba en `apps/reproduction/test_parto_atomico.py`, fuera del servidor |
 | A-24: combinar campos independientes o conservar la propuesta rechazada | `update_versioned` no combina (ADR-005 decide no hacerlo en la primera implementación); conservar la propuesta corresponde a los clientes |
 | Reinicio controlado de Gunicorn con peticiones en curso | Requiere el artefacto de despliegue de OPS-002 |
 | Configuración efectiva dentro del contenedor | Ver «Defectos encontrados», punto 4 |
@@ -397,7 +409,7 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 
 Puntos encontrados durante API-021 en código que no es de esa tarea. No se corrigieron; se registran para sus responsables:
 
-12. **Los faltantes declarados que no son de peso no se guardan** (API-002/API-012, `apps/reproduction/services.py`, `create_birth_atomic`). La ruta valida el responsable de cada faltante, pero el servicio solo crea el de peso. Una cría con `faltantes` de `evidence_ids` o de `sexo` responde 201 con `faltantes: []`, y una cría con sexo `UNDETERMINED` se acepta sin faltante declarado. DOC-002 §1.6.14.B devuelve el faltante de `evidence_ids` con su estado; REGLAS 3.1 pide estado y responsable por cada faltante. Comprobado el 2026-11-30 con una prueba desechable.
+12. **El servicio de parto solo guarda el faltante de peso, y la ruta no exige declarar los demás** (API-002/API-012, `apps/reproduction/services.py`, `create_birth_atomic`). Antes de API-021 una cría con `faltantes` de `evidence_ids` o de `sexo` respondía 201 y el faltante se perdía. API-021 ya guarda en la ruta los de `evidence_ids`, `sexo` y `padre` y rechaza los que no puede guardar, pero no cambió el servicio (lo guarda como `birth_weight` y lo traduce al responder) ni volvió obligatorio declarar: una cría con sexo `UNDETERMINED` o un parto sin evidencia se aceptan sin su faltante. REGLAS 3.1 pide estado y responsable por cada faltante. Comprobado el 2026-11-30 con una prueba desechable.
 13. **Un mortinato se puede reservar y declarar como madre** (API-012/API-023, `apps/reproduction/reservations.py` y `births.py`). El mortinato conserva una estancia `OPEN`; el inventario lo excluye por proyección, pero la reserva y el parto leen la estancia directamente y solo miran sexo, estado de registro y hechos de muerte o salida. Con una mortinata hembra, `birth-reservations/` responde 201 y `births/` también. Comprobado el 2026-11-30 con una prueba desechable. La elegibilidad de la madre no es de API-021.
 14. **Dos textos quedaron atrás** (API-003 y API-004): en el README, «Errores» dice que la conexión del servicio de parto con la vista «queda pendiente»; y el pendiente «A-03 completo» del ensayo y de esta página dice que no existen rutas de negocio con permisos por ámbito. Ambas cosas existen desde que `testing` integró API-009 y API-012.
 
