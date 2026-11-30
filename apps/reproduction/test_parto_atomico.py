@@ -376,16 +376,27 @@ class PartoAtomicoTests(BaseParto, TestCase):
         self.assertEqual(conteos(), escrito)
 
     def test_operation_id_usado_por_otro_tipo_de_operacion_es_conflicto(self):
+        from apps.core.domain import json_data
+        from apps.reproduction.serializers import BirthInput
+        from apps.synchronization.services import fingerprint_payload
         cuerpo = self.cuerpo([ficha('QA-CRIA-001')])
-        Operacion.objects.create(
-            operation_id=cuerpo['operation_id'], author=self.duena, ranch=self.rancho, kind='RANCH_UPDATE',
-            normalized_fingerprint='b' * 64, status='CONFIRMED', received_at=timezone.now(),
-            resource_id=self.rancho.pk, resource_version=2, response_data={'id': str(self.rancho.pk)})
-        antes = conteos()
-        respuesta = self.enviar(cuerpo)
-        self.assertEqual(respuesta.status_code, 409, respuesta.content)
-        self.assertEqual(respuesta.json()['error']['code'], 'IDEMPOTENCY_CONFLICT')
-        self.assertEqual(conteos(), antes)
+        entrada = BirthInput(data=cuerpo)
+        self.assertTrue(entrada.is_valid(), entrada.errors)
+        misma_huella = fingerprint_payload(json_data(
+            {k: v for k, v in entrada.validated_data.items() if k != 'operation_id'}))
+        # Ni siquiera con la misma huella: la identidad ya pertenece a otra operación.
+        for huella in ('b' * 64, misma_huella):
+            with self.subTest(misma_huella=huella == misma_huella):
+                Operacion.objects.all().delete()
+                Operacion.objects.create(
+                    operation_id=cuerpo['operation_id'], author=self.duena, ranch=self.rancho, kind='RANCH_UPDATE',
+                    normalized_fingerprint=huella, status='CONFIRMED', received_at=timezone.now(),
+                    resource_id=self.rancho.pk, resource_version=2, response_data={'id': str(self.rancho.pk)})
+                antes = conteos()
+                respuesta = self.enviar(cuerpo)
+                self.assertEqual(respuesta.status_code, 409, respuesta.content)
+                self.assertEqual(respuesta.json()['error']['code'], 'IDEMPOTENCY_CONFLICT')
+                self.assertEqual(conteos(), antes)
 
     def test_mismo_operation_id_desde_otra_cuenta_es_un_parto_independiente(self):
         cuerpo = self.cuerpo([ficha('QA-CRIA-001')])
