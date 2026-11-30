@@ -8,6 +8,8 @@ from rest_framework import serializers
 from rest_framework.exceptions import ErrorDetail, ValidationError
 
 from .contacts import ContactFormatError, normalize_email, normalize_phone
+from apps.core.versioning import BaseVersionField
+
 from .services import CODE_DIGITS, current_privacy_notice_version
 
 
@@ -104,6 +106,43 @@ class StrictBooleanField(serializers.BooleanField):
         return data
 
 
+class UUID4Field(serializers.UUIDField):
+    """UUID v4 in its canonical string form; never coerce JSON integers."""
+
+    def to_internal_value(self, value):
+        if not isinstance(value, str) or re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value) is None:
+            self.fail('invalid')
+        result = super().to_internal_value(value)
+        if result.version != 4:
+            self.fail('invalid')
+        return result
+
+
+class LoginSerializer(StrictSerializer):
+    identifier = StrictCharField(trim_whitespace=False, min_length=1, max_length=254)
+    password = StrictCharField(trim_whitespace=False, min_length=1, max_length=128, write_only=True)
+    client_type = serializers.ChoiceField(choices=("WEB", "MOBILE"))
+    device_id = UUID4Field()
+    device_name = StrictCharField(max_length=120, required=False, allow_blank=True, default="")
+
+
+class RefreshSerializer(StrictSerializer):
+    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=4096, required=False)
+
+
+class LogoutSerializer(StrictSerializer):
+    refresh_token = StrictCharField(trim_whitespace=False, min_length=1, max_length=4096, required=False)
+
+
+class ReauthenticateSerializer(StrictSerializer):
+    password = StrictCharField(trim_whitespace=False, min_length=1, max_length=128, write_only=True)
+
+
+class MePatchSerializer(StrictSerializer):
+    nombre = NameField(min_length=2, max_length=120)
+    base_version = BaseVersionField()
+
+
 class RegisterSerializer(StrictSerializer):
     nombre = NameField(min_length=2, max_length=120)
     telefono = PhoneField()
@@ -148,7 +187,7 @@ class ConfirmVerificationSerializer(StrictSerializer):
     code = CodeField()
 
 
-def own_user_data(user):
+def own_user_data(user, memberships=None):
     """Usuario propio (DOC-002 §1.6.2.F). Nunca incluye contraseña ni hash."""
     return {
         'id': str(user.public_id),
@@ -160,8 +199,7 @@ def own_user_data(user):
         'email': user.email,
         'phone_verified': user.phone_verified,
         'email_verified': user.email_verified,
-        # API-005 no crea vínculos; los ámbitos llegan por invitación (RF-04).
-        'memberships': [],
+        'memberships': memberships or [],
     }
 
 

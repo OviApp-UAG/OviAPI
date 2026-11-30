@@ -16,6 +16,8 @@ from django.urls import resolve
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.accounts.test_helpers import authenticate_client
+
 from apps.accounts.access_policy import PROFILE_CATALOG
 from apps.accounts.credentials import ProfessionalAccreditation
 from apps.animals.models import Animal, EstanciaAnimal, FolioEstancia
@@ -132,7 +134,7 @@ class IntegratedDatabaseTests(TestCase):
         AnimalCatalogValue.objects.create(kind='COLOR', code='BLANCO', version='1.0', label='Color sintético QA')
         self.animal, self.stay = seed_animal(self.owner, self.ranch)
         self.client = APIClient()
-        self.client.force_login(self.owner)
+        authenticate_client(self.client, self.owner)
         self.root = f'/api/v1/ranches/{self.ranch.pk}'
         self.animal_root = f'{self.root}/animals/{self.animal.pk}'
 
@@ -149,15 +151,15 @@ class IntegratedDatabaseTests(TestCase):
         ProfessionalAccreditation.objects.create(user=vet, ranch=self.ranch, reference='Verificación sintética QA',
             verified_by=self.owner, valid_from=timezone.now() - timedelta(days=1))
         client = APIClient()
-        client.force_login(vet)
+        authenticate_client(client, vet)
         return vet, client
 
     def test_worker_invitation_is_durable_and_registration_does_not_accept(self):
         worker = get_user_model().objects.create_user(nombre='Trabajador QA', phone='+12025550143')
         invitation = self.post(f'{self.root}/invitations/', {'telefono': worker.phone, 'profile': 'WORKER', 'permissions': ['animal.read']})
         client = APIClient()
-        client.force_login(worker)
-        self.assertEqual(client.get('/api/v1/invitations/').json()['data'], [])
+        authenticate_client(client, worker)
+        self.assertEqual(client.get('/api/v1/invitations/').status_code, 403)
         worker.phone_verified = True
         worker.save(update_fields=['phone_verified'])
         self.assertEqual(len(client.get('/api/v1/invitations/').json()['data']), 1)

@@ -16,7 +16,7 @@ from rest_framework.exceptions import NotAuthenticated, NotFound, PermissionDeni
 from apps.accounts.access_policy import PermissionCode, evaluate_access
 from apps.accounts.credentials import DatabaseAccreditationReader
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
-from apps.accounts.serializers import StrictSerializer
+from apps.accounts.serializers import StrictSerializer, UUID4Field
 from apps.animals.models import Animal, EstanciaAnimal
 from apps.core.exceptions import StateConflict
 from apps.ranches.models import Ranch, Vinculo
@@ -132,16 +132,6 @@ def evidence_for(ranch_id, ids, purposes):
     if len(files) != len(ids):
         raise ValidationError({'evidence_ids': 'La evidencia no está confirmada o no corresponde al ámbito/propósito.'})
     return files
-
-
-class UUID4Field(serializers.UUIDField):
-    def to_internal_value(self, value):
-        if not isinstance(value, str) or re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value) is None:
-            self.fail('invalid')
-        result = super().to_internal_value(value)
-        if result.version != 4:
-            self.fail('invalid')
-        return result
 
 
 class StrictDate(serializers.DateField):

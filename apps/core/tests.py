@@ -258,7 +258,9 @@ class APIErrorTests(APIAssertions, SimpleTestCase):
         response = self.client.get('/api/test/basic/')
         self.assert_api_error(response, 401, 'AUTHENTICATION_REQUIRED')
         self.assertEqual(response['WWW-Authenticate'], 'Basic realm="api"')
-        self.assert_api_error(self.client.get('/api/test/session/'), 403, 'PERMISSION_DENIED')
+        response = self.client.get('/api/test/session/')
+        self.assert_api_error(response, 401, 'AUTHENTICATION_REQUIRED')
+        self.assertEqual(response['WWW-Authenticate'], 'Bearer')
         self.assert_api_error(self.client.get('/api/test/errors/forbidden/'), 403, 'PERMISSION_DENIED')
 
     def test_conflict_unavailability_and_retry_headers(self):
