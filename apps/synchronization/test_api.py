@@ -58,13 +58,14 @@ class OfflineSyncApiTests(APITestCase):
              for p in PermissionCode]
         except Exception as exc:
             self.fail(f"effective-permission scan raised {type(exc).__name__}: {exc}")
-        response = self.client.post("/api/v1/sync/authorization/", {"ranch_ids": [str(self.ranch.pk)]}, format="json")
+        response = self.client.post("/api/v1/sync/authorization/", {"device_id": str(self.session.device_id),
+            "ranch_ids": [str(self.ranch.pk), str(self.ranch.pk)], "sections": ["INVENTORY"]}, format="json")
         self.assertEqual(response.status_code, 201, response.data)
         return AutorizacionOffline.objects.get(pk=response.data["data"]["id"])
 
     def payload(self, auth, **overrides):
         instant = timezone.now()
-        payload = {"operation_id": str(uuid4()), "authorization_id": str(auth.pk), "ranch_id": str(self.ranch.pk),
+        payload = {"operation_id": str(uuid4()), "authorization_id": str(auth.pk), "device_id": str(self.session.device_id), "ranch_id": str(self.ranch.pk),
             "kind": "ISOLATION_CREATE", "base_version": None, "fecha_efectiva": instant.date().isoformat(),
             "capture_context": {"declared_at": instant.isoformat(), "server_reference_at": instant.isoformat(),
                 "monotonic_elapsed_ms": 0, "boot_context_id": str(uuid4()), "time_confidence": "CONTRASTABLE"},
@@ -77,10 +78,14 @@ class OfflineSyncApiTests(APITestCase):
         self.assertLessEqual(auth.expires_at, auth.issued_at + timedelta(days=7))
         short_session, short_token = self.make_session(self.user, timezone.now()+timedelta(days=2))
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {short_token}")
-        response = self.client.post("/api/v1/sync/authorization/", {"ranch_ids": [str(self.ranch.pk)]}, format="json")
+        response = self.client.post("/api/v1/sync/authorization/", {"device_id": str(short_session.device_id),
+            "ranch_ids": [str(self.ranch.pk)], "sections": ["INVENTORY"]}, format="json")
         self.assertEqual(response.status_code, 201, response.data)
         capped = AutorizacionOffline.objects.get(pk=response.data["data"]["id"])
         self.assertEqual(capped.expires_at, short_session.absolute_expires_at)
+        self.assertEqual(capped.user_id, self.user.pk)
+        self.assertEqual(capped.session_id, short_session.pk)
+        self.assertEqual(capped.device_id, short_session.device_id)
 
     def test_authorization_expiration_does_not_change_when_new_session_is_issued(self):
         auth = self.issue_authorization()
@@ -118,10 +123,16 @@ class OfflineSyncApiTests(APITestCase):
         data = self.payload(auth)
         first = self.client.post("/api/v1/sync/operations/", data, format="json")
         altered = {**data, "payload": {"motivo": "different"}}
+        operation = Operacion.objects.get(author=self.user, operation_id=data["operation_id"])
+        fingerprint_before, status_before, response_before = operation.normalized_fingerprint, operation.status, operation.response_data
         conflict = self.client.post("/api/v1/sync/operations/", altered, format="json")
         self.assertEqual(first.status_code, 202)
         self.assertEqual(conflict.status_code, 409)
         self.assertEqual(Operacion.objects.filter(author=self.user, operation_id=data["operation_id"]).count(), 1)
+        operation.refresh_from_db()
+        self.assertEqual(operation.normalized_fingerprint, fingerprint_before)
+        self.assertEqual(operation.status, status_before)
+        self.assertEqual(operation.response_data, response_before)
 
     def test_clock_discrepancy_requires_review_and_post_cutoff_is_rejected(self):
         auth = self.issue_authorization()
@@ -132,8 +143,10 @@ class OfflineSyncApiTests(APITestCase):
         auth.expires_at = timezone.now()-timedelta(minutes=1)
         auth.save(update_fields=["expires_at"])
         late = self.payload(auth)
-        late["capture_context"]["server_reference_at"] = (auth.expires_at+timedelta(minutes=3)).isoformat()
-        late["capture_context"]["declared_at"] = late["capture_context"]["server_reference_at"]
+        estimate = auth.server_reference_at + timedelta(days=1)
+        late["capture_context"]["server_reference_at"] = estimate.isoformat()
+        late["capture_context"]["declared_at"] = estimate.isoformat()
+        late["capture_context"]["monotonic_elapsed_ms"] = 24 * 60 * 60 * 1000
         self.assertEqual(self.client.post("/api/v1/sync/operations/", late, format="json").status_code, 403)
 
     def test_audit_failure_rolls_back_operation_record(self):
@@ -143,3 +156,39 @@ class OfflineSyncApiTests(APITestCase):
             with self.assertRaises(RuntimeError):
                 self.client.post("/api/v1/sync/operations/", data, format="json")
         self.assertFalse(Operacion.objects.filter(author=self.user, operation_id=data["operation_id"]).exists())
+
+    def test_strict_unknown_fields_bad_json_shape_and_batch_limit(self):
+        bad_auth = {"device_id": str(self.session.device_id), "ranch_ids": [str(self.ranch.pk)],
+            "sections": ["INVENTORY"], "admin": True}
+        self.assertEqual(self.client.post("/api/v1/sync/authorization/", bad_auth, format="json").status_code, 400)
+        self.assertEqual(self.client.post("/api/v1/sync/authorization/", ["not", "object"], format="json").status_code, 400)
+        too_many = {"device_id": str(self.session.device_id), "ranch_ids": [str(uuid4()) for _ in range(51)],
+            "sections": ["INVENTORY"]}
+        self.assertEqual(self.client.post("/api/v1/sync/authorization/", too_many, format="json").status_code, 400)
+        auth = self.issue_authorization()
+        data = self.payload(auth)
+        data["unexpected"] = "no"
+        self.assertEqual(self.client.post("/api/v1/sync/operations/", data, format="json").status_code, 400)
+        data = self.payload(auth)
+        data["base_version"] = -1
+        self.assertEqual(self.client.post("/api/v1/sync/operations/", data, format="json").status_code, 400)
+
+    def test_integrity_error_race_replays_existing_receipt_or_conflicts(self):
+        auth = self.issue_authorization()
+        data = self.payload(auth)
+        first = self.client.post("/api/v1/sync/operations/", data, format="json")
+        self.assertEqual(first.status_code, 202)
+        from django.db import IntegrityError
+        with patch("apps.synchronization.views.Operacion.objects.create", side_effect=IntegrityError("race")):
+            # Force the initial idempotency lookup to miss; collision recovery then
+            # sees the durable row committed by the competing request.
+            real_filter = Operacion.objects.filter
+            calls = {"count": 0}
+            def racing_filter(*args, **kwargs):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    return real_filter(author=self.other, operation_id=data["operation_id"])
+                return real_filter(*args, **kwargs)
+            with patch("apps.synchronization.views.Operacion.objects.filter", side_effect=racing_filter):
+                replay = self.client.post("/api/v1/sync/operations/", data, format="json")
+        self.assertEqual(replay.status_code, 200)

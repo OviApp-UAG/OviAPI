@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import Http404
 from django.utils import timezone
 from rest_framework import serializers, status
@@ -27,6 +27,46 @@ KIND_PERMISSION = {
     "ANIMAL_CREATE": PermissionCode.ANIMAL_CAPTURE,
 }
 
+MAX_AUTHORIZED_RANCHES = 50
+MAX_MONOTONIC_ELAPSED_MS = 7 * 24 * 60 * 60 * 1000
+
+
+class StrictSerializer(serializers.Serializer):
+    def to_internal_value(self, data):
+        if not isinstance(data, dict):
+            raise serializers.ValidationError({"non_field_errors": ["Se requiere un objeto JSON."]})
+        unknown = set(data) - set(self.fields)
+        if unknown:
+            raise serializers.ValidationError({key: "Campo desconocido." for key in sorted(unknown)})
+        return super().to_internal_value(data)
+
+
+class AuthorizationInput(StrictSerializer):
+    device_id = serializers.UUIDField()
+    ranch_ids = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=MAX_AUTHORIZED_RANCHES)
+    sections = serializers.ListField(child=serializers.CharField(max_length=40), allow_empty=False)
+
+
+class CaptureContextInput(StrictSerializer):
+    declared_at = serializers.DateTimeField(required=False, allow_null=True)
+    server_reference_at = serializers.DateTimeField(required=False, allow_null=True)
+    monotonic_elapsed_ms = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=MAX_MONOTONIC_ELAPSED_MS)
+    boot_context_id = serializers.UUIDField(required=False, allow_null=True)
+    time_confidence = serializers.ChoiceField(choices=("CONTRASTABLE", "UNCERTAIN"), required=False, allow_null=True)
+
+
+class OperationsInput(StrictSerializer):
+    operation_id = serializers.UUIDField()
+    authorization_id = serializers.UUIDField()
+    device_id = serializers.UUIDField()
+    ranch_id = serializers.UUIDField()
+    kind = serializers.ChoiceField(choices=tuple(KIND_PERMISSION))
+    resource_id = serializers.UUIDField(required=False, allow_null=True)
+    base_version = serializers.IntegerField(required=False, allow_null=True, min_value=0)
+    fecha_efectiva = serializers.DateField()
+    capture_context = CaptureContextInput()
+    payload = serializers.DictField()
+
 
 def _datetime(value, field):
     if not isinstance(value, str):
@@ -51,27 +91,30 @@ class AuthorizationView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def post(self, request):
+        incoming = AuthorizationInput(data=request.data)
+        incoming.is_valid(raise_exception=True)
+        values = incoming.validated_data
         session = request.auth
         if (request.acting_session is None or request.acting_session.state is not ActingSessionState.ACTIVE
                 or session.user_id != request.user.pk or session.status != "ACTIVE"
                 or session.absolute_expires_at <= timezone.now()):
             raise PermissionDenied()
         # The request may select ranches, but all grants are recomputed by policy.
-        ranch_ids = request.data.get("ranch_ids", [])
-        if not isinstance(ranch_ids, list) or not ranch_ids:
-            raise serializers.ValidationError({"ranch_ids": "Indique al menos un ámbito."})
+        if values["device_id"] != session.device_id:
+            raise PermissionDenied()
+        ranch_ids = list(dict.fromkeys(values["ranch_ids"]))
         permissions = {}
-        for raw_id in ranch_ids:
-            try:
-                ranch_id = UUID(str(raw_id))
-            except (TypeError, ValueError):
-                raise serializers.ValidationError({"ranch_ids": "Ámbito inválido."})
+        revisions = {}
+        for ranch_id in ranch_ids:
             granted = [p.value for p in PermissionCode if evaluate_access(
                 request.user, Scope(ScopeKind.RANCH, ranch_id), p,
                 session=request.acting_session,
             ).allowed]
             if granted:
                 permissions[str(ranch_id)] = granted
+                from apps.core.models import Vinculo
+                revisions[str(ranch_id)] = Vinculo.objects.filter(user=request.user, ranch_id=ranch_id,
+                    scope_type="RANCH", status="ACTIVE").order_by("-access_revision").values_list("access_revision", flat=True).first() or 1
         if not permissions:
             raise PermissionDenied()
         now = timezone.now()
@@ -79,6 +122,7 @@ class AuthorizationView(APIView):
         auth = AutorizacionOffline.objects.create(
             user=request.user, session=session, device_id=session.device_id,
             scopes=list(permissions), effective_permissions=permissions,
+            access_revision=max(revisions.values(), default=1),
             server_reference_at=now, issued_at=now, expires_at=expires,
         )
         return Response({"success": True, "data": {"id": str(auth.pk), "scopes": auth.scopes,
@@ -91,21 +135,18 @@ class OperationsView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def post(self, request):
-        data = request.data
-        required = ("operation_id", "authorization_id", "base_version", "fecha_efectiva", "capture_context", "payload")
-        if any(key not in data for key in required):
-            raise serializers.ValidationError("Sobre de operación incompleto.")
+        incoming = OperationsInput(data=request.data)
+        incoming.is_valid(raise_exception=True)
+        data = incoming.validated_data
         now = timezone.now()
         try:
             auth = AutorizacionOffline.objects.select_related("session").get(
                 pk=data["authorization_id"], user=request.user, session=request.auth,
-                device_id=request.auth.device_id,
+                device_id=data["device_id"],
                 session__status="ACTIVE", session__absolute_expires_at__gt=now)
         except (AutorizacionOffline.DoesNotExist, ValueError):
             raise PermissionDenied("Autorización offline no vigente.")
         context = data["capture_context"]
-        if not isinstance(context, dict):
-            raise serializers.ValidationError({"capture_context": "Debe ser un objeto."})
         canonical = {key: value for key, value in data.items() if key not in ("request_id", "access_token", "refresh_token")}
         fingerprint = fingerprint_payload(canonical)
         with transaction.atomic():
@@ -114,18 +155,20 @@ class OperationsView(APIView):
                 if existing.normalized_fingerprint != fingerprint:
                     raise Conflict()
                 return Response({"success": True, "data": existing.response_data, "meta": {"receipt": existing.response_data}})
-            try:
-                ranch_id = UUID(str(data.get("ranch_id") or auth.scopes[0]))
-            except (TypeError, ValueError, IndexError):
-                raise serializers.ValidationError({"ranch_id": "Rancho requerido."})
+            ranch_id = data["ranch_id"]
             if str(ranch_id) not in auth.effective_permissions:
                 raise PermissionDenied()
-            declared = _datetime(context.get("declared_at"), "capture_context.declared_at")
-            reference = _datetime(context.get("server_reference_at"), "capture_context.server_reference_at")
+            declared = context.get("declared_at")
+            reference = auth.server_reference_at
             monotonic = context.get("monotonic_elapsed_ms")
             boot_id = context.get("boot_context_id")
-            if not isinstance(monotonic, int) or isinstance(monotonic, bool) or monotonic < 0:
-                raise serializers.ValidationError({"capture_context.monotonic_elapsed_ms": "Valor inválido."})
+            if monotonic is None or declared is None or context.get("server_reference_at") is None:
+                temporal_review = True
+                monotonic = monotonic or 0
+                declared = declared or reference
+            client_reference = context.get("server_reference_at")
+            if client_reference is None or abs(client_reference - reference) > timedelta(minutes=5):
+                temporal_review = True
             estimated = reference + timedelta(milliseconds=monotonic)
             discrepancy = abs(declared - estimated)
             lower_bound, upper_bound = estimated - discrepancy, estimated + discrepancy
@@ -133,7 +176,7 @@ class OperationsView(APIView):
             if lower_bound > cutoff:
                 raise PermissionDenied("La captura ocurrió después del corte de autorización.")
             temporal_review = lower_bound <= cutoff <= upper_bound or now > auth.expires_at or auth.revoked_at is not None
-            temporal_review = (discrepancy > timedelta(minutes=5)
+            temporal_review = temporal_review or (discrepancy > timedelta(minutes=5)
                                or not boot_id or context.get("time_confidence") != "CONTRASTABLE"
                                or temporal_review)
             kind = str(data.get("kind", ""))
@@ -153,6 +196,13 @@ class OperationsView(APIView):
             if not access.allowed:
                 raise PermissionDenied("La captura no estaba autorizada en el instante declarado.")
             temporal_review = temporal_review or access.requires_review
+            from apps.core.models import Vinculo
+            current_revision = Vinculo.objects.filter(user=request.user, scope_type="RANCH", ranch_id=ranch_id,
+                status="ACTIVE").order_by("-access_revision").values_list("access_revision", flat=True).first()
+            if current_revision is None:
+                raise PermissionDenied()
+            if current_revision != auth.access_revision:
+                temporal_review = True
             # No domain dispatcher is registered yet: never claim that a business
             # fact was applied when only its durable envelope was stored.
             status_code = "UNDER_REVIEW"
@@ -161,16 +211,26 @@ class OperationsView(APIView):
                 "received_at": timezone.now().isoformat(), "resource_id": None, "resource_version": None,
                 "requires_review": temporal_review}
             receipt["status"] = status_code
-            op = Operacion.objects.create(operation_id=data["operation_id"], author=request.user,
-                device_id=request.auth.device_id, ranch_id=ranch_id, kind=str(data.get("kind", "UNKNOWN"))[:40],
-                normalized_fingerprint=fingerprint, status=status_code, received_at=timezone.now(),
-                base_version=data["base_version"], offline_authorization=auth,
-                declared_client_at=declared, server_reference_at=reference,
-                monotonic_elapsed_ms=context.get("monotonic_elapsed_ms"), boot_context_id=context.get("boot_context_id"),
-                time_confidence=context.get("time_confidence"), response_data=receipt)
-            registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion="CREATE",
-                actor=request.user, operacion=op, despues={"status": status_code, "kind": kind,
-                "operation_id": str(op.operation_id)}, version_despues=1)
+            try:
+                with transaction.atomic():
+                    op = Operacion.objects.create(operation_id=data["operation_id"], author=request.user,
+                        device_id=request.auth.device_id, ranch_id=ranch_id, kind=kind,
+                        normalized_fingerprint=fingerprint, status=status_code, received_at=timezone.now(),
+                        base_version=data.get("base_version"), offline_authorization=auth,
+                        declared_client_at=declared, server_reference_at=reference,
+                        monotonic_elapsed_ms=context.get("monotonic_elapsed_ms"), boot_context_id=context.get("boot_context_id"),
+                        time_confidence=context.get("time_confidence"), response_data=receipt)
+                    registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion="CREATE",
+                        actor=request.user, operacion=op, despues={"status": status_code, "kind": kind,
+                        "operation_id": str(op.operation_id)}, version_despues=1)
+            except IntegrityError:
+                existing = Operacion.objects.filter(author=request.user, operation_id=data["operation_id"]).first()
+                if existing is None:
+                    raise
+                if existing.normalized_fingerprint != fingerprint:
+                    raise Conflict()
+                return Response({"success": True, "data": existing.response_data,
+                    "meta": {"receipt": existing.response_data}})
         return Response({"success": True, "data": op.response_data, "meta": {"receipt": op.response_data}},
                         status=202 if temporal_review else 201)
 
