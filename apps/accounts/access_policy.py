@@ -59,8 +59,10 @@ class PermissionCode(str, Enum):
     NUTRITION_MANAGE_DRAFT = "nutrition.manage_draft"
     NUTRITION_VALIDATE = "nutrition.validate"
     FINANCE_READ = "finance.read"
+    FINANCE_VIEW = "finance.view"
     FINANCE_CAPTURE = "finance.capture"
     FINANCE_AUTHORIZE = "finance.authorize"
+    FINANCE_CLOSE = "finance.close"
     MORTALITY_CAPTURE = "mortality.capture"
     MORTALITY_ANNUL_DIRECT = "mortality.annul_direct"
     MOVEMENT_READ = "movement.read"
@@ -101,7 +103,9 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
             PermissionCode.ISOLATION_READ, PermissionCode.ISOLATION_CAPTURE,
             PermissionCode.REPRODUCTION_READ, PermissionCode.REPRODUCTION_CAPTURE_EVENT,
             PermissionCode.NUTRITION_READ, PermissionCode.NUTRITION_MANAGE_DRAFT,
-            PermissionCode.FINANCE_READ, PermissionCode.FINANCE_CAPTURE, PermissionCode.FINANCE_AUTHORIZE,
+            PermissionCode.FINANCE_READ, PermissionCode.FINANCE_VIEW, PermissionCode.FINANCE_CAPTURE,
+            PermissionCode.FINANCE_AUTHORIZE,
+            PermissionCode.FINANCE_CLOSE,
             PermissionCode.MORTALITY_CAPTURE, PermissionCode.MORTALITY_ANNUL_DIRECT,
             PermissionCode.MOVEMENT_READ, PermissionCode.MOVEMENT_DRAFT,
             PermissionCode.MOVEMENT_CONFIRM, PermissionCode.MOVEMENT_ACCEPT,

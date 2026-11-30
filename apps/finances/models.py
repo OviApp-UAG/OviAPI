@@ -1,0 +1,99 @@
+import uuid
+
+from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+from apps.core.base_models import BaseRegistro
+
+
+class FinancialPeriod(models.Model):
+    OPEN = 'OPEN'
+    CLOSED = 'CLOSED'
+    STATUS_CHOICES = ((OPEN, 'Abierto'), (CLOSED, 'Cerrado'))
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    ranch = models.ForeignKey('core.Ranch', on_delete=models.PROTECT, related_name='financial_periods')
+    periodo = models.CharField(max_length=7)
+    status = models.CharField(max_length=8, choices=STATUS_CHOICES, default=OPEN)
+    version = models.PositiveIntegerField(default=1)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+                                  related_name='closed_financial_periods')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = 'core'
+        constraints = [
+            models.UniqueConstraint(fields=('ranch', 'periodo'), name='uniq_fin_period_ranch_month'),
+            models.CheckConstraint(condition=Q(version__gte=1), name='fin_period_version_positive'),
+        ]
+        ordering = ('-periodo',)
+
+
+class FinancialEntry(BaseRegistro):
+    INCOME = 'INCOME'
+    EXPENSE = 'EXPENSE'
+    PENDING = 'PENDING'
+    PAID = 'PAID'
+    TYPE_CHOICES = ((INCOME, 'Ingreso'), (EXPENSE, 'Egreso'))
+    PAYMENT_CHOICES = ((PENDING, 'Pendiente'), (PAID, 'Pagado'))
+
+    ranch = models.ForeignKey('core.Ranch', on_delete=models.PROTECT, related_name='financial_entries')
+    period = models.ForeignKey(FinancialPeriod, on_delete=models.PROTECT, related_name='entries')
+    operation_id = models.UUIDField(null=True, blank=True)
+    fecha_hecho = models.DateField()
+    tipo = models.CharField(max_length=8, choices=TYPE_CHOICES)
+    categoria_codigo = models.CharField(max_length=40)
+    descripcion = models.CharField(max_length=1000)
+    importe_mxn = models.DecimalField(max_digits=14, decimal_places=2)
+    estado_pago = models.CharField(max_length=8, choices=PAYMENT_CHOICES, default=PENDING)
+    fecha_pago = models.DateField(null=True, blank=True)
+    contraparte = models.CharField(max_length=120, null=True, blank=True)
+    animal_id = models.UUIDField(null=True, blank=True)
+    lote_id = models.UUIDField(null=True, blank=True)
+    movement_id = models.UUIDField(null=True, blank=True)
+    comprobante_id = models.UUIDField(null=True, blank=True)
+    is_proposal = models.BooleanField(default=False)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='financial_entries')
+
+    class Meta:
+        app_label = 'core'
+        constraints = [
+            models.UniqueConstraint(fields=('ranch', 'operation_id'), condition=Q(operation_id__isnull=False),
+                                    name='uniq_fin_entry_ranch_operation'),
+            models.CheckConstraint(condition=Q(importe_mxn__gt=0), name='fin_entry_amount_positive'),
+            models.CheckConstraint(condition=Q(version__gte=1), name='fin_entry_version_positive'),
+        ]
+        indexes = [models.Index(fields=('ranch', '-fecha_hecho', '-created_at'), name='fin_entry_ranch_date_idx')]
+
+    @property
+    def paid_amount_mxn(self):
+        from decimal import Decimal
+        return self.payments.aggregate(total=models.Sum('importe_mxn'))['total'] or Decimal('0.00')
+
+    @property
+    def outstanding_amount_mxn(self):
+        return self.importe_mxn - self.paid_amount_mxn
+
+
+class FinancialPayment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    entry = models.ForeignKey(FinancialEntry, on_delete=models.PROTECT, related_name='payments')
+    period = models.ForeignKey(FinancialPeriod, on_delete=models.PROTECT, related_name='payments')
+    operation_id = models.UUIDField(null=True, blank=True)
+    fecha_pago = models.DateField()
+    importe_mxn = models.DecimalField(max_digits=14, decimal_places=2)
+    responsable = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='financial_payments')
+    comprobante_id = models.UUIDField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        app_label = 'core'
+        constraints = [
+            models.UniqueConstraint(fields=('entry', 'operation_id'), condition=Q(operation_id__isnull=False),
+                                    name='uniq_fin_payment_entry_operation'),
+            models.CheckConstraint(condition=Q(importe_mxn__gt=0), name='fin_payment_amount_positive'),
+        ]
+        ordering = ('fecha_pago', 'created_at', 'id')
