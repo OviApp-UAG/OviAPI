@@ -47,6 +47,8 @@ REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
         *_REST_FRAMEWORK_NORMAL['DEFAULT_AUTHENTICATION_CLASSES'],
         'ensayo.autenticacion.AutenticacionEnsayoVerificacion',
+        # API-021: rutas reales de partos y reservas con la cuenta de ensayo de partos.
+        'ensayo.autenticacion.AutenticacionEnsayoPartos',
     ],
 }
 

@@ -106,10 +106,39 @@ CUENTAS_VERIFICACION = dict([
     *(_cuenta_vf(int(u[-2:]), 50) for u in VF_RECICLADO),
 ])
 
+# --- API-021: parto y crías por la ruta del producto ------------------------------------
+#
+# Rancho, cuenta y madres propios de estas comprobaciones: la ruta real exige permisos en el
+# vínculo, responsable identificado y catálogo central, que la base común no trae. La cuenta
+# entra a las rutas reales de partos y reservas por el encabezado de ensayo
+# (ensayo.autenticacion.AutenticacionEnsayoPartos), nunca otra.
+RANCHO_PARTOS = U(9)
+CUENTA_P = 'qa-ensayo-us-p'
+CUENTAS_PARTOS = {
+    CUENTA_P: {'nombre': 'Dueña QA P (ficticia)', 'correo': 'qa-109@example.invalid',
+               'public_id': U(9100), 'dispositivo': U(9099)},
+}
+CATALOGO_PARTOS = (('BREED', 'PELIBUEY'), ('COLOR', 'BLANCO'))
+MADRE_PARTO_REINTENTOS = U(9001)
+MADRE_PARTO_ROLLBACK = U(9002)
+MADRE_PARTO_DUPLICADO = U(9003)
+ANIMALES_PARTOS = (
+    (MADRE_PARTO_REINTENTOS, 'ENS-P-001'),
+    (MADRE_PARTO_ROLLBACK, 'ENS-P-002'),
+    (MADRE_PARTO_DUPLICADO, 'ENS-P-003'),
+)
+OPERACION_PARTO_REINTENTOS = U(9005)
+CRIAS_PARTO_REINTENTOS = (
+    {'client_ref': U(9006), 'folio': 'ENS-PC-001', 'sexo': 'FEMALE', 'peso_nacimiento_kg': 3.5},
+    {'client_ref': U(9007), 'folio': 'ENS-PC-002', 'sexo': 'MALE', 'peso_nacimiento_kg': 3.8},
+)
+
 DESCRIPCION = (
     'Base sintética de ensayo: ranchos ficticios A=U(1) y B=U(2); cuentas '
     f'{CUENTA_A} y {CUENTA_W} (rancho A) y {CUENTA_B} (rancho B), sin contraseña; '
     f'{len(ANIMALES)} hembras con estancia abierta y folio (madre D4-PARTO U(6001)/QA-MADRE-001 en A); '
     f'{len(CUENTAS_VERIFICACION)} cuentas de verificación (qa-ensayo-vf-NN) sin contraseña, con teléfono '
-    '+52 33 1200 NNNN y correo @example.invalid declarados y sin verificar.'
+    '+52 33 1200 NNNN y correo @example.invalid declarados y sin verificar; '
+    f'API-021: rancho ficticio U(9) con su dueña {CUENTA_P} (permisos de dueña en el vínculo), catálogo '
+    f'PELIBUEY/BLANCO y {len(ANIMALES_PARTOS)} hembras para la ruta real de partos.'
 )

@@ -120,7 +120,72 @@ def cargar_base_sintetica():
                     'updated_by': responsable,
                 },
             )
+        partos = cargar_partos_producto(User)
     return {
         'cuentas': len(cuentas), 'cuentas_verificacion': len(datos.CUENTAS_VERIFICACION),
-        'ranchos': len(ranchos), 'animales': len(datos.ANIMALES),
+        'ranchos': len(ranchos), 'animales': len(datos.ANIMALES), **partos,
     }
+
+
+def cargar_partos_producto(User):
+    """API-021: lo que la ruta real de partos exige y la base común no trae. Repetible.
+
+    Una dueña con los permisos de su perfil en el vínculo, identidad pública fija (el parto
+    declara a su responsable por ella), catálogo central de raza y color y sus propias madres.
+    """
+    from apps.animals.domain_models import AnimalCatalogValue
+    from apps.ranches.services import OWNER_PERMISSIONS
+
+    info = datos.CUENTAS_PARTOS[datos.CUENTA_P]
+    duena, creada = User.objects.get_or_create(
+        username=datos.CUENTA_P,
+        defaults={'nombre': info['nombre'], 'email': info['correo'], 'public_id': info['public_id']},
+    )
+    if creada:
+        duena.set_unusable_password()
+        duena.save(update_fields=['password'])
+    rancho, _ = Ranch.objects.get_or_create(
+        id=datos.RANCHO_PARTOS,
+        defaults={
+            'name': 'Rancho QA P sintético', 'country': 'México', 'state': 'Jalisco',
+            'municipality': 'Municipio QA', 'locality': 'Localidad P',
+            'descriptive_location': 'Instalación ficticia P', 'timezone': 'America/Mexico_City',
+            'official_owner': duena, 'created_by': duena, 'created_by_type': 'USER', 'updated_by': duena,
+        },
+    )
+    Vinculo.objects.get_or_create(
+        user=duena, ranch=rancho, status='ACTIVE',
+        defaults={
+            'scope_type': 'RANCH', 'profile': 'OWNER', 'permissions': OWNER_PERMISSIONS,
+            'valid_from': CREACION_BASE, 'principal': True, 'created_by': duena, 'updated_by': duena,
+        },
+    )
+    for tipo, codigo in datos.CATALOGO_PARTOS:
+        AnimalCatalogValue.objects.get_or_create(
+            kind=tipo, code=codigo, version='1.0', defaults={'label': f'{codigo} (catálogo sintético de ensayo)'},
+        )
+    for animal_id, folio in datos.ANIMALES_PARTOS:
+        animal, _ = Animal.objects.get_or_create(
+            id=animal_id,
+            defaults={
+                'sex': 'FEMALE', 'breed_code': 'PELIBUEY', 'breed_catalog_version': '1.0',
+                'color_code': 'BLANCO', 'color_catalog_version': '1.0', 'registry_status': 'PROVISIONAL',
+                'registered_at': CREACION_BASE, 'birth_date': date(2024, 1, 1),
+                'created_by': duena, 'created_by_type': 'USER', 'updated_by': duena,
+            },
+        )
+        estancia, _ = EstanciaAnimal.objects.get_or_create(
+            id=datos.estancia_de(animal_id),
+            defaults={
+                'animal': animal, 'ranch': rancho, 'entry_date': date(2026, 10, 1), 'entry_reason': 'COMPRA',
+                'custodian': duena, 'status': 'OPEN', 'created_by': duena, 'updated_by': duena,
+            },
+        )
+        FolioEstancia.objects.get_or_create(
+            estancia=estancia, ranch=rancho,
+            defaults={
+                'folio': folio, 'folio_normalizado': folio.upper(), 'valid_from': CREACION_BASE,
+                'status': 'EFFECTIVE', 'created_by': duena, 'updated_by': duena,
+            },
+        )
+    return {'cuentas_partos': len(datos.CUENTAS_PARTOS), 'animales_partos': len(datos.ANIMALES_PARTOS)}

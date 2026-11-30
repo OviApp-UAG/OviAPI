@@ -11,12 +11,14 @@ Garantías de aislamiento:
 La autenticación del producto (ADR-004) se implementa en apps.accounts.authentication; no debe derivarse de esta clase.
 """
 
+import uuid
+
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
-from .datos import CUENTAS, CUENTAS_VERIFICACION
+from .datos import CUENTAS, CUENTAS_PARTOS, CUENTAS_VERIFICACION
 
 ENCABEZADO = 'X-Ensayo-Cuenta'
 
@@ -25,6 +27,10 @@ ENCABEZADO = 'X-Ensayo-Cuenta'
 RUTAS_VERIFICACION = frozenset({
     'auth-phone-verifications', 'auth-email-verifications', 'auth-verification-confirm',
 })
+
+# Rutas reales de API-021 (parto) y de la reserva que el parto en línea consume. Son las únicas
+# rutas del producto donde AutenticacionEnsayoPartos actúa.
+RUTAS_PARTOS = frozenset({'births', 'birth-reservations'})
 
 
 class AutenticacionEnsayo(BaseAuthentication):
@@ -73,4 +79,37 @@ class AutenticacionEnsayoVerificacion(AutenticacionEnsayo):
 
     def authenticate_header(self, request):
         # No cambia el 401/403 de las rutas del producto: decide la primera clase configurada.
+        return None
+
+
+class DispositivoEnsayo:
+    """Lo único que las rutas de partos leen de la sesión: la identidad del dispositivo."""
+
+    def __init__(self, device_id):
+        self.device_id = device_id
+
+
+class AutenticacionEnsayoPartos(AutenticacionEnsayo):
+    """Autenticación de ENSAYO para las rutas reales de partos y reservas (API-021).
+
+    Igual que ``AutenticacionEnsayoVerificacion``: ``config.settings_ensayo`` la agrega al final
+    de ``DEFAULT_AUTHENTICATION_CLASSES``; solo actúa en ``RUTAS_PARTOS`` del espacio de nombres
+    v1 y solo con las cuentas de ``ensayo.datos.CUENTAS_PARTOS``. En cualquier otra ruta devuelve
+    ``None`` y no cambia el 401/403 del producto. No emite sesión: entrega el dispositivo
+    sintético fijo de la cuenta, que es lo que la reserva y el parto comparan.
+    """
+
+    cuentas_permitidas = CUENTAS_PARTOS
+
+    def authenticate(self, request):
+        coincidencia = getattr(getattr(request, '_request', request), 'resolver_match', None)
+        if coincidencia is None or coincidencia.namespace != 'v1' or coincidencia.url_name not in RUTAS_PARTOS:
+            return None
+        resultado = super().authenticate(request)
+        if resultado is None:
+            return None
+        cuenta, _ = resultado
+        return cuenta, DispositivoEnsayo(uuid.UUID(CUENTAS_PARTOS[cuenta.username]['dispositivo']))
+
+    def authenticate_header(self, request):
         return None
