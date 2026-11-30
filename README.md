@@ -354,6 +354,7 @@ cupo, así que sondear no molesta al titular.
 | Variable | Omisión segura | Uso |
 |---|---|---|
 | `PRIVACY_NOTICE_VERSION` | vacía (registro 503) | Versión vigente del aviso. `.env.example` trae `dev-provisional-0`, solo para desarrollo: el texto real del aviso aún no existe |
+| `CONTACT_VERIFICATION_REQUIRED` | `true` | En la demo, `false` permite usar una cuenta sin verificar teléfono/correo. No marca contactos como verificados ni concede acceso a ranchos |
 | `VERIFICATION_DELIVERY_BACKEND` | `accounts.delivery.EntregaNoDisponible` | Entrega de códigos. La predeterminada responde 503 sin crear desafío ni consumir límites. `accounts.delivery.EntregaConsola` escribe el código en el registro del servidor (destino enmascarado) y se niega a funcionar con `DJANGO_DEBUG=false` |
 | `REGISTRATION_RATE_LIMIT_PER_HOUR` | `10` | Altas por origen en una hora móvil |
 | `VERIFICATION_DESTINATION_RESEND_SECONDS` | `60` (mínimo 60) | Intervalo entre envíos al mismo destino |
@@ -510,6 +511,32 @@ salida en minúsculas); no acepta números, UUID nulos u otras versiones. El
 Antes del primer login WEB, el cliente debe hacer un GET a una página HTML servida por Django bajo el mismo origen que establece `csrftoken` (por ejemplo, una página Django que renderice `{% csrf_token %}` o use `ensure_csrf_cookie`). Después envía el valor de esa cookie en `X-CSRFToken` en el login y en cada escritura protegida por cookies. No se agrega una ruta de API para obtener CSRF.
 
 ### Reglas de sesión y credenciales
+
+**Excepción para la demo:** configurar `CONTACT_VERIFICATION_REQUIRED=false` en el entorno
+del backend mantiene el registro y permite entrar al portal sin solicitar códigos. La API
+mantiene `phone_verified` y `email_verified` con sus valores reales y aplica contraseña,
+CSRF, caducidad, inactividad y permisos por rancho. `GET/PATCH /auth/me/` expone el booleano
+`contact_verification_required` para que la web respete el mismo modo, sin una variable Vite
+adicional. Por omisión se conserva el flujo estricto; volver a `true` exige la verificación
+también para sesiones existentes. Esta excepción del recorrido de demo no acredita la
+aceptación de entrega/verificación de códigos de RF-01. Las invitaciones basadas en posesión
+de un teléfono siguen requiriendo ese contacto verificado; declarar un número no vincula
+la cuenta con invitaciones o ranchos ajenos.
+
+En el despliegue de demo, agrega `CONTACT_VERIFICATION_REQUIRED=false` al archivo
+`/opt/oviapp/.env.api` y recrea únicamente la API con la configuración existente:
+
+```bash
+cd /opt/oviapp
+sudo docker compose -p oviapp-demo -f compose.aws.yaml -f compose.caddy.yaml -f compose.static.yaml up -d --no-deps --force-recreate api
+```
+
+Antes de activar el modo, despliega la versión nueva de OviAPI y el build nuevo de OviWeb.
+Para comprobar el valor cargado sin mostrar secretos:
+
+```bash
+sudo docker exec oviapp-demo-api-1 python -c "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE','config.settings'); from django.conf import settings; print(settings.CONTACT_VERIFICATION_REQUIRED)"
+```
 
 - El login normaliza teléfono o correo. Si la cuenta todavía no tiene ningún contacto verificado,
   permite iniciar sesión con cualquiera de sus contactos declarados (200), para que la persona pueda
