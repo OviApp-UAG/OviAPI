@@ -16,6 +16,7 @@ from .sensitive_action_policy import (
     EvidenceOrigin,
     Factor,
     Freshness,
+    PolicyDecision,
     ReinforcedEvidence,
     Scope,
     ScopeKind,
@@ -85,7 +86,7 @@ class AccessPolicyIntegrationTests(TestCase):
         self.now = timezone.now()
 
     def grant_at_test_time(self, *args, **kwargs):
-        with patch("accounts.access_policy.timezone.now", return_value=self.now):
+        with patch("apps.accounts.access_policy.timezone.now", return_value=self.now):
             return grant_vinculo_permissions(*args, **kwargs)
 
     def ranch_link(self, user, ranch, profile="WORKER", permissions=None, **kwargs):
@@ -766,7 +767,7 @@ class AccessPolicyIntegrationTests(TestCase):
         )
         allowed_decision = SimpleNamespace(allowed=True)
 
-        with patch("accounts.access_policy.evaluate_access", return_value=allowed_decision) as evaluate:
+        with patch("apps.accounts.access_policy.evaluate_access", return_value=allowed_decision) as evaluate:
             self.assertTrue(ScopedActionPermission().has_permission(request, view))
 
         self.assertIs(evaluate.call_args.kwargs["accreditation_reader"], reader)
@@ -862,7 +863,7 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertEqual(context.evidence_for(identity), evidence)
         from .sensitive_action_policy import evaluate_sensitive_operation
         decision = evaluate_sensitive_operation(operation, context=context)
-        self.assertEqual(decision, __import__("accounts.sensitive_action_policy", fromlist=["PolicyDecision"]).PolicyDecision.INTERNAL_CHECK_PASSED)
+        self.assertEqual(decision, PolicyDecision.INTERNAL_CHECK_PASSED)
 
         worker_link = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.FINANCE_AUTHORIZE])
         worker_identity = ActingIdentity(self.worker.public_id, uuid4())

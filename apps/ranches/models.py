@@ -105,6 +105,9 @@ class RanchOwnerInvitation(BaseRegistro):
     phone = models.CharField(max_length=16)
     permissions = models.JSONField(default=list)
     status = models.CharField(max_length=10, choices=Status, default=Status.PENDING)
+    profile = models.CharField(max_length=40, default='OWNER')
+    profile_version = models.CharField(max_length=20, default='1.0')
+    accepted_link = models.ForeignKey(Vinculo, null=True, blank=True, on_delete=models.PROTECT)
     expires_at = models.DateTimeField()
     invited_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='sent_ranch_owner_invitations',
