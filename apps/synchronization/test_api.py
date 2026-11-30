@@ -325,3 +325,78 @@ class OfflineSyncApiTests(APITestCase):
         response = self.client.get(f"/api/v1/sync/operations/{operation_id}/")
         self.assertEqual(response.status_code, 404)
         self.assertIsNone(online.offline_authorization_id)
+
+    def test_batch_eight_of_ten_reuses_existing_receipts_and_processes_only_two(self):
+        auth = self.issue_authorization()
+        first_eight = [self.payload(auth) for _ in range(8)]
+        for item in first_eight:
+            self.assertEqual(self.client.post("/api/v1/sync/operations/", item, format="json").status_code, 202)
+        batch_items = first_eight + [self.payload(auth) for _ in range(2)]
+        before = Operacion.objects.filter(author=self.user).count()
+        response = self.client.post("/api/v1/sync/batches/", {"batch_id": str(uuid4()), "operations": batch_items}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["data"]["total"], 10)
+        self.assertEqual(response.data["data"]["under_review"], 10)
+        self.assertFalse(response.data["data"]["is_complete"])
+        self.assertEqual(Operacion.objects.filter(author=self.user).count(), before + 2)
+
+    def test_batch_partial_status_counts_include_evidence_and_rejected_units(self):
+        auth = self.issue_authorization()
+        pending = self.payload(auth, pending_evidence=True)
+        rejected = self.payload(auth, kind="TREATMENT_BATCH_CREATE", payload={"treatment": "x"})
+        review = self.payload(auth)
+        confirmed = self.payload(auth)
+        self.assertEqual(self.client.post("/api/v1/sync/operations/", confirmed, format="json").status_code, 202)
+        stored = Operacion.objects.get(author=self.user, operation_id=confirmed["operation_id"])
+        stored.status = "CONFIRMED"
+        stored.response_data["status"] = "CONFIRMED"
+        stored.save(update_fields=["status", "response_data"])
+        response = self.client.post("/api/v1/sync/batches/", {"operations": [review, pending, rejected, confirmed]}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data["data"]
+        self.assertFalse(data["is_complete"])
+        self.assertEqual(data["status"], "PARTIAL")
+        self.assertEqual((data["total"], data["confirmed"], data["under_review"], data["evidence_pending"], data["rejected"]), (4, 1, 1, 1, 1))
+        saved_pending = Operacion.objects.get(author=self.user, operation_id=pending["operation_id"])
+        self.assertEqual(saved_pending.pending_evidence, ["UNSPECIFIED"])
+        self.assertEqual(data["results"][1]["review_data"]["missing_evidence"], ["UNSPECIFIED"])
+
+    def test_birth_is_an_indivisible_unit_and_treatment_members_are_explicit(self):
+        self.link.permissions += [PermissionCode.HEALTH_CAPTURE.value, PermissionCode.BIRTH_CAPTURE.value]
+        self.link.save(update_fields=["permissions"])
+        auth = self.issue_authorization()
+        birth = self.payload(auth, kind="BIRTH_CREATE", payload={"crias": [
+            {"client_ref": "lamb-1"}, {"folio": "missing-ref"}]})
+        rejected = self.client.post("/api/v1/sync/operations/", birth, format="json")
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(Operacion.objects.get(author=self.user, operation_id=birth["operation_id"]).status, "REJECTED")
+        self.assertEqual(Operacion.objects.filter(author=self.user, operation_id=birth["operation_id"]).count(), 1)
+
+        auth = self.issue_authorization()
+        included, excluded = uuid4(), uuid4()
+        treatment = self.payload(auth, kind="TREATMENT_BATCH_CREATE", payload={
+            "animal_ids": [str(included)], "excluded_animal_ids": [str(excluded)], "treatment": "topical"})
+        response = self.client.post("/api/v1/sync/operations/", treatment, format="json")
+        self.assertEqual(response.status_code, 202, response.data)
+        members = response.data["data"]["review_data"]["members"]
+        self.assertEqual([member["animal_id"] for member in members], [str(included), str(excluded)])
+        self.assertEqual([member["result"] for member in members], ["INCLUDED", "EXCLUDED"])
+        self.assertFalse(any(member["applied"] for member in members))
+
+    def test_pending_summary_is_author_and_current_ranch_permission_scoped(self):
+        auth = self.issue_authorization()
+        first = self.payload(auth)
+        self.client.post("/api/v1/sync/operations/", first, format="json")
+        second_ranch = Ranch.objects.create(name="Private", country="México", state="Jalisco", municipality="QA",
+            locality="Private", descriptive_location="QA", official_owner=self.other,
+            created_by=self.other, created_by_type="USER", updated_by=self.other)
+        Operacion.objects.create(operation_id=uuid4(), author=self.user, ranch=second_ranch, kind="WEIGHT_CREATE",
+            normalized_fingerprint=fingerprint_payload({"x": 1}), status="UNDER_REVIEW", received_at=timezone.now(),
+            response_data={"status": "UNDER_REVIEW"})
+        own_other_user = Operacion.objects.create(operation_id=uuid4(), author=self.other, ranch=self.ranch, kind="WEIGHT_CREATE",
+            normalized_fingerprint=fingerprint_payload({"x": 2}), status="UNDER_REVIEW", received_at=timezone.now(),
+            response_data={"status": "UNDER_REVIEW"})
+        response = self.client.get("/api/v1/sync/pending/")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["data"], [{"ranch_id": str(self.ranch.pk), "count": 1}])
+        self.assertTrue(own_other_user)

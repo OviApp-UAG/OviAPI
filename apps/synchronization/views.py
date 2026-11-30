@@ -27,6 +27,12 @@ KIND_PERMISSION = {
     "TREATMENT_CREATE": PermissionCode.HEALTH_CAPTURE,
     "BIRTH_CREATE": PermissionCode.BIRTH_CAPTURE,
     "ANIMAL_CREATE": PermissionCode.ANIMAL_CAPTURE,
+    "TREATMENT_BATCH_CREATE": PermissionCode.HEALTH_CAPTURE,
+    "WEANING_CREATE": PermissionCode.REPRODUCTION_CAPTURE_EVENT,
+    "CORRAL_ASSIGNMENT": PermissionCode.ANIMAL_EDIT_DIRECT,
+    "DEATH_CREATE": PermissionCode.MORTALITY_CAPTURE,
+    "MISSING_REPORT_CREATE": PermissionCode.MORTALITY_CAPTURE,
+    "FINANCIAL_ENTRY_CREATE": PermissionCode.FINANCE_CAPTURE,
 }
 
 MAX_AUTHORIZED_RANCHES = 50
@@ -55,6 +61,8 @@ class CaptureContextInput(StrictSerializer):
     monotonic_elapsed_ms = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=MAX_MONOTONIC_ELAPSED_MS)
     boot_context_id = serializers.UUIDField(required=False, allow_null=True)
     time_confidence = serializers.ChoiceField(choices=("CONTRASTABLE", "UNCERTAIN"), required=False, allow_null=True)
+    evidence_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    confirmed_evidence_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
 
 
 class OperationsInput(StrictSerializer):
@@ -68,6 +76,14 @@ class OperationsInput(StrictSerializer):
     fecha_efectiva = serializers.DateField()
     capture_context = CaptureContextInput()
     payload = serializers.DictField()
+    pending_evidence = serializers.BooleanField(required=False, default=False)
+    evidence_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    confirmed_evidence_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+
+
+class OperationsBatchInput(StrictSerializer):
+    batch_id = serializers.UUIDField(required=False)
+    operations = serializers.ListField(child=serializers.DictField(), allow_empty=False, max_length=100)
 
 
 def _datetime(value, field):
@@ -139,7 +155,9 @@ class OperationsView(APIView):
     def post(self, request):
         incoming = OperationsInput(data=request.data)
         incoming.is_valid(raise_exception=True)
-        data = incoming.validated_data
+        return self.process_operation(request, incoming.validated_data)
+
+    def process_operation(self, request, data):
         now = timezone.now()
         try:
             auth = AutorizacionOffline.objects.select_related("session").get(
@@ -208,11 +226,23 @@ class OperationsView(APIView):
                 temporal_review = True
             # No domain dispatcher is registered yet: never claim that a business
             # fact was applied when only its durable envelope was stored.
-            status_code = "UNDER_REVIEW"
+            validation_error = _validate_atomic_payload(kind, data["payload"])
+            status_code = "REJECTED" if validation_error else "UNDER_REVIEW"
             temporal_review = True
             review_data = {"kind": kind, "ranch_id": str(ranch_id),
                 "resource_id": str(data["resource_id"]) if data.get("resource_id") else None,
                 "fecha_efectiva": data["fecha_efectiva"].isoformat(), "payload": data["payload"]}
+            evidence = _pending_evidence(data)
+            if kind == "TREATMENT_BATCH_CREATE" and not validation_error:
+                included = data["payload"]["animal_ids"]
+                excluded = data["payload"].get("excluded_animal_ids", [])
+                review_data["members"] = ([{"animal_id": str(item), "result": "INCLUDED", "applied": False} for item in included]
+                    + [{"animal_id": str(item), "result": "EXCLUDED", "applied": False} for item in excluded])
+            if kind == "BIRTH_CREATE" and not validation_error:
+                review_data["unit"] = {"type": "BIRTH_WITH_OFFSPRING", "member_count": len(data["payload"].get("crias", data["payload"].get("client_refs", [])))}
+            if evidence and not validation_error:
+                status_code = "EVIDENCE_PENDING"
+                review_data["missing_evidence"] = evidence
             review_reasons = []
             if discrepancy > timedelta(minutes=5):
                 review_reasons.append("clock_discrepancy")
@@ -224,9 +254,15 @@ class OperationsView(APIView):
                 review_reasons.append("access_revision_changed")
             if now > auth.expires_at or auth.revoked_at is not None:
                 review_reasons.append("authorization_cutoff")
+            if evidence:
+                review_reasons.append("evidence_pending")
+            if validation_error:
+                review_reasons.append("invalid_atomic_unit")
             receipt = {"operation_id": str(data["operation_id"]), "status": status_code,
                 "received_at": timezone.now().isoformat(), "resource_id": None, "resource_version": None,
                 "requires_review": temporal_review, "review_data": review_data}
+            if validation_error:
+                receipt["error"] = {"code": "VALIDATION_ERROR", "message": validation_error}
             receipt["status"] = status_code
             try:
                 with transaction.atomic():
@@ -237,7 +273,8 @@ class OperationsView(APIView):
                         offline_authorization=auth,
                         declared_client_at=declared, server_reference_at=reference,
                         monotonic_elapsed_ms=context.get("monotonic_elapsed_ms"), boot_context_id=context.get("boot_context_id"),
-                        time_confidence=context.get("time_confidence"), response_data=receipt)
+                        time_confidence=context.get("time_confidence"), response_data=receipt,
+                        pending_evidence=evidence)
                     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion="CREATE",
                         actor=request.user, operacion=op, despues={
                             "operation_id": str(op.operation_id),
@@ -258,7 +295,48 @@ class OperationsView(APIView):
                 return Response({"success": True, "data": existing.response_data,
                     "meta": {"receipt": existing.response_data}})
         return Response({"success": True, "data": op.response_data, "meta": {"receipt": op.response_data}},
-                        status=202 if temporal_review else 201)
+                        status=400 if op.status == "REJECTED" else 202 if op.status in ("UNDER_REVIEW", "EVIDENCE_PENDING") else 201)
+
+
+def _pending_evidence(data):
+    declared = list(data.get("evidence_ids") or data["payload"].get("evidence_ids") or [])
+    confirmed = set(data.get("confirmed_evidence_ids") or data["payload"].get("confirmed_evidence_ids") or [])
+    capture = data.get("capture_context") or {}
+    declared += list(capture.get("evidence_ids") or [])
+    confirmed.update(capture.get("confirmed_evidence_ids") or [])
+    pending = sorted({str(item) for item in declared if str(item) not in {str(value) for value in confirmed}})
+    if data.get("pending_evidence") and not pending:
+        pending = ["UNSPECIFIED"]
+    return pending
+
+
+def _validate_atomic_payload(kind, payload):
+    if kind == "TREATMENT_BATCH_CREATE":
+        included, excluded = payload.get("animal_ids"), payload.get("excluded_animal_ids", [])
+        if not isinstance(included, list) or not included or not isinstance(excluded, list):
+            return "El lote requiere animal_ids explícitos y no vacíos; excluded_animal_ids debe ser una lista."
+        try:
+            included_ids = [UUID(str(value)) for value in included]
+            excluded_ids = [UUID(str(value)) for value in excluded]
+        except (ValueError, TypeError, AttributeError):
+            return "Cada miembro incluido o excluido debe tener un UUID válido."
+        if len(set(included_ids)) != len(included_ids) or len(set(excluded_ids)) != len(excluded_ids):
+            return "Las listas de miembros no pueden contener duplicados."
+        if set(included_ids) & set(excluded_ids):
+            return "Un animal no puede estar incluido y excluido en el mismo lote."
+    if kind == "BIRTH_CREATE":
+        offspring = payload.get("crias", payload.get("client_refs"))
+        if not isinstance(offspring, list) or not offspring:
+            return "El parto requiere una lista no vacía de crías/client_refs."
+        refs = []
+        for member in offspring:
+            ref = member.get("client_ref") if isinstance(member, dict) else member
+            if not isinstance(ref, str) or not ref.strip():
+                return "La unidad del parto contiene una cría sin client_ref válido."
+            refs.append(ref)
+        if len(set(refs)) != len(refs):
+            return "Cada cría del parto debe tener un client_ref único."
+    return None
 
 
 class OperationReceiptView(APIView):
@@ -271,6 +349,64 @@ class OperationReceiptView(APIView):
         if op is None:
             raise Http404
         return Response({"success": True, "data": op.response_data, "meta": {"receipt": op.response_data}})
+
+
+class OperationsBatchView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request):
+        incoming = OperationsBatchInput(data=request.data)
+        incoming.is_valid(raise_exception=True)
+        results = []
+        for raw in incoming.validated_data["operations"]:
+            operation_id = raw.get("operation_id")
+            try:
+                item = OperationsInput(data=raw)
+                item.is_valid(raise_exception=True)
+                with transaction.atomic():
+                    response = OperationsView().process_operation(request, item.validated_data)
+                result = dict(response.data.get("data") or {})
+                result.setdefault("operation_id", str(item.validated_data["operation_id"]))
+                result["http_status"] = response.status_code
+            except APIException as exc:
+                code = "CONFLICT" if exc.status_code == 409 else "REJECTED"
+                result = {"operation_id": str(operation_id) if operation_id else None,
+                    "status": code, "error": {"code": getattr(exc, "default_code", "ERROR"),
+                    "message": str(exc.detail)}}
+            results.append(result)
+        counts = {key: 0 for key in ("confirmed", "under_review", "evidence_pending", "conflict", "rejected")}
+        for result in results:
+            status_key = {"CONFIRMED": "confirmed", "UNDER_REVIEW": "under_review",
+                "EVIDENCE_PENDING": "evidence_pending", "CONFLICT": "conflict", "REJECTED": "rejected"}.get(result.get("status"))
+            if status_key:
+                counts[status_key] += 1
+        total = len(results)
+        complete = counts["confirmed"] == total
+        data = {"batch_id": str(incoming.validated_data.get("batch_id") or uuid.uuid4()),
+            "status": "COMPLETE" if complete else "PARTIAL", "is_complete": complete,
+            "total": total, **counts, "results": results}
+        return Response({"success": True, "data": data}, status=200)
+
+
+class PendingSummaryView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request):
+        from django.db.models import Count
+        visible_ranches = set()
+        ranches = Operacion.objects.filter(author=request.user,
+            status__in=("RECEIVED", "UNDER_REVIEW", "EVIDENCE_PENDING", "CONFLICT"))
+        for ranch_id in ranches.values_list("ranch_id", flat=True).distinct():
+            decision = evaluate_access(request.user, Scope(ScopeKind.RANCH, ranch_id),
+                PermissionCode.RANCH_READ, session=request.acting_session)
+            if decision.allowed:
+                visible_ranches.add(ranch_id)
+        grouped = (ranches.filter(ranch_id__in=visible_ranches).values("ranch_id")
+            .annotate(count=Count("id")).order_by("ranch_id"))
+        return Response({"success": True, "data": [
+            {"ranch_id": str(row["ranch_id"]), "count": row["count"]} for row in grouped]})
 
 
 class ConflictResolutionInput(StrictSerializer):
