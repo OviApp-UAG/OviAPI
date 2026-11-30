@@ -128,9 +128,9 @@ def evidence_for(ranch_id, ids, purposes):
     from apps.storage.models import EvidenceFile
     if len(set(ids)) != len(ids):
         raise ValidationError({'evidence_ids': 'No repitas evidencias.'})
-    files = list(EvidenceFile.objects.filter(pk__in=ids, ranch_id=ranch_id, status='CONFIRMED', purpose__in=purposes))
+    files = list(EvidenceFile.objects.filter(pk__in=ids, ranch_id=ranch_id, status='AVAILABLE', purpose__in=purposes))
     if len(files) != len(ids):
-        raise ValidationError({'evidence_ids': 'La evidencia no está confirmada o no corresponde al ámbito/propósito.'})
+        raise ValidationError({'evidence_ids': 'La evidencia no está disponible o no corresponde al ámbito/propósito.'})
     return files
 
 

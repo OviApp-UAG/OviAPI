@@ -360,7 +360,8 @@ class DockerignoreTests(SimpleTestCase):
         'build/evidencia/verificaciones.json', '.github/workflows/verificaciones.yml',
         'tools/verificar.py', 'tools/ensayo_concurrencia.py',
         'ensayo/__init__.py', 'ensayo/views.py', 'config/settings_ensayo.py',
-        'apps/core/management/commands/load_d4_parto.py',
+        'apps/core/management/commands/load_d4_parto.py', 'apps/storage/almacen_memoria.py',
+        'apps/storage/test_evidencias.py',
         'apps/core/tests.py', 'apps/core/test_models.py', 'apps/core/test_configuracion.py',
         'apps/accounts/tests.py', 'apps/core/tests/test_algo.py',
     )
@@ -372,6 +373,7 @@ class DockerignoreTests(SimpleTestCase):
         'config/wsgi.py', 'apps/core/models.py', 'apps/core/views.py', 'apps/reproduction/services.py',
         'apps/core/migrations/0001_initial.py', 'apps/accounts/models.py',
         'apps/accounts/migrations/0001_initial.py', 'apps/core/management/__init__.py',
+        'apps/storage/services.py', 'apps/storage/backends.py', 'apps/storage/images.py',
     )
 
     def test_el_material_de_ensayo_queda_fuera_de_la_imagen(self):

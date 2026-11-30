@@ -23,5 +23,5 @@ from apps.animals.domain_models import ExternalAncestor, Parentage, AnimalFact, 
 from apps.reproduction.reservation_models import BirthReservation, BirthReview
 from apps.health.models import HealthProduct, HealthApplication, WithdrawalAlert, WithdrawalAcknowledgement
 from apps.nutrition.models import IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation
-from apps.storage.models import EvidenceFile
+from apps.storage.models import EvidenceFile, EvidenceLink
 from apps.animals.movement_models import TransferProposal, TransferProposalMember

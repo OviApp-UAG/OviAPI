@@ -18,6 +18,7 @@ from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 from apps.accounts.settings_checks import check_privacy_notice_version, non_negative_int
+from apps.storage.settings_checks import check_evidence_backend, check_evidence_url_ttl
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -216,6 +217,17 @@ VERIFICATION_DESTINATION_SENDS_PER_DAY = non_negative_int(
 )
 # Proxies propios delante de la API. 0 = solo REMOTE_ADDR (nunca X-Forwarded-For).
 TRUSTED_PROXY_COUNT = non_negative_int('TRUSTED_PROXY_COUNT', os.getenv('TRUSTED_PROXY_COUNT', '0'))
+
+# API-020: evidencias privadas (ADR-006). Sin almacén configurado, las rutas de archivos
+# responden 503 y ninguna ficha cambia. Las credenciales de AWS no se declaran aquí: boto3
+# usa su cadena estándar (rol de la instancia o variables de entorno del proceso).
+EVIDENCE_STORAGE_BACKEND = check_evidence_backend(os.getenv('EVIDENCE_STORAGE_BACKEND', ''))
+EVIDENCE_S3_BUCKET = os.getenv('EVIDENCE_S3_BUCKET', '').strip()
+EVIDENCE_S3_REGION = os.getenv('EVIDENCE_S3_REGION', '').strip()
+# Solo para un servicio compatible con S3 en desarrollo; vacío = AWS.
+EVIDENCE_S3_ENDPOINT_URL = os.getenv('EVIDENCE_S3_ENDPOINT_URL', '').strip()
+# Vigencia de cada enlace temporal de lectura: máximo 300 segundos.
+EVIDENCE_URL_TTL_SECONDS = check_evidence_url_ttl(os.getenv('EVIDENCE_URL_TTL_SECONDS', '300'))
 
 CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')
 CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')
