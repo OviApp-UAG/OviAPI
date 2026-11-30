@@ -179,16 +179,31 @@ class OfflineSyncApiTests(APITestCase):
         first = self.client.post("/api/v1/sync/operations/", data, format="json")
         self.assertEqual(first.status_code, 202)
         from django.db import IntegrityError
-        with patch("apps.synchronization.views.Operacion.objects.create", side_effect=IntegrityError("race")):
-            # Force the initial idempotency lookup to miss; collision recovery then
-            # sees the durable row committed by the competing request.
-            real_filter = Operacion.objects.filter
-            calls = {"count": 0}
-            def racing_filter(*args, **kwargs):
-                calls["count"] += 1
-                if calls["count"] == 1:
-                    return real_filter(author=self.other, operation_id=data["operation_id"])
-                return real_filter(*args, **kwargs)
-            with patch("apps.synchronization.views.Operacion.objects.filter", side_effect=racing_filter):
-                replay = self.client.post("/api/v1/sync/operations/", data, format="json")
+        with patch("apps.synchronization.views.Operacion.objects.select_for_update") as locked_query, \
+             patch("apps.synchronization.views.Operacion.objects.create", side_effect=IntegrityError("race")) as create:
+            locked_query.return_value.filter.return_value.first.return_value = None
+            replay = self.client.post("/api/v1/sync/operations/", data, format="json")
+        create.assert_called_once()
         self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.data["data"], first.data["data"])
+
+    def test_capture_before_vinculo_revocation_enters_review_and_requires_snapshot_permission(self):
+        auth = self.issue_authorization()
+        denied_auth = self.issue_authorization()
+        data = self.payload(auth)
+        estimated = auth.server_reference_at + timedelta(seconds=20)
+        cutoff = auth.server_reference_at + timedelta(seconds=10)
+        data["capture_context"].update({"server_reference_at": auth.server_reference_at.isoformat(),
+            "monotonic_elapsed_ms": 20_000, "declared_at": (estimated + timedelta(seconds=20)).isoformat()})
+        self.link.status = "REVOKED"
+        self.link.valid_until = cutoff
+        self.link.save(update_fields=["status", "valid_until"])
+        response = self.client.post("/api/v1/sync/operations/", data, format="json")
+        self.assertEqual(response.status_code, 202, response.data)
+        self.assertEqual(response.data["data"]["status"], "UNDER_REVIEW")
+        self.assertEqual(response.data["data"]["review_data"]["payload"], data["payload"])
+
+        denied_auth.effective_permissions[str(self.ranch.pk)] = [PermissionCode.RANCH_READ.value]
+        denied_auth.save(update_fields=["effective_permissions"])
+        denied_data = self.payload(denied_auth)
+        self.assertEqual(self.client.post("/api/v1/sync/operations/", denied_data, format="json").status_code, 403)

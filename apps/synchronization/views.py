@@ -158,6 +158,11 @@ class OperationsView(APIView):
             ranch_id = data["ranch_id"]
             if str(ranch_id) not in auth.effective_permissions:
                 raise PermissionDenied()
+            kind = data["kind"]
+            permission = KIND_PERMISSION[kind]
+            snapshot_permissions = auth.effective_permissions.get(str(ranch_id), [])
+            if permission.value not in snapshot_permissions:
+                raise PermissionDenied("El permiso no estaba incluido en la autorización offline.")
             declared = context.get("declared_at")
             reference = auth.server_reference_at
             monotonic = context.get("monotonic_elapsed_ms")
@@ -172,17 +177,13 @@ class OperationsView(APIView):
             estimated = reference + timedelta(milliseconds=monotonic)
             discrepancy = abs(declared - estimated)
             lower_bound, upper_bound = estimated - discrepancy, estimated + discrepancy
-            cutoff = auth.revoked_at or auth.expires_at
+            cutoff = min(value for value in (auth.expires_at, auth.revoked_at) if value is not None)
             if lower_bound > cutoff:
                 raise PermissionDenied("La captura ocurrió después del corte de autorización.")
             temporal_review = lower_bound <= cutoff <= upper_bound or now > auth.expires_at or auth.revoked_at is not None
             temporal_review = temporal_review or (discrepancy > timedelta(minutes=5)
                                or not boot_id or context.get("time_confidence") != "CONTRASTABLE"
                                or temporal_review)
-            kind = str(data.get("kind", ""))
-            permission = KIND_PERMISSION.get(kind)
-            if permission is None:
-                raise serializers.ValidationError({"kind": "Tipo offline no soportado."})
             try:
                 from apps.core.models import Ranch
                 ranch = Ranch.objects.get(pk=ranch_id)
@@ -196,20 +197,18 @@ class OperationsView(APIView):
             if not access.allowed:
                 raise PermissionDenied("La captura no estaba autorizada en el instante declarado.")
             temporal_review = temporal_review or access.requires_review
-            from apps.core.models import Vinculo
-            current_revision = Vinculo.objects.filter(user=request.user, scope_type="RANCH", ranch_id=ranch_id,
-                status="ACTIVE").order_by("-access_revision").values_list("access_revision", flat=True).first()
-            if current_revision is None:
-                raise PermissionDenied()
-            if current_revision != auth.access_revision:
+            if access.access_revision != auth.access_revision:
                 temporal_review = True
             # No domain dispatcher is registered yet: never claim that a business
             # fact was applied when only its durable envelope was stored.
             status_code = "UNDER_REVIEW"
             temporal_review = True
+            review_data = {"kind": kind, "ranch_id": str(ranch_id),
+                "resource_id": str(data["resource_id"]) if data.get("resource_id") else None,
+                "fecha_efectiva": data["fecha_efectiva"].isoformat(), "payload": data["payload"]}
             receipt = {"operation_id": str(data["operation_id"]), "status": status_code,
                 "received_at": timezone.now().isoformat(), "resource_id": None, "resource_version": None,
-                "requires_review": temporal_review}
+                "requires_review": temporal_review, "review_data": review_data}
             receipt["status"] = status_code
             try:
                 with transaction.atomic():
@@ -221,8 +220,8 @@ class OperationsView(APIView):
                         monotonic_elapsed_ms=context.get("monotonic_elapsed_ms"), boot_context_id=context.get("boot_context_id"),
                         time_confidence=context.get("time_confidence"), response_data=receipt)
                     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion="CREATE",
-                        actor=request.user, operacion=op, despues={"status": status_code, "kind": kind,
-                        "operation_id": str(op.operation_id)}, version_despues=1)
+                        actor=request.user, operacion=op, despues={"status": status_code,
+                        "operation_id": str(op.operation_id), "review_data": review_data}, version_despues=1)
             except IntegrityError:
                 existing = Operacion.objects.filter(author=request.user, operation_id=data["operation_id"]).first()
                 if existing is None:
