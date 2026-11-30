@@ -11,10 +11,13 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 import os
+from datetime import timedelta
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
+
+from apps.accounts.settings_checks import check_privacy_notice_version, non_negative_int
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -51,15 +54,17 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'corsheaders',
     'rest_framework',
-    'accounts',
-    'core',
+    'apps.accounts.apps.AccountsConfig',
+    'apps.core.apps.CoreConfig',
 ]
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
-    'core.exceptions.APIErrorMiddleware',
+    # Debe envolver a APIErrorMiddleware para marcar también sus 404/400/500.
+    'apps.accounts.middleware.AuthNoStoreMiddleware',
+    'apps.core.exceptions.APIErrorMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
@@ -102,17 +107,29 @@ DATABASES = {
 }
 
 
-AUTHENTICATION_BACKENDS = ['accounts.authentication.AccountStatusBackend']
+AUTHENTICATION_BACKENDS = ['apps.accounts.authentication.AccountStatusBackend']
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
 
+# Regla 2.5: frases de 15 a 128 caracteres, sin símbolos obligatorios. La
+# comprobación de contraseñas comprometidas requiere un servicio externo y
+# queda pendiente; CommonPasswordValidator solo cubre una lista local.
 AUTH_PASSWORD_VALIDATORS = [
     {
         'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
+        'OPTIONS': {'user_attributes': ('nombre', 'phone', 'email', 'username', 'first_name', 'last_name')},
     },
     {
         'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+        'OPTIONS': {'min_length': 15},
+    },
+    {
+        'NAME': 'apps.accounts.validators.MaximumLengthValidator',
+        'OPTIONS': {'max_length': 128},
+    },
+    {
+        'NAME': 'apps.accounts.validators.NotOnlyWhitespaceValidator',
     },
     {
         'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
@@ -154,12 +171,47 @@ REST_FRAMEWORK = {
     'DEFAULT_VERSIONING_CLASS': 'rest_framework.versioning.NamespaceVersioning',
     'DEFAULT_VERSION': 'v1',
     'ALLOWED_VERSIONS': ['v1'],
-    'DEFAULT_PAGINATION_CLASS': 'core.pagination.StrictPageNumberPagination',
-    'EXCEPTION_HANDLER': 'core.exceptions.api_exception_handler',
+    'DEFAULT_PAGINATION_CLASS': 'apps.core.pagination.StrictPageNumberPagination',
+    'EXCEPTION_HANDLER': 'apps.core.exceptions.api_exception_handler',
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
-    'DEFAULT_AUTHENTICATION_CLASSES': ['rest_framework.authentication.SessionAuthentication'],
-    'DEFAULT_RENDERER_CLASSES': ['core.responses.APIJSONRenderer'],
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'apps.accounts.authentication.OviJWTAuthentication',
+    ],
+    'DEFAULT_RENDERER_CLASSES': ['apps.core.responses.APIJSONRenderer'],
 }
+
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=15),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
+    'USER_ID_FIELD': 'public_id',
+    'USER_ID_CLAIM': 'user_id',
+    'JTI_CLAIM': 'jti',
+}
+
+# API-005: registro y verificación de contactos.
+# Versión vigente del aviso de privacidad. Vacía = no se crean cuentas (503).
+# El prefijo de desarrollo "dev-" se rechaza al arrancar con DEBUG falso.
+PRIVACY_NOTICE_VERSION = check_privacy_notice_version(os.getenv('PRIVACY_NOTICE_VERSION', '').strip(), DEBUG)
+# Entrega de códigos. Por omisión no hay proveedor: pedir un desafío responde 503.
+VERIFICATION_DELIVERY_BACKEND = os.getenv(
+    'VERIFICATION_DELIVERY_BACKEND', 'apps.accounts.delivery.EntregaNoDisponible',
+).strip() or 'apps.accounts.delivery.EntregaNoDisponible'
+# Altas de cuenta admitidas por origen (huella de IP o red /64) en una hora móvil.
+REGISTRATION_RATE_LIMIT_PER_HOUR = non_negative_int(
+    'REGISTRATION_RATE_LIMIT_PER_HOUR', os.getenv('REGISTRATION_RATE_LIMIT_PER_HOUR', '10'), minimum=1,
+)
+# Límites por destino (huella del contacto), compartidos por todas las cuentas y orígenes.
+VERIFICATION_DESTINATION_RESEND_SECONDS = non_negative_int(
+    'VERIFICATION_DESTINATION_RESEND_SECONDS', os.getenv('VERIFICATION_DESTINATION_RESEND_SECONDS', '60'), minimum=60,
+)
+VERIFICATION_DESTINATION_SENDS_PER_HOUR = non_negative_int(
+    'VERIFICATION_DESTINATION_SENDS_PER_HOUR', os.getenv('VERIFICATION_DESTINATION_SENDS_PER_HOUR', '5'), minimum=1,
+)
+VERIFICATION_DESTINATION_SENDS_PER_DAY = non_negative_int(
+    'VERIFICATION_DESTINATION_SENDS_PER_DAY', os.getenv('VERIFICATION_DESTINATION_SENDS_PER_DAY', '10'), minimum=1,
+)
+# Proxies propios delante de la API. 0 = solo REMOTE_ADDR (nunca X-Forwarded-For).
+TRUSTED_PROXY_COUNT = non_negative_int('TRUSTED_PROXY_COUNT', os.getenv('TRUSTED_PROXY_COUNT', '0'))
 
 CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')
 CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')

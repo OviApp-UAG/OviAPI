@@ -1,0 +1,183 @@
+from uuid import UUID
+
+from django.db.models import Prefetch, Q
+from django.utils import timezone
+from rest_framework.exceptions import NotAuthenticated, NotFound, ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.accounts.access_policy import PermissionCode, ProfileCode, filter_authorized_ranch_ids
+from apps.accounts.parsers import SafeJSONParser
+
+from . import serializers as inputs
+from . import services as ranches
+from apps.associations.models import Afiliacion
+from apps.core.pagination import StrictPageNumberPagination
+from apps.core.responses import request_id_for
+from .models import Ranch, RanchOwnerInvitation, Vinculo
+
+
+def options(values):
+    def validate(value):
+        if value not in values:
+            raise ValidationError('Valor fuera del catálogo.')
+    return validate
+
+
+class RanchAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [SafeJSONParser]
+    ordering = {'created_at': 'created_at'}
+    filters = {}
+
+    @property
+    def query_param_validators(self):
+        return {
+            **self.filters,
+            'ordering': options({prefix + name for name in self.ordering for prefix in ('', '-')}),
+        }
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if not request.user.is_active or request.user.status != 'ACTIVE':
+            raise NotAuthenticated()
+        if any(isinstance(value, UUID) and value.version != 4 for value in kwargs.values()):
+            raise NotFound()
+
+    def input(self, serializer):
+        parsed = serializer(data=self.request.data)
+        parsed.is_valid(raise_exception=True)
+        return parsed.validated_data
+
+    def page(self, queryset, represent):
+        ordering = self.request.query_params.get('ordering', '-created_at')
+        field = self.ordering.get(ordering.lstrip('-'), 'created_at')
+        if ordering.startswith('-'):
+            field = '-' + field
+        paginator = StrictPageNumberPagination()
+        records = paginator.paginate_queryset(queryset.order_by(field, 'pk'), self.request, view=self)
+        return paginator.get_paginated_response([represent(item) for item in records])
+
+
+class RanchCollectionView(RanchAPIView):
+    ordering = {'created_at': 'created_at', 'nombre': 'name'}
+    filters = {
+        'nombre': inputs.NameField(max_length=120).run_validation,
+        'affiliation_status': options(dict(Afiliacion.STATUS_CHOICES)),
+    }
+
+    def get(self, request):
+        permitted_ids = filter_authorized_ranch_ids(request.user, PermissionCode.RANCH_READ)
+        queryset = Ranch.objects.filter(pk__in=permitted_ids).prefetch_related(Prefetch(
+            'afiliaciones',
+            queryset=Afiliacion.objects.filter(status__in=ranches.CURRENT_AFFILIATIONS),
+            to_attr='current_affiliations',
+        ))
+        name = request.query_params.get('nombre')
+        affiliation = request.query_params.get('affiliation_status')
+        if name:
+            queryset = queryset.filter(name__icontains=name.strip())
+        if affiliation:
+            queryset = queryset.filter(afiliaciones__status=affiliation).distinct()
+        return self.page(queryset, ranches.ranch_data)
+
+    def post(self, request):
+        return Response(ranches.create_ranch(
+            request.user, self.input(inputs.RanchCreate), request_id_for(request),
+        ), status=201)
+
+
+class RanchDetailView(RanchAPIView):
+    def get(self, request, ranch_id):
+        ranches.require_ranch_access(request.user, ranch_id, PermissionCode.RANCH_READ)
+        ranch = Ranch.objects.select_related('official_owner').filter(pk=ranch_id).first()
+        if ranch is None:
+            raise NotFound()
+        private = ranches.allowed(request.user, ranch_id, PermissionCode.RANCH_MANAGE).allowed
+        return Response(ranches.ranch_data(ranch, private=private))
+
+    def patch(self, request, ranch_id):
+        ranches.require_ranch_access(request.user, ranch_id, PermissionCode.RANCH_MANAGE, owner=True)
+        return Response(ranches.edit_ranch(
+            request.user, ranch_id, self.input(inputs.RanchUpdate), request_id_for(request),
+        ))
+
+
+class RanchMembersView(RanchAPIView):
+    filters = {
+        'profile': options([item.value for item in ProfileCode]),
+        'status': options(dict(Vinculo.STATUS_CHOICES)),
+    }
+
+    def get(self, request, ranch_id):
+        ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_READ, owner=True)
+        queryset = Vinculo.objects.filter(ranch_id=ranch_id).select_related('user')
+        for name in self.filters:
+            value = request.query_params.get(name)
+            if value:
+                queryset = queryset.filter(**{name: value})
+        return self.page(queryset, ranches.member_data)
+
+
+class CoOwnerRevokeView(RanchAPIView):
+    def post(self, request, ranch_id, member_id):
+        ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_REVOKE_CO_OWNER, owner=True)
+        return Response(ranches.revoke_owner(
+            request.user, ranch_id, member_id, self.input(inputs.ReasonOperation), request_id_for(request),
+        ))
+
+
+class InvitationListView(RanchAPIView):
+    filters = {'status': options(RanchOwnerInvitation.Status.values)}
+
+    def invitation_page(self, queryset):
+        now = timezone.now()
+        status = self.request.query_params.get('status')
+        pending_expired = Q(status=ranches.Status.PENDING, expires_at__lte=now)
+        if status == ranches.Status.EXPIRED:
+            queryset = queryset.filter(Q(status=status) | pending_expired)
+        elif status:
+            queryset = queryset.filter(status=status).exclude(pending_expired)
+        return self.page(queryset, lambda invitation: ranches.invitation_data(invitation, now, self.request.user))
+
+
+class RanchInvitationsView(InvitationListView):
+    def get(self, request, ranch_id):
+        profiles = [profile for profile, permission in ranches.INVITE_PERMISSIONS.items()
+                    if ranches.allowed(request.user, ranch_id, permission).allowed]
+        if not profiles:
+            ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_INVITE_CO_OWNER, owner=True)
+        return self.invitation_page(RanchOwnerInvitation.objects.filter(ranch_id=ranch_id, profile__in=profiles))
+
+    def post(self, request, ranch_id):
+        return Response(ranches.invite_owner(
+            request.user, ranch_id, self.input(inputs.OwnerInvitationCreate), request_id_for(request),
+        ), status=201)
+
+
+class OwnInvitationsView(InvitationListView):
+    def get(self, request):
+        return self.invitation_page(ranches.inbox(request.user))
+
+
+class PermissionProfilesView(RanchAPIView):
+    def get(self, request):
+        if request.query_params:
+            raise ValidationError({'query': 'Esta consulta no admite filtros.'})
+        public = {**ranches.PROFILE_PUBLIC, 'EVALUATOR_TECH': 'EVALUATOR'}
+        return Response([{'code': public.get(code, code), 'version': version,
+                          'permissions': sorted(permission.value for permission in profile.max_permissions),
+                          'requires_professional_accreditation': profile.requires_professional_accreditation}
+                         for version, profiles in ranches.PROFILE_CATALOG.items() for code, profile in profiles.items()])
+
+
+class InvitationActionView(RanchAPIView):
+    action = None
+    serializer = inputs.VersionedOperation
+
+    def post(self, request, invitation_id, ranch_id=None):
+        return Response(ranches.change_invitation(
+            request.user, invitation_id, self.action, self.input(self.serializer),
+            request_id_for(request), ranch_id=ranch_id,
+        ))

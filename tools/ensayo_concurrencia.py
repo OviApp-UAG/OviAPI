@@ -6,7 +6,12 @@ Uso:
 
 Crea una base propia ``<DB_NAME>_ensayo`` (y la borra al terminar), migra, carga la base
 sintética A/B, arranca el servidor, ejecuta peticiones solapadas contra rutas de ensayo que
-ejercitan controles reales de ``core`` y escribe evidencia en Markdown y JSON.
+ejercitan controles reales de ``core`` y contra las rutas reales de registro y verificación
+de API-005 (``/api/v1/auth/``), y escribe evidencia en Markdown y JSON.
+
+Los procesos del ensayo no leen ``.env`` (``PYTHON_DOTENV_DISABLED=1``) y reciben fijas todas
+las variables que lee ``config/settings.py`` (``ENTORNO_ENSAYO``); del ``.env`` local solo se
+toman las ``DB_*`` que falten en el entorno.
 
 Modos:
     gthread  Gunicorn ``--worker-class gthread --workers 2 --threads 2`` (solo Linux/macOS).
@@ -117,23 +122,47 @@ def verificar_modo(modo):
             raise EntornoNoDisponible('Gunicorn no está instalado en este entorno (ver requirements.txt).')
 
 
-def leer_conexion():
+VARIABLES_CONEXION = ('DB_NAME', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD')
+
+
+def conexion_de_env():
+    """Solo las variables ``DB_*`` del ``.env`` local, si existe y no está desactivado.
+
+    No modifica ``os.environ``: el resto del ``.env`` de quien desarrolla (versión del aviso,
+    entrega de códigos, límites, proxies…) nunca llega a los procesos del ensayo.
+    """
+    if os.environ.get('PYTHON_DOTENV_DISABLED', '').casefold() in {'1', 'true', 't', 'yes', 'y'}:
+        return {}
     try:
-        from dotenv import load_dotenv
+        from dotenv import dotenv_values
     except ImportError:
-        load_dotenv = None
-    if load_dotenv is not None:
-        load_dotenv(RAIZ / '.env')  # No sobrescribe variables ya definidas.
-    nombre = os.environ.get('DB_NAME', 'oviapp')
+        return {}
+    ruta = RAIZ / '.env'
+    if not ruta.is_file():
+        return {}
+    valores = dotenv_values(ruta)
+    return {k: valores[k] for k in VARIABLES_CONEXION if valores.get(k) is not None}
+
+
+def leer_conexion():
+    archivo = conexion_de_env()
+
+    def valor(nombre, omision):
+        # El entorno manda sobre el .env (igual que load_dotenv, que no sobrescribe).
+        return os.environ.get(nombre, archivo.get(nombre, omision))
+
+    nombre = valor('DB_NAME', 'oviapp')
     base = f'{nombre}_ensayo'
     if not base.endswith('_ensayo') or not re.fullmatch(r'[A-Za-z0-9_]{1,63}', base):
         raise EntornoNoDisponible('El nombre de la base de ensayo no es válido (letras, números y guion bajo).')
     return {
-        'host': os.environ.get('DB_HOST', '127.0.0.1'),
-        'port': os.environ.get('DB_PORT', '5432'),
-        'user': os.environ.get('DB_USER', 'oviapp'),
-        'password': os.environ.get('DB_PASSWORD', ''),
+        'host': valor('DB_HOST', '127.0.0.1'),
+        'port': valor('DB_PORT', '5432'),
+        'user': valor('DB_USER', 'oviapp'),
+        'password': valor('DB_PASSWORD', ''),
         'base_ensayo': base,
+        'origen_conexion': 'entorno' if all(k in os.environ for k in ('DB_NAME', 'DB_HOST', 'DB_USER'))
+        else ('.env y entorno' if archivo else 'entorno y valores por omisión'),
     }
 
 
@@ -185,19 +214,62 @@ def borrar_base(conf):
         con.execute(sql.SQL('DROP DATABASE IF EXISTS {} WITH (FORCE)').format(sql.Identifier(base)))
 
 
+# Configuración fija de los procesos del ensayo (manage.py y servidor). Cubre TODAS las
+# variables que lee config/settings.py (ensayo/tests.py lo comprueba con su AST), así que el
+# resultado no depende del .env de quien desarrolla, del entorno heredado ni de CI.
+ENTORNO_ENSAYO = {
+    'DJANGO_SETTINGS_MODULE': 'config.settings_ensayo',
+    'OVIAPI_ENSAYO': '1',
+    'DJANGO_DEBUG': 'false',
+    'DJANGO_ALLOWED_HOSTS': '127.0.0.1,localhost',
+    'CORS_ALLOWED_ORIGINS': 'http://127.0.0.1:5173',
+    'CSRF_TRUSTED_ORIGINS': 'http://127.0.0.1:5173',
+    # API-005: versión del aviso propia del ensayo (sin el prefijo de desarrollo «dev-»),
+    # entrega de ensayo, límites explícitos y un proxy de confianza para simular orígenes.
+    'PRIVACY_NOTICE_VERSION': D.AVISO_ENSAYO,
+    'VERIFICATION_DELIVERY_BACKEND': D.ENTREGA_ENSAYO,
+    'REGISTRATION_RATE_LIMIT_PER_HOUR': str(D.LIMITE_REGISTRO_HORA),
+    'VERIFICATION_DESTINATION_RESEND_SECONDS': '60',
+    'VERIFICATION_DESTINATION_SENDS_PER_HOUR': '5',
+    'VERIFICATION_DESTINATION_SENDS_PER_DAY': '10',
+    'TRUSTED_PROXY_COUNT': str(D.PROXIES_CONFIANZA),
+    # Ningún proceso del ensayo lee .env (python-dotenv respeta esta variable).
+    'PYTHON_DOTENV_DISABLED': '1',
+    'PYTHONUNBUFFERED': '1',
+    'PYTHONIOENCODING': 'utf-8',
+}
+PREFIJOS_NO_HEREDADOS = ('DJANGO_', 'DB_', 'OVIAPI_')
+
+
 def entorno_hijo(conf):
-    env = dict(os.environ)
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(PREFIJOS_NO_HEREDADOS) and k not in ENTORNO_ENSAYO
+    }
+    env.update(ENTORNO_ENSAYO)
     env.update({
         'DB_NAME': conf['base_ensayo'],
-        'OVIAPI_ENSAYO': '1',
-        'DJANGO_SETTINGS_MODULE': 'config.settings_ensayo',
+        'DB_HOST': conf.get('host', '127.0.0.1'),
+        'DB_PORT': str(conf.get('port', '5432')),
+        'DB_USER': conf.get('user', 'oviapp'),
+        'DB_PASSWORD': conf.get('password', ''),
         # Clave desechable propia del ensayo: nunca la del entorno de desarrollo o producción.
         'DJANGO_SECRET_KEY': 'ensayo-' + secrets.token_urlsafe(48),
-        'DJANGO_DEBUG': 'false',
-        'PYTHONUNBUFFERED': '1',
-        'PYTHONIOENCODING': 'utf-8',
     })
     return env
+
+
+def configuracion_api005_esperada():
+    return {
+        'privacy_notice_version': D.AVISO_ENSAYO,
+        'verification_delivery_backend': D.ENTREGA_ENSAYO,
+        'registration_rate_limit_per_hour': D.LIMITE_REGISTRO_HORA,
+        'destination_resend_seconds': 60,
+        'destination_sends_per_hour': 5,
+        'destination_sends_per_day': 10,
+        'trusted_proxy_count': D.PROXIES_CONFIANZA,
+        'debug': False,
+    }
 
 
 def manage(env, *argumentos, timeout=600):
@@ -263,11 +335,15 @@ class Cliente:
     def __init__(self, puerto):
         self.puerto = puerto
 
-    def pedir(self, metodo, ruta, cuenta=None, cuerpo=None, timeout=90):
+    def pedir(self, metodo, ruta, cuenta=None, cuerpo=None, timeout=90, origen=None):
         conexion = http.client.HTTPConnection('127.0.0.1', self.puerto, timeout=timeout)
         encabezados = {'Accept': 'application/json'}
         if cuenta:
             encabezados['X-Ensayo-Cuenta'] = cuenta
+        if origen:
+            # Con TRUSTED_PROXY_COUNT=1 el servidor toma este salto como origen del cliente
+            # (apps.accounts.origin); así se simulan clientes distintos desde un solo equipo.
+            encabezados['X-Forwarded-For'] = origen
         datos = None
         if cuerpo is not None:
             datos = json.dumps(cuerpo).encode('utf-8')
@@ -284,13 +360,19 @@ class Cliente:
             return {
                 'estado_http': respuesta.status,
                 'x_request_id': respuesta.getheader('X-Request-ID'),
+                'encabezados': {
+                    'cache_control': respuesta.getheader('Cache-Control'),
+                    'retry_after': respuesta.getheader('Retry-After'),
+                    'pid': respuesta.getheader('X-Ensayo-Pid'),
+                    'hilo': respuesta.getheader('X-Ensayo-Hilo'),
+                },
                 'cuerpo': cuerpo_respuesta,
                 'error': None,
                 'duracion_ms': round((time.monotonic() - inicio) * 1000, 1),
             }
         except (OSError, http.client.HTTPException) as exc:
             return {
-                'estado_http': None, 'x_request_id': None, 'cuerpo': None,
+                'estado_http': None, 'x_request_id': None, 'encabezados': {}, 'cuerpo': None,
                 'error': f'{type(exc).__name__}: {exc}',
                 'duracion_ms': round((time.monotonic() - inicio) * 1000, 1),
             }
@@ -356,6 +438,10 @@ def conteos(cliente, **parametros):
     return cliente.datos('GET', ruta('conteos', **parametros))
 
 
+# El instante UTC de la fecha y hora efectivas que envía ``cuerpo_parto``.
+INSTANTE_PARTO = '2026-11-10T18:00:00Z'
+
+
 def cuerpo_parto(madre, rancho, operacion, crias, dispositivo=D.DISPOSITIVO_A06):
     return {
         'operation_id': operacion,
@@ -363,7 +449,7 @@ def cuerpo_parto(madre, rancho, operacion, crias, dispositivo=D.DISPOSITIVO_A06)
         'mother_id': madre,
         'ranch_id': rancho,
         'effective_date': '2026-11-10',
-        'effective_time': '2026-11-10T18:00:00Z',
+        'effective_time': '18:00:00Z',
         'registration_kind': 'HISTORICAL',
         'pregnancy_id': None,
         'evidence_pending': True,
@@ -375,6 +461,26 @@ def cuerpo_parto(madre, rancho, operacion, crias, dispositivo=D.DISPOSITIVO_A06)
     }
 
 
+RUTA_REGISTRO = '/api/v1/auth/register/'
+RUTA_TELEFONO = '/api/v1/auth/phone-verifications/'
+RUTA_CORREO = '/api/v1/auth/email-verifications/'
+# Frase de las cuentas ficticias que crea el ensayo en su base desechable. No es un secreto.
+FRASE_ENSAYO = 'frase larga de ensayo para cuentas ficticias'
+LIMITE_DESAFIOS_ORIGEN = 5  # apps.accounts.services.SENDS_PER_HOUR (regla 2.5, no configurable)
+INTERVALO_DESTINO_S = 60
+
+
+def ruta_confirmar(desafio):
+    return f'/api/v1/auth/verifications/{desafio}/confirm/'
+
+
+def cuerpo_registro(nombre, telefono, email):
+    return {
+        'nombre': nombre, 'telefono': telefono, 'email': email, 'password': FRASE_ENSAYO,
+        'privacy_notice_version': D.AVISO_ENSAYO, 'privacy_accepted': True,
+    }
+
+
 class Ensayo:
     def __init__(self, modo, cliente):
         self.modo = modo
@@ -383,6 +489,11 @@ class Ensayo:
         self.configuraciones = {}
         self.respuestas_reparto = []
         self.latencias = {}
+        self.respuestas_auth = []
+        self.rafagas_auth = {}
+        self.api005_configuracion = None
+        self.reciclado_inicio = None
+        self.reciclado_primero = None
 
     def registrar(self, resultado):
         self.resultados.append(resultado)
@@ -546,6 +657,7 @@ class Ensayo:
         ))
 
         primera = next((E.datos_de(r) for r in ronda1 if r['estado_http'] == 200), None)
+        self.auditoria_parto(primera, cuerpo, envios)
         cuerpo_b = cuerpo_parto(D.MADRE_IDEMPOTENCIA_B, D.RANCHO_B, D.OPERACION_A06, crias)
         respuesta_b = self.cliente.pedir('POST', ruta('partos'), D.CUENTA_B, cuerpo_b)
         resultado_b = E.evaluar_operacion_por_cuenta(respuesta_b, primera, {
@@ -576,6 +688,32 @@ class Ensayo:
             {'envios': '10 simultáneos', 'defecto_de_la_segunda_cria': 'responsable del faltante inexistente'},
         ))
 
+    # --- API-055 auditoría del parto e inmutabilidad
+
+    def eventos(self, recurso):
+        return conteos(self.cliente, auditoria_recurso=recurso).get('auditoria', [])
+
+    def auditoria_parto(self, primera, cuerpo, envios):
+        parto_id = (primera or {}).get('parto_id')
+        leido = conteos(self.cliente, auditoria_recurso=parto_id) if parto_id else {}
+        eventos = leido.get('auditoria', [])
+        self.registrar(E.evaluar_auditoria_parto(
+            eventos, parto_id, D.OPERACION_A06, D.CUENTA_W, cuerpo['reason'],
+            {
+                'envios': f'{envios} simultáneos + {envios} simultáneos + 10 con otro contenido + 1',
+                'operation_id': D.OPERACION_A06,
+                'hora_enviada': f"{cuerpo['effective_date']} {cuerpo['effective_time']}",
+            },
+            hecho=leido.get('parto'), instante_esperado=INSTANTE_PARTO,
+        ))
+        if not eventos:
+            return
+        respuesta = self.cliente.pedir('POST', ruta('auditoria/inmutable'), D.CUENTA_W, {'evento': eventos[0]['id']})
+        self.registrar(E.evaluar_auditoria_inmutable(respuesta, self.eventos(parto_id), {
+            'origen': 'ruta de ensayo en el servidor', 'evento': 'BIRTH_CREATED del parto A-06',
+            'intentos': ', '.join(E.INTENTOS_INMUTABLES),
+        }))
+
     # --- A-24 versión
 
     def a24(self, escritores=8):
@@ -592,6 +730,13 @@ class Ensayo:
         self.registrar(E.evaluar_version(respuestas, valores, inicial['version'], final, {
             'escritores_simultaneos': escritores, 'cuentas': sorted(set(cuentas)), 'campo': 'observations',
         }))
+        ganan = E.indices_ganadores(respuestas)
+        self.registrar(E.evaluar_auditoria_version(
+            self.eventos(D.ANIMAL_VERSION_A), inicial['version'], inicial['observations'],
+            valores[ganan[0]] if len(ganan) == 1 else None, cuentas[ganan[0]] if len(ganan) == 1 else None,
+            'observations',
+            {'escritores_simultaneos': escritores, 'cuentas': sorted(set(cuentas)), 'campo': 'observations'},
+        ))
 
         obsoleta = self.cliente.pedir('PATCH', url, D.CUENTA_W, {'base_version': inicial['version'], 'color_code': 'NEGRO'})
         despues = self.cliente.datos('GET', url)
@@ -624,6 +769,258 @@ class Ensayo:
         filas = conteos(self.cliente, folio=folio)['folio_por_rancho']
         self.registrar(E.evaluar_folio_otro_rancho(respuesta_b, filas.get(D.RANCHO_B, 0), {'envios': 1}))
 
+    # --- API-005: registro y verificación por las rutas reales de auth/
+    #
+    # Cada comprobación usa sus propias cuentas, destinos y orígenes (documentación: 192.0.2.0/24,
+    # 198.51.100.0/24, 203.0.113.0/24 y 2001:db8::/32) para que los límites por hora y por destino
+    # de una no contaminen a otra. El orden es fijo.
+
+    def verificar_configuracion_api005(self):
+        efectiva = self.configuracion().get('api005')
+        esperada = configuracion_api005_esperada()
+        if efectiva != esperada:
+            raise FalloPreparacion(
+                f'La configuración efectiva de API-005 del servidor no es la del ensayo: {efectiva} != {esperada}'
+            )
+        self.api005_configuracion = efectiva
+
+    def auth(self, ruta_auth, cuerpo, cuenta=None, origen=None):
+        respuesta = self.cliente.pedir('POST', ruta_auth, cuenta, cuerpo, origen=origen)
+        self.respuestas_auth.append(respuesta)
+        return respuesta
+
+    def rafaga(self, nombre, tareas):
+        respuestas = simultaneas(tareas)
+        self.rafagas_auth[nombre] = [E.encabezado(r, 'pid') for r in respuestas if E.encabezado(r, 'pid')]
+        self.latencias[f'api005_{nombre}'] = [r['duracion_ms'] for r in respuestas]
+        return respuestas
+
+    def verif(self, **parametros):
+        return self.cliente.datos('GET', ruta('verificacion', **parametros))
+
+    def cuenta_vf(self, usuario):
+        return self.verif(usuarios=usuario)['cuentas'][usuario]
+
+    def ultimo_codigo(self, canal, destino):
+        codigo = self.verif(canal=canal, destino=destino)['ultimo_codigo']
+        if not codigo:
+            raise FalloPreparacion(f'La entrega de ensayo no guardó código para el canal {canal}.')
+        return codigo
+
+    def pedir_codigo(self, usuario, canal, origen):
+        info = D.CUENTAS_VERIFICACION[usuario]
+        if canal == 'PHONE':
+            return self.auth(RUTA_TELEFONO, {'telefono': info['telefono']}, usuario, origen)
+        return self.auth(RUTA_CORREO, {'email': info['correo']}, usuario, origen)
+
+    def desafio_preparado(self, usuario, canal, origen):
+        respuesta = self.pedir_codigo(usuario, canal, origen)
+        datos = E.datos_de(respuesta)
+        if respuesta['estado_http'] != 202 or not datos:
+            raise FalloPreparacion(f'Preparación: solicitud de código de {usuario}: {E.describir(respuesta)}')
+        info = D.CUENTAS_VERIFICACION[usuario]
+        destino = info['telefono'] if canal == 'PHONE' else info['correo']
+        return datos['challenge_id'], self.ultimo_codigo(canal, destino)
+
+    def api005_preparar(self):
+        """Primer desafío del contacto en disputa: el segundo debe esperar el intervalo por destino."""
+        self.verificar_configuracion_api005()
+        self.reciclado_inicio = time.monotonic()
+        self.reciclado_primero = self.desafio_preparado(D.VF_RECICLADO[0], 'PHONE', '203.0.113.90')
+
+    def api005(self):
+        self.registro_limite_origen()
+        self.registro_limite_ipv6()
+        self.registro_mismo_contacto()
+        self.codigo_intervalo_cuenta()
+        self.codigo_limite_destino()
+        self.codigo_limite_origen()
+        self.confirmacion_simultanea()
+        self.tope_intentos()
+        self.contacto_en_disputa()
+        self.registrar(E.evaluar_auth_transversal(self.respuestas_auth, {
+            'rutas': 'auth/register, auth/phone-verifications, auth/email-verifications, auth/verifications/{id}/confirm',
+        }))
+        self.registrar(E.evaluar_reparto_auth(self.rafagas_auth, self.modo, concurrencia={
+            'rafagas': len(self.rafagas_auth), 'procesos_esperados': PROCESOS,
+        }))
+
+    def registro_limite_origen(self, total=12):
+        limite = D.LIMITE_REGISTRO_HORA
+        origen = '192.0.2.10'
+        respuestas = self.rafaga('registro_origen', [
+            (lambda n=n: self.auth(RUTA_REGISTRO, cuerpo_registro(
+                f'Persona QA registro {n:02d}', D.telefono(100 + n), D.correo(f'reg-origen-{n:02d}'),
+            ), origen=origen)) for n in range(total)
+        ])
+        filas = self.verif(email_prefijo='reg-origen-')['cuentas_con_prefijo']
+        self.registrar(E.evaluar_registro_limite(
+            respuestas, limite, filas, 'registro_limite_origen',
+            'Registro: límite por origen exacto con altas simultáneas', ['RF-01', 'Regla 2.5', 'SRS §1.3.1'],
+            {'altas_simultaneas': total, 'origen': origen, 'limite_por_hora': limite,
+             'contactos': 'distintos por alta'},
+        ))
+
+    def registro_limite_ipv6(self, total=12):
+        limite = D.LIMITE_REGISTRO_HORA
+        red = '2001:db8:5:1::'
+        respuestas = self.rafaga('registro_ipv6', [
+            (lambda n=n: self.auth(RUTA_REGISTRO, cuerpo_registro(
+                f'Persona QA red {n:02d}', D.telefono(200 + n), D.correo(f'reg-v6-{n:02d}'),
+            ), origen=f'{red}{n + 1:x}')) for n in range(total)
+        ])
+        filas = self.verif(email_prefijo='reg-v6-')['cuentas_con_prefijo']
+        otra_red = self.auth(RUTA_REGISTRO, cuerpo_registro(
+            'Persona QA otra red', D.telefono(299), D.correo('reg-otra-red'),
+        ), origen='2001:db8:5:2::1')
+        resultado = E.evaluar_registro_limite(
+            respuestas, limite, filas, 'registro_limite_ipv6',
+            'Registro: límite por red IPv6 /64 con direcciones distintas de la misma red',
+            ['RF-01', 'Regla 2.5', 'SRS §1.3.1'],
+            {'altas_simultaneas': total, 'red': red + '/64', 'direcciones_distintas': total,
+             'limite_por_hora': limite, 'despues': '1 alta desde otra /64'},
+        )
+        resultado.esperado += '; después, 1 alta desde otra red /64 recibe HTTP 201'
+        resultado.observado += f'; otra /64 → {E.describir(otra_red)}'
+        if otra_red['estado_http'] != 201:
+            resultado.defectos.append(f'el alta desde otra red /64 recibió {E.describir(otra_red)} (se esperaba 201)')
+            resultado.estado = E.FALLO
+        self.registrar(resultado)
+
+    def registro_mismo_contacto(self, total=8):
+        telefono, email = D.telefono(300), D.correo('reg-mismo')
+        origenes = [f'198.51.100.{11 + i}' for i in range(total)]
+        respuestas = self.rafaga('registro_mismo_contacto', [
+            (lambda i=i: self.auth(RUTA_REGISTRO, cuerpo_registro(
+                f'Persona QA mismo contacto {i:02d}', telefono, email,
+            ), origen=origenes[i])) for i in range(total)
+        ])
+        filas = self.verif(email_prefijo='reg-mismo@')['cuentas_con_prefijo']
+        self.registrar(E.evaluar_registro_mismo_contacto(respuestas, telefono, email, filas, {
+            'altas_simultaneas': total, 'origenes_distintos': total, 'mismo_telefono_y_correo': True,
+        }))
+
+    def codigo_intervalo_cuenta(self, total=8):
+        usuario = D.VF_INTERVALO
+        info = D.CUENTAS_VERIFICACION[usuario]
+        origenes = [f'198.51.100.{21 + i}' for i in range(total)]
+        respuestas = self.rafaga('codigo_intervalo', [
+            (lambda i=i: self.pedir_codigo(usuario, 'PHONE', origenes[i])) for i in range(total)
+        ])
+        entregados = self.verif(canal='PHONE', destino=info['telefono'])['codigos_entregados']
+        correo = self.pedir_codigo(usuario, 'EMAIL', '198.51.100.29')
+        resultado = E.evaluar_solicitudes_limitadas(
+            respuestas, 1, 'codigo_intervalo_cuenta',
+            'Solicitud de código: intervalo de 60 s por cuenta y canal', ['Regla 2.5', 'SRS §1.3.1'],
+            '1 código entregado; después el otro canal de la misma cuenta recibe HTTP 202',
+            {'solicitudes_simultaneas': total, 'cuenta': usuario, 'canal': 'PHONE', 'origenes_distintos': total},
+        )
+        resultado.observado += f'; códigos entregados = {entregados}; correo después → {E.describir(correo)}'
+        if entregados != 1:
+            resultado.defectos.append(f'{entregados} códigos entregados (se esperaba 1)')
+        if correo['estado_http'] != 202:
+            resultado.defectos.append(f'el canal de correo recibió {E.describir(correo)} (se esperaba 202)')
+        if resultado.defectos:
+            resultado.estado = E.FALLO
+        self.registrar(resultado)
+
+    def codigo_limite_destino(self):
+        cuentas = D.VF_DESTINO
+        destino = D.CUENTAS_VERIFICACION[cuentas[0]]['telefono']
+        origenes = [f'198.51.100.{31 + i}' for i in range(len(cuentas))]
+        respuestas = self.rafaga('codigo_destino', [
+            (lambda i=i: self.pedir_codigo(cuentas[i], 'PHONE', origenes[i])) for i in range(len(cuentas))
+        ])
+        entregados = self.verif(canal='PHONE', destino=destino)['codigos_entregados']
+        resultado = E.evaluar_solicitudes_limitadas(
+            respuestas, 1, 'codigo_limite_destino',
+            'Solicitud de código: límite por destino entre cuentas y orígenes distintos',
+            ['Regla 2.5', 'SRS §1.3.1'], '1 código entregado a ese destino',
+            {'solicitudes_simultaneas': len(cuentas), 'cuentas_distintas': len(cuentas),
+             'origenes_distintos': len(cuentas), 'mismo_telefono': True},
+        )
+        resultado.observado += f'; códigos entregados al destino = {entregados}'
+        if entregados != 1:
+            resultado.defectos.append(f'{entregados} códigos entregados al mismo destino (se esperaba 1)')
+            resultado.estado = E.FALLO
+        self.registrar(resultado)
+
+    def codigo_limite_origen(self):
+        cuentas = D.VF_ORIGEN
+        origen = '203.0.113.50'
+        respuestas = self.rafaga('codigo_origen', [
+            (lambda u=u: self.pedir_codigo(u, 'PHONE', origen)) for u in cuentas
+        ])
+        entregados = sum(
+            self.verif(canal='PHONE', destino=D.CUENTAS_VERIFICACION[u]['telefono'])['codigos_entregados']
+            for u in cuentas
+        )
+        resultado = E.evaluar_solicitudes_limitadas(
+            respuestas, LIMITE_DESAFIOS_ORIGEN, 'codigo_limite_origen',
+            'Solicitud de código: límite de 5 por hora por origen con cuentas distintas',
+            ['Regla 2.5', 'SRS §1.3.1'], f'{LIMITE_DESAFIOS_ORIGEN} códigos entregados',
+            {'solicitudes_simultaneas': len(cuentas), 'cuentas_distintas': len(cuentas), 'origen': origen,
+             'destinos_distintos': len(cuentas)},
+        )
+        resultado.observado += f'; códigos entregados = {entregados}'
+        if entregados != LIMITE_DESAFIOS_ORIGEN:
+            resultado.defectos.append(f'{entregados} códigos entregados (se esperaban {LIMITE_DESAFIOS_ORIGEN})')
+            resultado.estado = E.FALLO
+        self.registrar(resultado)
+
+    def confirmacion_simultanea(self, total=10):
+        usuario = D.VF_CONFIRMA
+        desafio, codigo = self.desafio_preparado(usuario, 'PHONE', '203.0.113.60')
+        antes = self.cuenta_vf(usuario)
+        respuestas = self.rafaga('confirmacion', [
+            (lambda: self.auth(ruta_confirmar(desafio), {'code': codigo}, usuario, '203.0.113.61'))
+        ] * total)
+        despues = self.cuenta_vf(usuario)
+        self.registrar(E.evaluar_confirmacion_simultanea(respuestas, antes, despues, 'phone_verified', 'PHONE_VERIFIED', {
+            'confirmaciones_simultaneas': total, 'cuenta': usuario, 'canal': 'PHONE', 'codigo': 'correcto',
+        }))
+
+    def tope_intentos(self, total=12):
+        usuario = D.VF_INTENTOS
+        desafio, codigo = self.desafio_preparado(usuario, 'EMAIL', '203.0.113.80')
+        incorrecto = f'{(int(codigo) + 1) % 10 ** 6:06d}'
+        incorrectas = self.rafaga('intentos', [
+            (lambda: self.auth(ruta_confirmar(desafio), {'code': incorrecto}, usuario, '203.0.113.81'))
+        ] * total)
+        correcta = self.auth(ruta_confirmar(desafio), {'code': codigo}, usuario, '203.0.113.81')
+        estado = self.verif(desafio=desafio)['desafio']
+        self.registrar(E.evaluar_tope_intentos(
+            incorrectas, correcta, estado, self.cuenta_vf(usuario), 'email_verified', 5,
+            {'confirmaciones_incorrectas_simultaneas': total, 'cuenta': usuario, 'canal': 'EMAIL',
+             'despues': '1 confirmación con el código correcto'},
+        ))
+
+    def contacto_en_disputa(self, por_cuenta=4):
+        primera, segunda = D.VF_RECICLADO
+        # El intervalo por destino (60 s) impide un segundo desafío antes: se espera lo que falte.
+        espera = INTERVALO_DESTINO_S + 1.5 - (time.monotonic() - self.reciclado_inicio)
+        if espera > 0:
+            print(f'  (esperando {espera:.0f} s el intervalo por destino del contacto en disputa)', flush=True)
+            time.sleep(espera)
+        desafio_1, codigo_1 = self.reciclado_primero
+        desafio_2, codigo_2 = self.desafio_preparado(segunda, 'PHONE', '203.0.113.91')
+        tareas, etiquetas = [], []
+        for _ in range(por_cuenta):
+            for usuario, desafio, codigo in ((primera, desafio_1, codigo_1), (segunda, desafio_2, codigo_2)):
+                tareas.append(lambda u=usuario, d=desafio, c=codigo: self.auth(ruta_confirmar(d), {'code': c}, u, '203.0.113.92'))
+                etiquetas.append(usuario)
+        respuestas = self.rafaga('contacto_en_disputa', tareas)
+        por_cuenta_resp = {primera: [], segunda: []}
+        for usuario, respuesta in zip(etiquetas, respuestas):
+            por_cuenta_resp[usuario].append(respuesta)
+        finales = self.verif(usuarios=f'{primera},{segunda}')['cuentas']
+        self.registrar(E.evaluar_contacto_en_disputa(
+            por_cuenta_resp, finales, 'phone_verified', 'PHONE_VERIFIED', 'PHONE_VERIFICATION_WITHHELD', {
+                'confirmaciones_simultaneas': len(tareas), 'cuentas': [primera, segunda],
+                'por_cuenta': por_cuenta, 'mismo_telefono': True, 'codigo': 'correcto (cada una el suyo)',
+            },
+        ))
+
     # --- pendientes
 
     def pendientes(self):
@@ -655,6 +1052,34 @@ PENDIENTES = [
      '--threads 2) y compose.yaml lo sustituye por runserver; ajustar el arranque del contenedor es tarea de OPS-002.'),
     ('capacidad', 'RSS/memoria, CPU y latencias bajo carga reproducible', ['RNF-05', 'RNF-06', 'OPS-010'],
      'Fuera del alcance de este ensayo funcional; las latencias registradas son solo informativas.'),
+    ('api005_sesion_producto', 'Verificación de contactos con la sesión real del producto', ['RF-01', 'API-006', 'ADR-004'],
+     'El inicio de sesión (API-006) no existe: el ensayo autentica las rutas reales de verificación con la cuenta '
+     'sintética de ensayo (X-Ensayo-Cuenta, solo con config.settings_ensayo). No se ensaya CSRF, cookies ni 401 '
+     'del autenticador definitivo.'),
+    ('api005_proveedor_real', 'Entrega de códigos por un proveedor real de SMS o correo', ['RF-01', 'Regla 2.5'],
+     'No hay proveedor. La entrega de ensayo guarda el código en la base de ensayo dentro de la transacción; '
+     'no se ensayan latencia, fallos ni reintentos de un proveedor con los bloqueos tomados.'),
+    ('a01_completo', 'A-01 completo: registro, verificación e invitación a un rancho', ['A-01', 'RF-01', 'RF-04'],
+     'No existen inicio de sesión ni invitaciones; el ensayo cubre solo registro y verificación.'),
+    ('api005_ventanas_tiempo', 'Límites por hora y día agotados con el paso real del tiempo', ['Regla 2.5'],
+     'Los 5 envíos por hora por cuenta y los 5/10 por destino requieren esperar el intervalo de 60 s entre '
+     'envíos; el ensayo solo agota de golpe los límites que no dependen del intervalo (registro por origen y '
+     '5 desafíos por origen). Las fronteras de las ventanas, la vigencia de 10 minutos y los valores exactos de '
+     'Retry-After se prueban en accounts/tests.py con reloj controlado.'),
+    ('api005_proxies_reales', 'Origen detrás de los proxies reales del despliegue', ['Regla 2.5', 'OPS-002'],
+     'El ensayo fija TRUSTED_PROXY_COUNT=1 y escribe X-Forwarded-For desde el conductor; la topología real de '
+     'proxies del despliegue aún no existe.'),
+    ('api055_lectura', 'Consulta de auditoría por R/audit-events/ y A/history/ con ámbito y permiso por campo',
+     ['RNF-08', 'RF-19', 'API-055'],
+     'Las rutas exigen sesión (API-006) y permisos por ámbito y por campo (API-009), que no existen; no se '
+     'implementaron. El ensayo lee la auditoría por su ruta propia /api/ensayo/conteos/.'),
+    ('api055_servicios_dominio', 'Rastro de concesión/revocación de permisos, resoluciones y anulaciones por HTTP',
+     ['A-13', 'A-14', 'A-26', 'RF-19'],
+     'No existen los servicios ni las rutas de permisos, solicitudes/resoluciones ni anulación (otros issues). '
+     'El rastro de cada acto se prueba en core/test_audit.py contra PostgreSQL con los modelos reales.'),
+    ('api055_truncate', 'TRUNCATE de la tabla de auditoría con la cuenta de la aplicación', ['RNF-08', 'OPS'],
+     'No hay disparador de TRUNCATE (lo usan TransactionTestCase y manage.py flush). Que la cuenta de base de '
+     'datos del despliegue no sea dueña de la tabla ni tenga TRUNCATE es tarea de OPS.'),
 ]
 
 
@@ -702,7 +1127,7 @@ def armar_evidencia(modo, conf, comando, ensayo, inicio, fin, ruta_log, codigo, 
     reparto = E.reparto(ensayo.respuestas_reparto) if ensayo else {}
     servidores = [c.get('servidor', {}) for c in configs]
     return {
-        'ensayo': 'OviAPI API-004 — ensayo de concurrencia',
+        'ensayo': 'OviAPI API-004 — ensayo de concurrencia (incluye API-005 y API-055)',
         'modo': modo,
         'acredita_gthread': modo == E.MODO_GTHREAD,
         'advertencia_modo': None if modo == E.MODO_GTHREAD else (
@@ -751,6 +1176,12 @@ def armar_evidencia(modo, conf, comando, ensayo, inicio, fin, ruta_log, codigo, 
             'creada_y_borrada_por_el_conductor': True,
         },
         'base_sintetica': D.DESCRIPCION,
+        'api005': {
+            'configuracion_efectiva': ensayo.api005_configuracion if ensayo else None,
+            'lectura_env': ('Ningún proceso del ensayo lee .env (PYTHON_DOTENV_DISABLED=1); el conductor solo toma '
+                            'DB_* del entorno o, si faltan, del .env local'),
+            'conexion_desde': conf.get('origen_conexion') if conf else None,
+        },
         'latencias_informativas': {k: percentiles(v) for k, v in (ensayo.latencias.items() if ensayo else [])},
         'resultados': [r.como_dict() for r in (ensayo.resultados if ensayo else [])],
         'defectos': [
@@ -786,6 +1217,8 @@ def markdown(ev):
         f"{bd['max_connections']}); CONN_MAX_AGE = {bd['CONN_MAX_AGE']}; CONN_HEALTH_CHECKS = {bd['CONN_HEALTH_CHECKS']}; "
         'creada y borrada por el conductor',
         f"- Base sintética: {ev['base_sintetica']}",
+        f"- API-005, configuración efectiva del servidor: {ev['api005']['configuracion_efectiva']}",
+        f"- Entorno del ensayo: {ev['api005']['lectura_env']}; conexión tomada de: {ev['api005']['conexion_desde']}",
         '',
     ]
     if srv['registro_gunicorn']:
@@ -857,8 +1290,10 @@ def ejecutar(args):
         esperar_servidor(cliente, proceso, ruta_log)
 
         ensayo = Ensayo(modo, cliente)
-        ensayo.configuracion()
+        privilegios = ensayo.configuracion()['base_datos'].get('auditoria_privilegios')
+        ensayo.api005_preparar()
         print('Comprobaciones:', flush=True)
+        ensayo.registrar(E.informar_privilegios_auditoria(privilegios, {'cuenta': 'la del ensayo (DB_USER)'}))
         concurrencia = ensayo.identidad()
         ensayo.canario_identidad()
         ensayo.a06()
@@ -866,6 +1301,8 @@ def ejecutar(args):
         ensayo.unicidad()
         ensayo.canario_candado()
         ensayo.reparto(concurrencia)
+        print('Comprobaciones de API-005 (rutas reales de auth/):', flush=True)
+        ensayo.api005()
         for _ in range(4):  # Intenta registrar la configuración de cada proceso.
             ensayo.configuracion()
         ensayo.pendientes()

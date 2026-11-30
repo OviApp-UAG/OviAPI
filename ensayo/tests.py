@@ -24,7 +24,7 @@ from rest_framework.request import Request
 from rest_framework.test import APIClient, APIRequestFactory
 
 from config.urls import urlpatterns as rutas_normales
-from core.tests import APIAssertions
+from apps.core.tests import APIAssertions
 
 from . import datos as D
 from . import evaluacion as E
@@ -35,8 +35,12 @@ RAIZ = Path(__file__).resolve().parent.parent
 RUTAS_ENSAYO = (
     '/api/ensayo/identidad/', '/api/ensayo/partos/', f'/api/ensayo/animales/{D.ANIMAL_VERSION_A}/',
     '/api/ensayo/conteos/', '/api/ensayo/configuracion/', '/api/ensayo/canario/identidad-global/',
-    '/api/ensayo/canario/alta-unica/',
+    '/api/ensayo/canario/alta-unica/', '/api/ensayo/verificacion/', '/api/ensayo/auditoria/inmutable/',
 )
+CLASE_AUTH_VERIFICACION = 'ensayo.autenticacion.AutenticacionEnsayoVerificacion'
+MIDDLEWARE_ENSAYO = 'ensayo.middleware.ProcesoEnsayoMiddleware'
+ENTREGA_ENSAYO = 'ensayo.entrega.EntregaEnsayo'
+RUTA_TELEFONO = '/api/v1/auth/phone-verifications/'
 
 
 def cargar_modulo(nombre, ruta):
@@ -66,11 +70,18 @@ class ConfiguracionNormalSinEnsayoTests(SimpleTestCase):
                 self.assertEqual(self.client.get(ruta, HTTP_X_ENSAYO_CUENTA=D.CUENTA_A).status_code, 404)
 
     def test_la_autenticacion_de_ensayo_no_existe_fuera_de_settings_ensayo(self):
-        ruta_clase = 'ensayo.autenticacion.AutenticacionEnsayo'
-        self.assertNotIn(ruta_clase, settings.REST_FRAMEWORK.get('DEFAULT_AUTHENTICATION_CLASSES', []))
+        clases = settings.REST_FRAMEWORK.get('DEFAULT_AUTHENTICATION_CLASSES', [])
+        for ruta_clase in ('ensayo.autenticacion.AutenticacionEnsayo', CLASE_AUTH_VERIFICACION):
+            self.assertNotIn(ruta_clase, clases)
+        self.assertFalse(any(c.startswith('ensayo.') for c in clases))
         for vista in vistas(rutas_normales):
             if vista is not None:
-                self.assertNotIn(AutenticacionEnsayo, getattr(vista, 'authentication_classes', []) or [])
+                for clase in getattr(vista, 'authentication_classes', []) or []:
+                    self.assertFalse(issubclass(clase, AutenticacionEnsayo), vista)
+
+    def test_ni_middleware_ni_entrega_de_ensayo_en_la_configuracion_normal(self):
+        self.assertFalse(any(m.startswith('ensayo.') for m in settings.MIDDLEWARE))
+        self.assertFalse(settings.VERIFICATION_DELIVERY_BACKEND.startswith('ensayo.'))
 
 
 class SalvaguardasSettingsEnsayoTests(SimpleTestCase):
@@ -105,6 +116,16 @@ class SalvaguardasSettingsEnsayoTests(SimpleTestCase):
         self.assertNotIn('ensayo', config.settings.INSTALLED_APPS)
         self.assertNotIn('application_name', config.settings.DATABASES['default'].get('OPTIONS', {}))
 
+    def test_solo_settings_ensayo_agrega_la_autenticacion_y_el_middleware_de_api005(self):
+        modulo = self.cargar({'OVIAPI_ENSAYO': '1'}, 'oviapp_ensayo')
+        clases = modulo.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES']
+        # La sesión sigue primero; la de ensayo se agrega al final.
+        self.assertEqual(clases, [*config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'], CLASE_AUTH_VERIFICACION])
+        self.assertEqual(modulo.MIDDLEWARE[0], MIDDLEWARE_ENSAYO)
+        self.assertEqual(modulo.MIDDLEWARE[1:], list(config.settings.MIDDLEWARE))
+        self.assertNotIn(CLASE_AUTH_VERIFICACION, config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'])
+        self.assertNotIn(MIDDLEWARE_ENSAYO, config.settings.MIDDLEWARE)
+
     def test_funcion_de_salvaguarda(self):
         verificar_entorno_ensayo({'OVIAPI_ENSAYO': '1'}, 'oviapp_ensayo')
         with self.assertRaises(ImproperlyConfigured):
@@ -137,6 +158,157 @@ class AutenticacionEnsayoTests(TestCase):
         for nombre in ('cuenta-no-sintetica', 'admin', 'qa-ensayo-us-x'):
             with self.subTest(nombre=nombre), self.assertRaises(AuthenticationFailed):
                 self.autenticar(HTTP_X_ENSAYO_CUENTA=nombre)
+
+
+def rest_framework_de_ensayo():
+    return {
+        **config.settings.REST_FRAMEWORK,
+        'DEFAULT_AUTHENTICATION_CLASSES': [
+            *config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'], CLASE_AUTH_VERIFICACION,
+        ],
+    }
+
+
+@override_settings(VERIFICATION_DELIVERY_BACKEND='apps.accounts.delivery.EntregaNoDisponible')
+class RutasVerificacionConConfiguracionNormalTests(APIAssertions, TestCase):
+    """Con config.settings, el encabezado de ensayo no autentica las rutas reales de API-005."""
+
+    def setUp(self):
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+
+    def test_el_encabezado_de_ensayo_no_autentica(self):
+        from apps.accounts.models import DesafioVerificacion
+
+        cuerpo = {'telefono': D.CUENTAS_VERIFICACION[D.VF_INTERVALO]['telefono']}
+        for activo in (False, True):
+            with self.subTest(OVIAPI_ENSAYO_ACTIVO=activo), override_settings(OVIAPI_ENSAYO_ACTIVO=activo):
+                respuesta = self.client.post(RUTA_TELEFONO, cuerpo, content_type='application/json',
+                                             HTTP_X_ENSAYO_CUENTA=D.VF_INTERVALO)
+                self.assertIn(respuesta.status_code, (401, 403))
+        self.assertFalse(DesafioVerificacion.objects.exists())
+
+
+@override_settings(OVIAPI_ENSAYO_ACTIVO=True, REST_FRAMEWORK=rest_framework_de_ensayo(),
+                   VERIFICATION_DELIVERY_BACKEND='apps.accounts.delivery.EntregaNoDisponible')
+class AutenticacionEnsayoVerificacionTests(APIAssertions, TestCase):
+    """La clase que settings_ensayo agrega solo actúa en las tres rutas de verificación."""
+
+    def setUp(self):
+        from rest_framework.authentication import SessionAuthentication
+
+        from apps.accounts.views import AuthAPIView
+
+        from .autenticacion import AutenticacionEnsayoVerificacion
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+        self.factory = APIRequestFactory()
+        # DRF fija authentication_classes al importar las vistas; con settings_ensayo eso ocurre
+        # después de cargar su REST_FRAMEWORK. Aquí se reproduce ese resultado.
+        parche = mock.patch.object(AuthAPIView, 'authentication_classes',
+                                   [SessionAuthentication, AutenticacionEnsayoVerificacion])
+        parche.start()
+        self.addCleanup(parche.stop)
+
+    def pedir_telefono(self, cuenta=None):
+        encabezados = {'HTTP_X_ENSAYO_CUENTA': cuenta} if cuenta else {}
+        return self.client.post(
+            RUTA_TELEFONO, {'telefono': D.CUENTAS_VERIFICACION[D.VF_INTERVALO]['telefono']},
+            content_type='application/json', **encabezados,
+        )
+
+    def test_autentica_la_cuenta_de_verificacion_en_la_ruta_real(self):
+        # Sin proveedor (configuración normal de entrega) la ruta responde 503: llegó a la vista.
+        self.assert_api_error(self.pedir_telefono(D.VF_INTERVALO), 503, 'SERVICE_UNAVAILABLE')
+        self.assertEqual(self.pedir_telefono()['Cache-Control'], 'no-store')
+        self.assertEqual(self.pedir_telefono().status_code, 403)
+
+    def test_rechaza_cuentas_que_no_son_de_verificacion(self):
+        from django.contrib.auth import get_user_model
+
+        get_user_model().objects.create_user(username='otra-cuenta', phone='+523312000001')
+        for cuenta in (D.CUENTA_A, 'otra-cuenta', 'qa-ensayo-vf-99'):
+            with self.subTest(cuenta=cuenta):
+                self.assertEqual(self.pedir_telefono(cuenta).status_code, 403)
+
+    def test_no_actua_fuera_de_las_rutas_de_verificacion(self):
+        from .autenticacion import AutenticacionEnsayoVerificacion
+
+        for ruta in ('/api/v1/auth/register/', '/api/v1/health/', '/api/health/'):
+            with self.subTest(ruta=ruta):
+                peticion = self.factory.post(ruta, HTTP_X_ENSAYO_CUENTA=D.VF_INTERVALO)
+                peticion.resolver_match = resolve(ruta)
+                self.assertIsNone(AutenticacionEnsayoVerificacion().authenticate(Request(peticion)))
+        sin_ruta = self.factory.post(RUTA_TELEFONO, HTTP_X_ENSAYO_CUENTA=D.VF_INTERVALO)
+        self.assertIsNone(AutenticacionEnsayoVerificacion().authenticate(Request(sin_ruta)))
+        con_ruta = self.factory.post(RUTA_TELEFONO, HTTP_X_ENSAYO_CUENTA=D.VF_INTERVALO)
+        con_ruta.resolver_match = resolve(RUTA_TELEFONO)
+        cuenta, _ = AutenticacionEnsayoVerificacion().authenticate(Request(con_ruta))
+        self.assertEqual(cuenta.username, D.VF_INTERVALO)
+
+    @override_settings(OVIAPI_ENSAYO_ACTIVO=False)
+    def test_bloqueada_sin_settings_ensayo(self):
+        self.assertEqual(self.pedir_telefono(D.VF_INTERVALO).status_code, 403)
+
+
+class EntregaEnsayoTests(APIAssertions, TestCase):
+    """La entrega de ensayo se niega a funcionar fuera de config.settings_ensayo."""
+
+    def test_no_disponible_con_la_configuracion_normal(self):
+        from apps.accounts.delivery import DeliveryUnavailable
+
+        from .entrega import EntregaEnsayo
+
+        for activo in (False, True):  # Aun con la bandera: la app no está instalada y la base no es *_ensayo.
+            with self.subTest(OVIAPI_ENSAYO_ACTIVO=activo), override_settings(OVIAPI_ENSAYO_ACTIVO=activo):
+                self.assertFalse(EntregaEnsayo().available())
+                with self.assertRaises(DeliveryUnavailable), self.assertLogs('ensayo.entrega', 'ERROR') as bitacora:
+                    EntregaEnsayo().send(channel='PHONE', destination='+523312000001', code='123456')
+                self.assertNotIn('123456', ' '.join(bitacora.output))
+                self.assertNotIn('+523312000001', ' '.join(bitacora.output))
+
+    def test_la_bandera_la_app_y_la_base_son_obligatorias(self):
+        from . import entrega
+
+        with mock.patch.object(entrega.apps, 'is_installed', return_value=True), \
+                mock.patch.dict(entrega.connection.settings_dict, {'NAME': 'oviapp_ensayo'}):
+            with override_settings(OVIAPI_ENSAYO_ACTIVO=True):
+                self.assertTrue(entrega.entrega_de_ensayo_permitida())
+            self.assertFalse(entrega.entrega_de_ensayo_permitida())
+            with override_settings(OVIAPI_ENSAYO_ACTIVO=True), \
+                    mock.patch.dict(entrega.connection.settings_dict, {'NAME': 'oviapp'}):
+                self.assertFalse(entrega.entrega_de_ensayo_permitida())
+
+    @override_settings(VERIFICATION_DELIVERY_BACKEND=ENTREGA_ENSAYO, OVIAPI_ENSAYO_ACTIVO=True)
+    def test_configurada_por_error_en_la_ruta_real_responde_503_sin_desafio(self):
+        from apps.accounts.models import DesafioVerificacion, User
+
+        cuenta = User.objects.create_user(phone='+523312000001')
+        api = APIClient()
+        api.force_authenticate(cuenta)
+        respuesta = api.post(RUTA_TELEFONO, {'telefono': '+523312000001'}, format='json')
+        self.assert_api_error(respuesta, 503, 'SERVICE_UNAVAILABLE')
+        self.assertFalse(DesafioVerificacion.objects.exists())
+
+
+class MiddlewareEnsayoTests(SimpleTestCase):
+    def test_se_niega_fuera_de_settings_ensayo(self):
+        from .middleware import ProcesoEnsayoMiddleware
+
+        with self.assertRaises(ImproperlyConfigured):
+            ProcesoEnsayoMiddleware(lambda peticion: None)
+
+    @override_settings(OVIAPI_ENSAYO_ACTIVO=True)
+    def test_marca_proceso_e_hilo(self):
+        from django.http import HttpResponse
+
+        from .middleware import ProcesoEnsayoMiddleware
+
+        respuesta = ProcesoEnsayoMiddleware(lambda peticion: HttpResponse('x'))(None)
+        self.assertEqual(respuesta['X-Ensayo-Pid'], str(os.getpid()))
+        self.assertTrue(respuesta['X-Ensayo-Hilo'].isdigit())
 
 
 @override_settings(ROOT_URLCONF='ensayo.urls_raiz', OVIAPI_ENSAYO_ACTIVO=True)
@@ -208,6 +380,52 @@ class RutasEnsayoTests(APIAssertions, TestCase):
             409, 'VERSION_CONFLICT',
         )
         self.assertEqual(self.pedir('get', ruta, D.CUENTA_W).json()['data']['color_code'], 'BLANCO')
+
+    def eventos(self, recurso):
+        return self.pedir('get', f'/api/ensayo/conteos/?auditoria_recurso={recurso}', D.CUENTA_A).json()['data']['auditoria']
+
+    def test_edicion_audita_una_vez_y_sin_cambio_no_audita(self):
+        ruta = f'/api/ensayo/animales/{D.ANIMAL_VERSION_A}/'
+        ok = self.pedir('patch', ruta, D.CUENTA_A, {'base_version': 1, 'observations': 'Primera edición'})
+        self.pedir('patch', ruta, D.CUENTA_W, {'base_version': 1, 'observations': 'Perdedora'})
+        self.pedir('patch', ruta, D.CUENTA_A, {'base_version': 2, 'observations': 'Primera edición'})
+        eventos = self.eventos(D.ANIMAL_VERSION_A)
+        self.assertEqual(len(eventos), 1)
+        evento = eventos[0]
+        self.assertEqual((evento['action'], evento['actor'], evento['before_version'], evento['after_version']),
+                         ('UPDATE', D.CUENTA_A, 1, 2))
+        self.assertEqual(evento['changes'], [{'field': 'observations', 'before': '', 'after': 'Primera edición'}])
+        self.assertEqual(evento['request_id'], ok['X-Request-ID'])
+        self.assertEqual((evento['scope'], evento['reason']), (f'ranch:{D.RANCHO_A}', ''))
+        resultado = E.evaluar_auditoria_version(eventos, 1, '', 'Primera edición', D.CUENTA_A, 'observations')
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+
+    def test_parto_audita_una_vez_y_la_ruta_de_inmutabilidad_no_cambia_nada(self):
+        primera = self.pedir('post', '/api/ensayo/partos/', D.CUENTA_W, self.cuerpo()).json()['data']
+        self.pedir('post', '/api/ensayo/partos/', D.CUENTA_W, self.cuerpo())
+        eventos = self.eventos(primera['parto_id'])
+        hecho = self.pedir(
+            'get', f"/api/ensayo/conteos/?auditoria_recurso={primera['parto_id']}", D.CUENTA_A,
+        ).json()['data']['parto']
+        # Este cuerpo no lleva hora: debe quedar ausente en el parto y en su evento.
+        self.assertEqual(hecho, {'effective_date': '2026-11-10', 'effective_time': None})
+        self.assertEqual((eventos[0]['effective_date'], eventos[0]['effective_time']), ('2026-11-10', None))
+        resultado = E.evaluar_auditoria_parto(
+            eventos, primera['parto_id'], D.OPERACION_A06, D.CUENTA_W, self.cuerpo()['reason'],
+            hecho=hecho, instante_esperado=None,
+        )
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+        respuesta = self.pedir('post', '/api/ensayo/auditoria/inmutable/', D.CUENTA_W, {'evento': eventos[0]['id']})
+        self.assertEqual(respuesta.status_code, 200)
+        normalizada = {'estado_http': 200, 'cuerpo': respuesta.json()}
+        resultado = E.evaluar_auditoria_inmutable(normalizada, self.eventos(primera['parto_id']))
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+        self.assertEqual(self.eventos(primera['parto_id']), eventos)
+        # Otra cuenta de otro rancho no puede siquiera intentarlo sobre ese evento.
+        self.assert_api_error(
+            self.pedir('post', '/api/ensayo/auditoria/inmutable/', D.CUENTA_B, {'evento': eventos[0]['id']}),
+            404, 'NOT_FOUND',
+        )
 
 
 # ------------------------------------------------------------------ lógica de decisión
@@ -332,6 +550,74 @@ class EvaluacionIntegridadTests(SimpleTestCase):
         mal_codigo = [resp(200, {}), resp(409, codigo='CONFLICT'), resp(409, codigo='VERSION_CONFLICT')]
         self.assertEqual(E.evaluar_version(mal_codigo, valores, 1, {'version': 2, 'observations': 'v0'}).estado, E.FALLO)
 
+    def test_auditoria_de_version(self):
+        bien = {'action': 'UPDATE', 'actor_type': 'USER', 'actor': 'a', 'before_version': 1, 'after_version': 2,
+                'changes': [{'field': 'observations', 'before': '', 'after': 'v1'}], 'reason': '',
+                'request_id': 'r', 'scope': 'ranch:x'}
+
+        def evaluar(eventos):
+            return E.evaluar_auditoria_version(eventos, 1, '', 'v1', 'a', 'observations')
+
+        self.assertEqual(evaluar([bien]).estado, E.PASO)
+        for malos, texto in (
+            ([bien, {**bien, 'before_version': 2, 'after_version': 3}], 'exactamente 1'),
+            ([], 'exactamente 1'),
+            ([{**bien, 'after_version': 3}], 'versiones'),
+            ([{**bien, 'changes': [{'field': 'observations', 'before': '', 'after': 'v2'}]}], 'cambios'),
+            ([{**bien, 'actor': 'b'}], 'actor'),
+            ([{**bien, 'reason': 'Registro de edición'}], 'motivo'),
+            ([{**bien, 'request_id': None}], 'request_id'),
+        ):
+            with self.subTest(texto=texto):
+                resultado = evaluar(malos)
+                self.assertEqual(resultado.estado, E.FALLO)
+                self.assertTrue(any(texto in d for d in resultado.defectos), resultado.defectos)
+
+    def test_auditoria_de_parto(self):
+        instante = '2026-11-10T18:00:00Z'
+        bien = {'action': 'BIRTH_CREATED', 'actor_type': 'USER', 'actor': 'w', 'resource_id': 'p',
+                'before_version': None, 'after_version': 1, 'operation_id': 'o', 'reason': 'Motivo escrito',
+                'effective_date': '2026-11-10', 'effective_time': instante}
+        parto = {'effective_date': '2026-11-10', 'effective_time': instante}
+
+        def evaluar(eventos, hecho=parto, esperado=instante):
+            return E.evaluar_auditoria_parto(eventos, 'p', 'o', 'w', 'Motivo escrito', hecho=hecho, instante_esperado=esperado)
+
+        self.assertEqual(evaluar([bien]).estado, E.PASO)
+        for malos in ([bien, bien], [], [{**bien, 'operation_id': 'otra'}], [{**bien, 'reason': 'Registro de parto'}],
+                      [{**bien, 'before_version': 1, 'after_version': 2}], [{**bien, 'actor': 'a'}]):
+            with self.subTest(malos=malos):
+                self.assertEqual(evaluar(malos).estado, E.FALLO)
+        # Sin hora en los dos lados también es correcto: no se completa una hora desconocida.
+        sin_hora = {**parto, 'effective_time': None}
+        self.assertEqual(evaluar([{**bien, 'effective_time': None}], sin_hora, None).estado, E.PASO)
+        casos = {
+            'el evento perdió la hora del parto': ([{**bien, 'effective_time': None}], parto, instante),
+            'el evento lleva una hora que el parto no tiene': ([bien], sin_hora, None),
+            'otro instante': ([{**bien, 'effective_time': '2026-11-10T12:00:00Z'}], parto, instante),
+            'otra fecha': ([{**bien, 'effective_date': '2026-11-11'}], parto, instante),
+            'el parto no guardó la hora enviada': ([{**bien, 'effective_time': None}], sin_hora, instante),
+            'evento sin el campo': ([{k: v for k, v in bien.items() if k != 'effective_time'}], sin_hora, None),
+            'parto ilegible': ([bien], None, instante),
+        }
+        for nombre, (eventos, hecho, esperado) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(evaluar(eventos, hecho, esperado).estado, E.FALLO)
+
+    def test_auditoria_inmutable(self):
+        rechazo_sql = {'rechazado': True, 'sqlstate': '42501', 'disparador': True}
+        intentos = {n: (rechazo_sql if n.startswith('sql_') else {'rechazado': True}) for n in E.INTENTOS_INMUTABLES}
+        bien = resp(200, {'intentos': intentos, 'existe': True, 'intacta': True})
+        self.assertEqual(E.evaluar_auditoria_inmutable(bien, [{}]).estado, E.PASO)
+        aceptado = resp(200, {'intentos': {**intentos, 'sql_update': {'rechazado': False, 'filas': 1}},
+                              'existe': True, 'intacta': False})
+        self.assertEqual(E.evaluar_auditoria_inmutable(aceptado, [{}]).estado, E.FALLO)
+        otro_error = resp(200, {'intentos': {**intentos, 'sql_delete': {'rechazado': True, 'sqlstate': '23503', 'disparador': False}},
+                                'existe': True, 'intacta': True})
+        self.assertEqual(E.evaluar_auditoria_inmutable(otro_error, [{}]).estado, E.FALLO)
+        borrada = resp(200, {'intentos': intentos, 'existe': False, 'intacta': False})
+        self.assertEqual(E.evaluar_auditoria_inmutable(borrada, []).estado, E.FALLO)
+
     def test_unicidad(self):
         una = [resp(200, {}), resp(409, codigo='ANIMAL_FOLIO_CONFLICT')]
         self.assertEqual(E.evaluar_unicidad(una, 1).estado, E.PASO)
@@ -416,3 +702,229 @@ class ConductorTests(SimpleTestCase):
         self.assertNotIn(entorno['DJANGO_SECRET_KEY'], texto)
         self.assertIn('NO acredita Gunicorn gthread', texto)
         self.assertEqual(evidencia['pendientes'][0]['clave'], 'a03')
+
+    def test_el_entorno_del_ensayo_no_depende_del_env_de_desarrollo(self):
+        from apps.core.test_configuracion import variables_leidas_por_settings
+
+        from apps.accounts.settings_checks import check_privacy_notice_version
+
+        de_desarrollo = {
+            'PRIVACY_NOTICE_VERSION': 'dev-provisional-0', 'VERIFICATION_DELIVERY_BACKEND': 'apps.accounts.delivery.EntregaConsola',
+            'TRUSTED_PROXY_COUNT': '0', 'REGISTRATION_RATE_LIMIT_PER_HOUR': '99', 'DJANGO_DEBUG': 'true',
+            'DB_NAME': 'oviapp', 'OVIAPI_OTRA': 'x', 'PYTHON_DOTENV_DISABLED': '0', 'OTRA_VARIABLE': 'se hereda',
+        }
+        conf = {'base_ensayo': 'oviapp_ensayo', 'host': 'h', 'port': '5433', 'user': 'u', 'password': 'p'}
+        with mock.patch.dict(os.environ, de_desarrollo):
+            entorno = self.conductor.entorno_hijo(conf)
+        # Toda variable que lee config/settings.py queda fijada explícitamente por el conductor.
+        faltantes = variables_leidas_por_settings() - set(self.conductor.ENTORNO_ENSAYO) - {
+            'DJANGO_SECRET_KEY', 'DB_NAME', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD',
+        }
+        self.assertEqual(faltantes, set(), 'Variables de settings.py que el ensayo heredaría del entorno.')
+        for clave, valor in self.conductor.ENTORNO_ENSAYO.items():
+            self.assertEqual(entorno[clave], valor, clave)
+        self.assertEqual(entorno['PYTHON_DOTENV_DISABLED'], '1')
+        self.assertEqual(entorno['PRIVACY_NOTICE_VERSION'], D.AVISO_ENSAYO)
+        self.assertEqual(check_privacy_notice_version(entorno['PRIVACY_NOTICE_VERSION'], False), D.AVISO_ENSAYO)
+        self.assertEqual(entorno['VERIFICATION_DELIVERY_BACKEND'], ENTREGA_ENSAYO)
+        self.assertEqual(entorno['TRUSTED_PROXY_COUNT'], '1')
+        self.assertEqual((entorno['DB_NAME'], entorno['DB_HOST'], entorno['DB_PORT'], entorno['DB_USER'], entorno['DB_PASSWORD']),
+                         ('oviapp_ensayo', 'h', '5433', 'u', 'p'))
+        self.assertNotIn('OVIAPI_OTRA', entorno)
+        self.assertEqual(entorno['OTRA_VARIABLE'], 'se hereda')
+        esperada = self.conductor.configuracion_api005_esperada()
+        self.assertEqual(str(esperada['registration_rate_limit_per_hour']), entorno['REGISTRATION_RATE_LIMIT_PER_HOUR'])
+        self.assertEqual(esperada['verification_delivery_backend'], entorno['VERIFICATION_DELIVERY_BACKEND'])
+
+    def test_del_env_solo_toma_db_y_no_modifica_el_entorno(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as carpeta:
+            Path(carpeta, '.env').write_text(
+                'DB_NAME=desde_env\nDB_PASSWORD=clave-env\nPRIVACY_NOTICE_VERSION=dev-provisional-0\n'
+                'VERIFICATION_DELIVERY_BACKEND=apps.accounts.delivery.EntregaConsola\n', encoding='utf-8',
+            )
+            limpio = {k: v for k, v in os.environ.items() if not k.startswith('DB_') and k != 'PYTHON_DOTENV_DISABLED'}
+            with mock.patch.object(self.conductor, 'RAIZ', Path(carpeta)), mock.patch.dict(os.environ, limpio, clear=True):
+                antes = dict(os.environ)
+                self.assertEqual(self.conductor.conexion_de_env(), {'DB_NAME': 'desde_env', 'DB_PASSWORD': 'clave-env'})
+                conf = self.conductor.leer_conexion()
+                self.assertEqual(dict(os.environ), antes, 'leer_conexion no debe cargar el .env en el entorno.')
+                self.assertEqual((conf['base_ensayo'], conf['password']), ('desde_env_ensayo', 'clave-env'))
+                with mock.patch.dict(os.environ, {'DB_NAME': 'del_entorno'}):
+                    self.assertEqual(self.conductor.leer_conexion()['base_ensayo'], 'del_entorno_ensayo')
+                with mock.patch.dict(os.environ, {'PYTHON_DOTENV_DISABLED': '1'}):
+                    self.assertEqual(self.conductor.conexion_de_env(), {})
+
+
+# ------------------------------------------------------------------ API-005: lógica de decisión
+
+
+def auth(estado=200, datos=None, codigo=None, rid=None, pid='1', no_store=True, retry_after=None, detalles=None):
+    respuesta = resp(estado, datos, codigo, rid)
+    if codigo and detalles is not None:
+        respuesta['cuerpo']['error']['details'] = detalles
+    respuesta['encabezados'] = {
+        'cache_control': 'no-store' if no_store else None, 'pid': pid, 'hilo': '7',
+        'retry_after': retry_after if retry_after is not None else ('60' if estado == 429 else None),
+    }
+    return respuesta
+
+
+def alta(i, pid='1', **cambios):
+    datos = {'id': f'id-{i}', 'version': 1, 'created_at': 'x', 'updated_at': 'x', 'nombre': f'n{i}',
+             'telefono': '+523312000300', 'email': 'reg-mismo@example.invalid', 'phone_verified': False,
+             'email_verified': False, 'memberships': []}
+    datos.update(cambios)
+    return auth(201, datos, pid=pid)
+
+
+DESAFIO = {'challenge_id': 'c', 'status': 'PENDING', 'expires_at': 'x'}
+LIMITADO = 'RATE_LIMITED'
+
+
+class EvaluacionApi005Tests(SimpleTestCase):
+    def test_registro_detecta_un_201_de_mas_sobre_el_limite(self):
+        bien = [alta(i) for i in range(5)] + [auth(429, codigo=LIMITADO) for _ in range(7)]
+        args = ('registro_limite_origen', 'x', ['RF-01'])
+        self.assertEqual(E.evaluar_registro_limite(bien, 5, 5, *args).estado, E.PASO)
+        de_mas = [alta(i) for i in range(6)] + [auth(429, codigo=LIMITADO) for _ in range(6)]
+        resultado = E.evaluar_registro_limite(de_mas, 5, 6, *args)
+        self.assertEqual(resultado.estado, E.FALLO)
+        self.assertTrue(any('6 altas confirmadas' in d for d in resultado.defectos))
+        self.assertEqual(E.evaluar_registro_limite(bien, 5, 6, *args).estado, E.FALLO)
+        sin_retry = [alta(i) for i in range(5)] + [auth(429, codigo=LIMITADO, retry_after='')]
+        self.assertTrue(any('Retry-After' in d for d in E.evaluar_registro_limite(sin_retry, 5, 5, *args).defectos))
+        repetidos = [alta(0) for _ in range(5)]
+        self.assertEqual(E.evaluar_registro_limite(repetidos, 5, 5, *args).estado, E.FALLO)
+        con_500 = [alta(i) for i in range(5)] + [auth(500, codigo='INTERNAL_ERROR')]
+        self.assertEqual(E.evaluar_registro_limite(con_500, 5, 5, *args).estado, E.FALLO)
+
+    def test_registro_mismo_contacto(self):
+        tel, correo = '+523312000300', 'reg-mismo@example.invalid'
+        bien = [alta(i) for i in range(4)]
+        self.assertEqual(E.evaluar_registro_mismo_contacto(bien, tel, correo, 4).estado, E.PASO)
+        for respuestas, filas in (
+            ([*bien[:3], auth(400, codigo='VALIDATION_ERROR')], 4),
+            ([*bien[:3], alta(9, extra=1)], 4),                       # otra forma de respuesta
+            ([*bien[:3], alta(0)], 4),                                # cuenta repetida
+            ([*bien[:3], alta(9, phone_verified=True)], 4),
+            (bien, 3),
+        ):
+            with self.subTest(respuestas=[E.describir(r) for r in respuestas], filas=filas):
+                self.assertEqual(E.evaluar_registro_mismo_contacto(respuestas, tel, correo, filas).estado, E.FALLO)
+        revela = [*bien[:3], auth(201, {**E.datos_de(alta(9)), 'nombre': 'El contacto ya existe'})]
+        self.assertTrue(any('ya existe' in d for d in E.evaluar_registro_mismo_contacto(revela, tel, correo, 4).defectos))
+
+    def test_solicitudes_limitadas(self):
+        bien = [auth(202, DESAFIO)] + [auth(429, codigo=LIMITADO) for _ in range(7)]
+        self.assertEqual(E.evaluar_solicitudes_limitadas(bien, 1, 'k', 'n', []).estado, E.PASO)
+        dos = [auth(202, DESAFIO), auth(202, DESAFIO)] + [auth(429, codigo=LIMITADO) for _ in range(6)]
+        self.assertEqual(E.evaluar_solicitudes_limitadas(dos, 1, 'k', 'n', []).estado, E.FALLO)
+        con_codigo = [auth(202, {**DESAFIO, 'code': '123456'})]
+        self.assertEqual(E.evaluar_solicitudes_limitadas(con_codigo, 1, 'k', 'n', []).estado, E.FALLO)
+        otro_rechazo = [auth(202, DESAFIO), auth(409, codigo='STATE_CONFLICT')]
+        self.assertEqual(E.evaluar_solicitudes_limitadas(otro_rechazo, 1, 'k', 'n', []).estado, E.FALLO)
+        cinco = [auth(202, DESAFIO) for _ in range(5)] + [auth(429, codigo=LIMITADO) for _ in range(3)]
+        self.assertEqual(E.evaluar_solicitudes_limitadas(cinco, 5, 'k', 'n', []).estado, E.PASO)
+
+    def test_confirmacion_detecta_dos_200(self):
+        antes = {'version': 1, 'phone_verified': False, 'auditoria': {'CREATE': 1}}
+        despues = {'version': 2, 'phone_verified': True, 'auditoria': {'CREATE': 1, 'PHONE_VERIFIED': 1}}
+        rechazo = [{'field': 'code', 'code': 'INVALID', 'message': 'El código no es válido.'}]
+        bien = [auth(200, {'status': 'VERIFIED'})] + [auth(400, codigo='VALIDATION_ERROR', detalles=rechazo) for _ in range(9)]
+        args = ('phone_verified', 'PHONE_VERIFIED')
+        self.assertEqual(E.evaluar_confirmacion_simultanea(bien, antes, despues, *args).estado, E.PASO)
+        dos = [auth(200, {}), auth(200, {})] + bien[2:]
+        dos_despues = {'version': 3, 'phone_verified': True, 'auditoria': {'PHONE_VERIFIED': 2}}
+        resultado = E.evaluar_confirmacion_simultanea(dos, antes, dos_despues, *args)
+        self.assertEqual(resultado.estado, E.FALLO)
+        self.assertTrue(any('2 confirmaciones aceptadas' in d for d in resultado.defectos))
+        self.assertTrue(any('versión 1 → 3' in d for d in resultado.defectos))
+        distinto = [*bien[:-1], auth(400, codigo='VALIDATION_ERROR', detalles=[{'field': 'code', 'code': 'EXPIRED'}])]
+        self.assertEqual(E.evaluar_confirmacion_simultanea(distinto, antes, despues, *args).estado, E.FALLO)
+        self.assertEqual(E.evaluar_confirmacion_simultanea([*bien[:-1], auth(500, codigo='INTERNAL_ERROR')],
+                                                           antes, despues, *args).estado, E.FALLO)
+        self.assertEqual(E.evaluar_confirmacion_simultanea(bien, antes, {**despues, 'phone_verified': False},
+                                                           *args).estado, E.FALLO)
+
+    def test_tope_de_intentos(self):
+        rechazo = lambda: auth(400, codigo='VALIDATION_ERROR', detalles=[{'field': 'code'}])  # noqa: E731
+        incorrectas = [rechazo() for _ in range(12)]
+        cuenta = {'email_verified': False}
+        bloqueado = {'attempts': 5, 'status': 'LOCKED'}
+        self.assertEqual(E.evaluar_tope_intentos(incorrectas, rechazo(), bloqueado, cuenta, 'email_verified').estado, E.PASO)
+        # El código correcto tras el tope no debe aceptarse ni distinguirse.
+        self.assertEqual(E.evaluar_tope_intentos(incorrectas, auth(200, {}), bloqueado, cuenta, 'email_verified').estado, E.FALLO)
+        distinto = auth(400, codigo='VALIDATION_ERROR', detalles=[{'field': 'code', 'code': 'LOCKED'}])
+        self.assertEqual(E.evaluar_tope_intentos(incorrectas, distinto, bloqueado, cuenta, 'email_verified').estado, E.FALLO)
+        for desafio in ({'attempts': 6, 'status': 'LOCKED'}, {'attempts': 3, 'status': 'PENDING'}, None):
+            with self.subTest(desafio=desafio):
+                self.assertEqual(E.evaluar_tope_intentos(incorrectas, rechazo(), desafio, cuenta, 'email_verified').estado, E.FALLO)
+        self.assertEqual(E.evaluar_tope_intentos(incorrectas, rechazo(), bloqueado, {'email_verified': True},
+                                                 'email_verified').estado, E.FALLO)
+
+    def test_contacto_en_disputa(self):
+        def rechazo():
+            return auth(400, codigo='VALIDATION_ERROR')
+
+        def retenida(detalles=None):
+            return auth(409, codigo='STATE_CONFLICT', detalles=[] if detalles is None else detalles)
+
+        def evaluar(por_cuenta, finales):
+            return E.evaluar_contacto_en_disputa(
+                por_cuenta, finales, 'phone_verified', 'PHONE_VERIFIED', 'PHONE_VERIFICATION_WITHHELD',
+            )
+
+        por_cuenta = {'a': [auth(200, {}), rechazo()], 'b': [rechazo(), retenida()]}
+        titular = {'version': 2, 'phone_verified': True, 'auditoria': {'CREATE': 1, 'PHONE_VERIFIED': 1}}
+        otra = {'version': 1, 'phone_verified': False, 'auditoria': {'CREATE': 1, 'PHONE_VERIFICATION_WITHHELD': 1}}
+        finales = {'a': titular, 'b': otra}
+        self.assertEqual(evaluar(por_cuenta, finales).estado, E.PASO)
+
+        con_500 = {'a': [auth(200, {}), auth(500, codigo='INTERNAL_ERROR')], 'b': por_cuenta['b']}
+        resultado = evaluar(con_500, finales)
+        self.assertEqual(resultado.estado, E.FALLO)
+        self.assertTrue(any('ninguna debía fallar' in d for d in resultado.defectos))
+
+        # El comportamiento anterior: las dos reciben 200 y la primera pierde el contacto.
+        reasignado = {'a': [auth(200, {}), rechazo()], 'b': [rechazo(), auth(200, {})]}
+        despojada = {'version': 3, 'phone_verified': False,
+                     'auditoria': {'CREATE': 1, 'PHONE_VERIFIED': 1, 'PHONE_VERIFICATION_REVOKED': 1}}
+        resultado = evaluar(reasignado, {'a': despojada, 'b': titular})
+        self.assertEqual(resultado.estado, E.FALLO)
+        self.assertTrue(any('PHONE_VERIFICATION_REVOKED' in d for d in resultado.defectos))
+
+        casos = {
+            'ambas verificadas': (por_cuenta, {'a': titular, 'b': dict(titular)}),
+            'ninguna verificada': (por_cuenta, {'a': dict(otra), 'b': otra}),
+            'verificada la que recibió 409': (por_cuenta, {'a': otra, 'b': titular}),
+            'dos 409 de la misma cuenta': ({'a': por_cuenta['a'], 'b': [retenida(), retenida()]}, finales),
+            'sin 409': ({'a': por_cuenta['a'], 'b': [rechazo(), rechazo()]}, finales),
+            'sin 200': ({'a': [rechazo(), rechazo()], 'b': por_cuenta['b']}, finales),
+            '200 y 409 de la misma cuenta': ({'a': [auth(200, {}), retenida()], 'b': [rechazo(), rechazo()]}, finales),
+            '409 con detalles': ({'a': por_cuenta['a'], 'b': [rechazo(), retenida([{'field': 'telefono'}])]}, finales),
+            '409 con otro código': (
+                {'a': por_cuenta['a'], 'b': [rechazo(), auth(409, codigo='VERSION_CONFLICT', detalles=[])]}, finales,
+            ),
+            'retención sin auditoría': (por_cuenta, {'a': titular, 'b': {**otra, 'auditoria': {'CREATE': 1}}}),
+            'la otra cuenta cambió de versión': (por_cuenta, {'a': titular, 'b': {**otra, 'version': 2}}),
+        }
+        for nombre, (respuestas, estados) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(evaluar(respuestas, estados).estado, E.FALLO)
+
+    def test_transversal_detecta_5xx_cache_y_request_id(self):
+        bien = [auth(201, {}), auth(429, codigo=LIMITADO), auth(400, codigo='VALIDATION_ERROR')]
+        self.assertEqual(E.evaluar_auth_transversal(bien).estado, E.PASO)
+        for mala in (auth(500, codigo='INTERNAL_ERROR'), auth(201, {}, no_store=False),
+                     auth(429, codigo=LIMITADO, retry_after=''), {**auth(200, {}), 'x_request_id': 'otro'},
+                     {'estado_http': None, 'x_request_id': None, 'cuerpo': None, 'error': 'ConnectionResetError'}):
+            with self.subTest(mala=E.describir(mala)):
+                self.assertEqual(E.evaluar_auth_transversal([*bien, mala]).estado, E.FALLO)
+
+    def test_reparto_de_rafagas(self):
+        self.assertEqual(E.evaluar_reparto_auth({'r': ['1', '2', '1']}, E.MODO_GTHREAD).estado, E.PASO)
+        self.assertEqual(E.evaluar_reparto_auth({'r': ['1', '2'], 's': ['1', '1']}, E.MODO_GTHREAD).estado, E.FALLO)
+        self.assertEqual(E.evaluar_reparto_auth({}, E.MODO_GTHREAD).estado, E.FALLO)
+        self.assertEqual(E.evaluar_reparto_auth({'r': ['1']}, E.MODO_HILOS).estado, E.NO_EJECUTADA)

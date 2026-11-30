@@ -1,0 +1,131 @@
+"""Filiación global, historial por rol y consulta limitada al ámbito del lector."""
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+from rest_framework.exceptions import NotFound, ValidationError, PermissionDenied
+from apps.accounts.access_policy import PermissionCode
+from apps.accounts.services import _advisory_lock
+from apps.animals.models import Animal, EstanciaAnimal
+from apps.associations.models import Afiliacion
+from apps.core.domain import actor_stay, require_access, domain_error, metadata, evidence_for
+from apps.core.exceptions import StateConflict
+from apps.ranches.services import audit_snapshot
+from .domain_models import Parentage, ExternalAncestor
+from .genealogia import check_parentage, GenealogyValidationError
+
+
+def _animal_data(animal):
+    return {'sexo': animal.sex, 'fecha_nacimiento': animal.birth_date, 'nacimiento_exacto': animal.birth_date is not None}
+
+
+def visible_parent_stay(actor, parent_id, preferred_ranch_id):
+    candidates = list(EstanciaAnimal.objects.filter(animal_id=parent_id).exclude(status='ANNULLED').select_related('animal').order_by('-entry_date'))
+    candidates.sort(key=lambda stay: stay.ranch_id != preferred_ranch_id)
+    for stay in candidates:
+        try:
+            require_access(actor, stay.ranch_id, PermissionCode.ANIMAL_READ, section='FILIATION')
+            return stay
+        except (NotFound, PermissionDenied):
+            continue
+    return None
+
+
+def store_parentage(actor, ranch, animal, role, value, *, initial=False):
+    """El llamador aporta autorización, operación y TX. Serializa el grafo completo."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError('La filiación se escribe dentro de una transacción.')
+    _advisory_lock('parentage-graph', 'global')
+    child = Animal.objects.select_for_update().get(pk=animal.pk)
+    if not initial and child.birth_date is not None:
+        protected = Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).filter(
+            Q(active_from__isnull=True) | Q(active_from__date__lte=child.birth_date),
+        ).exists()
+        if protected:
+            raise StateConflict()
+    rows = Parentage.objects.filter(active=True)
+    links = [{'hijo_id': str(row.animal_id), 'rol': 'MADRE' if row.role == 'MOTHER' else 'PADRE',
+              'progenitor_id': str(row.parent_id) if row.parent_id else None} for row in rows]
+    animals = {str(child.pk): _animal_data(child)}
+    parent_id = value.get('animal_id')
+    external_id = value.get('referencia_externa_id')
+    if parent_id:
+        parent_stay = visible_parent_stay(actor, parent_id, ranch.pk)
+        if parent_stay is None:
+            raise NotFound()
+        animals[str(parent_id)] = _animal_data(parent_stay.animal)
+    if external_id:
+        external = ExternalAncestor.objects.filter(pk=external_id, ranch=ranch).first()
+        if external is None:
+            raise NotFound()
+        expected_sex = 'FEMALE' if role == 'MOTHER' else 'MALE'
+        if external.sex not in (expected_sex, 'UNDETERMINED'):
+            raise ValidationError({'progenitor': 'El sexo de la referencia externa no corresponde al rol.'})
+    files = evidence_for(ranch.pk, value.get('evidence_ids', []), ['FILIATION', 'GENETIC', 'CORRECTION'])
+    if value['certeza'] == 'GENETICALLY_VERIFIED' and not any(file.purpose == 'GENETIC' for file in files):
+        raise ValidationError({'certeza': 'La certeza genética necesita evidencia genética confirmada.'})
+    normalized = {**value, 'animal_id': str(parent_id) if parent_id else None}
+    try:
+        result = check_parentage(str(child.pk), 'MADRE' if role == 'MOTHER' else 'PADRE', normalized, animals, links)
+    except GenealogyValidationError as exc:
+        domain_error(exc)
+    if external_id and external.sex == 'UNDETERMINED':
+        result = {'resultado': 'REVIEW', 'motivos': ['Sexo de la referencia externa por confirmar.']}
+    old = Parentage.objects.filter(animal=child, role=role, active=True).first()
+    if initial and old is not None:
+        raise StateConflict()
+    if old is not None:
+        old.active, old.retired_at = False, timezone.now()
+        old.version += 1
+        old.save(update_fields=['active', 'retired_at', 'version', 'updated_at'])
+    row = Parentage.objects.create(
+        **metadata(actor), animal=child, ranch=ranch, role=role, kind=value['tipo'],
+        parent_id=parent_id, external_parent_id=external_id,
+        certainty=value['certeza'], reason=value.get('motivo', ''),
+        review_required=result['resultado'] == 'REVIEW', review_reasons=result['motivos'],
+    )
+    row.evidence.set(files)
+    return row, result
+
+
+def genealogy(actor, ranch_id, animal_id):
+    actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='FILIATION')
+    nodes, edges = {}, []
+    def visit(child_id, level, lineage):
+        if level > 3:
+            return
+        rows = {p.role: p for p in Parentage.objects.filter(animal_id=child_id, active=True).select_related('parent', 'external_parent')}
+        # Las crías previas a esta migración ya conservan su madre en CriaParto.
+        if 'MOTHER' not in rows:
+            from apps.reproduction.models import CriaParto
+            birth = CriaParto.objects.filter(animal_id=child_id).exclude(birth__status='ANNULLED').select_related('birth').first()
+            if birth:
+                rows['MOTHER'] = Parentage(role='MOTHER', kind='INTERNAL', parent_id=birth.birth.mother_id, certainty='DECLARED')
+        for role in ('MOTHER', 'FATHER'):
+            row = rows.get(role)
+            edge = {'hijo_id': str(child_id), 'rol': role, 'tipo': row.kind if row else 'UNKNOWN',
+                    'certeza': row.certainty if row else 'DECLARED',
+                    'progenitor_id': str(row.parent_id) if row and row.parent_id else None,
+                    'motivo': row.reason if row else 'Sin registro de filiación.'}
+            edge['requiere_revision'] = row.review_required if row else False
+            if row is None:
+                edge['faltantes'] = ['progenitor']
+            if row and row.external_parent_id:
+                ref = row.external_parent
+                edge['referencia_externa'] = {'id': str(ref.pk), 'nombre_o_identificador': ref.name,
+                                              'emisor': ref.issuer or None, 'folio': ref.folio or None}
+            edges.append(edge)
+            if not row or not row.parent_id or row.parent_id in lineage:
+                continue
+            parent_id = row.parent_id
+            stay = visible_parent_stay(actor, parent_id, ranch_id)
+            visible = stay is not None
+            node = {'id': str(parent_id), 'accesible': visible}
+            if visible:
+                folio = stay.folios.filter(status='EFFECTIVE').first()
+                node['folio'] = folio.folio if folio else None
+            nodes[str(parent_id)] = node
+            if visible:
+                visit(parent_id, level + 1, lineage | {parent_id})
+    visit(animal_id, 1, {animal_id})
+    return {'animal_id': str(animal_id), 'profundidad': 3, 'nodos': list(nodes.values()), 'vinculos': edges,
+            'aviso': 'Registro del rancho; no certifica parentesco, pureza ni consanguinidad.'}

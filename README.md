@@ -7,21 +7,24 @@ API REST compartida de OviApp para el móvil y el portal de asociación. Base in
 - Proyecto Django en config y aplicación core con GET /api/health/.
 - Modelo de usuario extensible en accounts y su migración inicial; administrador de Django.
 - Configuración mediante .env, zona America/Mexico_City y español de México.
-- CORS limitado a los orígenes locales del portal. Los endpoints futuros requieren autenticación por defecto.
+- CORS limitado a los orígenes locales del portal. La autenticación JWT consulta cuenta y sesión en línea; los endpoints nuevos requieren autenticación por defecto.
 - Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
 
-Es una base de desarrollo. El teléfono, la autenticación del producto, el RBAC, los módulos del rancho, S3 y la sincronización se implementarán según el SRS. La sesión del administrador no representa el flujo de acceso definitivo del móvil.
+Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. La sesión del administrador no representa el flujo de acceso del móvil.
 
 ## Arranque con Docker Desktop
 
 Desde la raíz del repositorio, con Docker Desktop iniciado y contenedores Linux habilitados:
 
 ```powershell
-Copy-Item .env.example .env
-docker compose up --build
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Si ya tienes .env, consérvalo en vez de sobrescribirlo. Los valores de la plantilla son exclusivamente de desarrollo local.
+Completa `DJANGO_SECRET_KEY` y `DB_PASSWORD` en `.env` con valores de desarrollo. Si ya tienes un volumen de PostgreSQL, conserva su contraseña. Después inicia los servicios:
+
+```powershell
+docker compose up --build
+```
 
 Compose ejecuta las migraciones y arranca el servidor de desarrollo con recarga automática. API y PostgreSQL están en **contenedores separados**; la DB no publica puertos y conserva datos en un volumen. Solo la API se publica en 127.0.0.1:8000.
 
@@ -47,10 +50,10 @@ Necesitas Python 3.12 y una instancia PostgreSQL accesible con una base y un usu
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Ajusta DB_HOST, DB_PORT, DB_NAME, DB_USER y DB_PASSWORD en .env a tu PostgreSQL local. Después:
+Completa `DJANGO_SECRET_KEY` en `.env` y ajusta las variables `DB_*` a tu PostgreSQL local. Después:
 
 ```powershell
 .\.venv\Scripts\python.exe manage.py migrate
@@ -213,12 +216,640 @@ docker compose exec api python manage.py test
 
 Ejecuta la suite de 36 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, validación de horas, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
 
+## API-005: registro y verificación
+
+Implementa RF-01 (registro y verificación de contactos), las reglas 2.1 y 2.5
+de `OviDocs/requerimientos/REGLAS_DE_NEGOCIO.md` y las rutas de DOC-002 §1.6.3.
+Todas las respuestas usan el envoltorio común. Toda respuesta bajo
+`/api/v1/auth/` lleva `Cache-Control: no-store`, también los 404 de ruta, los
+400 de middleware y los 500 (`apps.accounts.middleware.AuthNoStoreMiddleware`).
+
+### Rutas
+
+| Ruta | Acceso | Entrada exacta | Resultado |
+|---|---|---|---|
+| `POST /api/v1/auth/register/` | Pública, sin sesión ni CSRF | `nombre`, `telefono`, `email`, `password`, `privacy_notice_version`, `privacy_accepted` | 201 Usuario propio: `id`, `version`, `created_at`, `updated_at`, `nombre`, `telefono`, `email`, `phone_verified`, `email_verified`, `memberships: []`. No crea sesión |
+| `POST /api/v1/auth/phone-verifications/` | Cuenta autenticada y activa | `telefono` | 202 Desafio: `challenge_id`, `status: PENDING`, `expires_at` |
+| `POST /api/v1/auth/email-verifications/` | Cuenta autenticada y activa | `email` | 202 Desafio |
+| `POST /api/v1/auth/verifications/{challenge_id}/confirm/` | Cuenta dueña del desafío | `code` | 200 `challenge_id`, `status: VERIFIED`, `channel`, `verified_at` |
+
+Cualquier campo no enumerado (por ejemplo `profile`, `permissions` o `is_staff`)
+devuelve `400 VALIDATION_ERROR`. No hay conversiones implícitas de tipo:
+`privacy_accepted` debe ser el booleano `true` y los textos deben ser cadenas.
+Un cuerpo que no se puede interpretar (JSON mal formado, más de 32 niveles de
+anidamiento o cadenas con sustitutos UTF-16 sueltos) devuelve `400 INVALID_REQUEST`
+(`accounts.parsers.SafeJSONParser`). `{challenge_id}` admite cualquier
+representación válida de UUID, mayúsculas incluidas; lo demás es `404 NOT_FOUND`.
+
+### Reglas aplicadas
+
+- **Identidad.** `id` es un UUID público (`public_id`); la llave interna no se
+  publica. `username` es un valor técnico opaco generado por el servidor; nadie
+  inicia sesión con él.
+- **Contactos.** `telefono` admite solo `+`, dígitos ASCII y los separadores
+  espacio, guion y paréntesis (sin extensiones, control ni dígitos de otros
+  alfabetos), se normaliza con `phonenumbers` a E.164 y no se supone país.
+  `email` se valida, admite hasta 254 caracteres (más es `OUT_OF_RANGE`) y debe
+  ser ASCII completo: se rechazan partes locales y dominios no ASCII (por
+  ejemplo el signo Kelvin U+212A o la s larga U+017F), así que los dominios
+  internacionalizados no se admiten por ahora. El dominio se guarda en
+  minúsculas. Hay una sola forma canónica de comparación: E.164 para el teléfono
+  y la dirección en minúsculas ASCII para el correo; la usan la restricción
+  (`Lower('email')`), la búsqueda de titulares, la llave del bloqueo y la huella
+  del destino.
+- **Nombre.** 2–120 caracteres recortados, sin caracteres de control ni
+  separadores de línea y con al menos un carácter visible (no solo caracteres de
+  ancho cero).
+- **Sin enumeración de cuentas.** El registro siempre crea una cuenta nueva,
+  aunque el teléfono o el correo ya estén declarados o verificados por otra; la
+  respuesta tiene la misma forma y nunca dice que el contacto «ya existe». Un
+  contacto sin verificar es solo una declaración: la base exige unicidad solo
+  entre teléfonos verificados (`uniq_verified_phone`) y correos verificados sin
+  distinguir mayúsculas (`uniq_verified_email`).
+- **Contacto ya verificado en otra cuenta.** La confirmación ordinaria nunca
+  cambia a otra cuenta: quien ya tiene el contacto verificado lo conserva, con
+  su fecha y su versión, y no se le bloquea, modifica ni audita. A quien
+  confirma con el código correcto se le gasta el código (desafío `WITHHELD`), su
+  contacto sigue sin verificar y recibe `409 STATE_CONFLICT` sin detalles: la
+  respuesta no dice qué cuenta es ni da datos suyos. El intento queda en
+  `Auditoria` solo en la cuenta que confirma (`PHONE_VERIFICATION_WITHHELD` o
+  `EMAIL_VERIFICATION_WITHHELD`). Antes del código correcto todo responde igual
+  exista o no otra cuenta. Reasignar un contacto exige un procedimiento propio
+  con autorización, aviso y trazabilidad, que no existe todavía (API-007).
+- **Contraseñas.** 15 a 128 caracteres, sin recortar ni normalizar, con los
+  validadores de Django (similitud, mínimo 15, máximo 128 propio, no formada
+  solo por espacios, comunes y solo numéricas) y hash PBKDF2. Nunca se devuelven
+  ni se escriben en bitácoras.
+- **Aviso de privacidad.** `privacy_notice_version` debe ser igual a
+  `PRIVACY_NOTICE_VERSION`. Sin versión configurada el registro responde
+  `503 SERVICE_UNAVAILABLE` y no crea cuentas. La fecha de aceptación la fija el
+  servidor. Con `DJANGO_DEBUG=false` el servidor no arranca si la versión empieza
+  con el prefijo de desarrollo `dev-` (`ImproperlyConfigured`).
+- **Desafíos (regla 2.5).** Código numérico de 6 dígitos generado con
+  `secrets`; se guarda solo su huella HMAC ligada al id del desafío. El contacto
+  tampoco se guarda en claro en el desafío: solo su huella HMAC canónica.
+  Vigencia de 10 minutos (a los 10:00 exactos ya venció), máximo 5 intentos, un
+  solo uso. Un código nuevo invalida el anterior del mismo canal. Antes de
+  contar un intento se recortan los espacios de los extremos y se exigen
+  exactamente 6 dígitos ASCII; otro formato es `400 INVALID_FORMAT` y no
+  consume intento. No se convierte a entero (se conservan los ceros).
+- **Límites de envío.** Todos son ventanas móviles respaldadas por la base; los
+  rechazos no prolongan la espera. Exceder cualquiera devuelve el mismo
+  `429 RATE_LIMITED` con `Retry-After`.
+
+  | Ámbito | Límite |
+  |---|---|
+  | Cuenta y canal | 60 s entre envíos |
+  | Cuenta (todos los canales) | 5 por hora |
+  | Origen | 5 por hora |
+  | Destino (huella del contacto, todas las cuentas y orígenes) | 60 s entre envíos, 5 por hora y 10 por día (configurables) |
+
+  El límite por destino evita que muchas cuentas que declaran el mismo número,
+  desde muchos orígenes, bombardeen a la víctima con mensajes o repartan la
+  fuerza bruta del código: con 10 desafíos diarios de 5 intentos, un destino
+  admite como máximo 50 intentos al día contra 10⁶ códigos posibles.
+- **Respuesta genérica.** Código incorrecto, vencido, usado, sustituido o
+  bloqueado devuelven el mismo `400 VALIDATION_ERROR` en `code`. Un desafío de
+  otra cuenta devuelve `404 NOT_FOUND` igual que uno inexistente. El valor
+  enviado debe coincidir con el contacto declarado (si no, `400`); un contacto
+  ya verificado devuelve `409 STATE_CONFLICT`. Una cuenta suspendida o cerrada
+  recibe `403 PERMISSION_DENIED`. El código correcto de un contacto que otra
+  cuenta conserva verificado devuelve `409 STATE_CONFLICT` sin detalles.
+- **Origen.** IPv4 completa; IPv6 agrupada por su prefijo /64 (una conexión
+  doméstica suele recibir un /64 completo). Con `TRUSTED_PROXY_COUNT=0` se usa
+  solo `REMOTE_ADDR`. Con N > 0 se toma la N-ésima dirección de
+  `X-Forwarded-For` contando desde la derecha; si el encabezado falta, está mal
+  formado o trae menos de N saltos se usa `REMOTE_ADDR`, de modo que el cliente
+  no puede elegir su origen. Solo se guarda la huella HMAC (clave derivada de
+  `DJANGO_SECRET_KEY`); la IP nunca queda en claro.
+- **Errores controlados.** Una violación de unicidad al confirmar se revierte y
+  responde `409 STATE_CONFLICT`; la bitácora recibe solo el nombre de la
+  restricción. Un fallo inesperado del proveedor de entrega se revierte y
+  responde 503; la bitácora recibe solo el tipo de excepción, nunca destino ni
+  código.
+- **Concurrencia.** Los límites usan la base, no la memoria del proceso. Orden
+  fijo de bloqueo en todas las operaciones: primero bloqueos consultivos de
+  PostgreSQL (origen → destino), después la fila de la cuenta propia y al final
+  filas de desafíos. Registro: origen. Solicitud: origen → destino → cuenta →
+  desafíos. Confirmación: destino → cuenta propia → desafío; las demás cuentas
+  con ese contacto verificado solo se consultan, nunca se bloquean. Varios workers de Gunicorn comparten los mismos límites.
+
+#### El 429 por destino y la enumeración
+
+Solo puede recibir el 429 por destino quien está autenticado y declaró ese
+mismo contacto en su cuenta. Esa persona sí puede notar que no pidió códigos
+recientemente y aun así recibe 429; de eso puede deducir que **alguien** pidió un
+código para ese contacto en la última hora o el último día. No sabe quién, ni
+cuántas cuentas lo declararon, ni si alguna lo tiene verificado (una cuenta
+verificada no pide códigos, así que no consume el cupo), ni obtiene datos de
+otra cuenta. La respuesta es idéntica a la de los demás límites (mismo código,
+mensaje y forma); solo cambia el valor de `Retry-After`. Lo aceptamos porque el
+dato es mínimo, exige registrar y autenticar una cuenta con ese contacto, y
+ocultarlo obligaría a quitar el límite por destino, que es la protección contra
+el bombardeo y la fuerza bruta distribuida. Un 429 no envía mensaje ni consume
+cupo, así que sondear no molesta al titular.
+
+### Configuración nueva
+
+| Variable | Omisión segura | Uso |
+|---|---|---|
+| `PRIVACY_NOTICE_VERSION` | vacía (registro 503) | Versión vigente del aviso. `.env.example` trae `dev-provisional-0`, solo para desarrollo: el texto real del aviso aún no existe |
+| `VERIFICATION_DELIVERY_BACKEND` | `accounts.delivery.EntregaNoDisponible` | Entrega de códigos. La predeterminada responde 503 sin crear desafío ni consumir límites. `accounts.delivery.EntregaConsola` escribe el código en el registro del servidor (destino enmascarado) y se niega a funcionar con `DJANGO_DEBUG=false` |
+| `REGISTRATION_RATE_LIMIT_PER_HOUR` | `10` | Altas por origen en una hora móvil |
+| `VERIFICATION_DESTINATION_RESEND_SECONDS` | `60` (mínimo 60) | Intervalo entre envíos al mismo destino |
+| `VERIFICATION_DESTINATION_SENDS_PER_HOUR` | `5` | Envíos por destino en una hora móvil |
+| `VERIFICATION_DESTINATION_SENDS_PER_DAY` | `10` | Envíos por destino en 24 h móviles |
+| `TRUSTED_PROXY_COUNT` | `0` | Número exacto de proxies propios (nginx, balanceador) delante de la API. Déjalo en 0 con `runserver` o acceso directo; ponlo en N solo cuando haya exactamente N proxies que agreguen `X-Forwarded-For`. Un valor mayor que el real permite al cliente elegir su origen |
+
+No existe código fijo, código maestro, parámetro de omisión ni otro atajo. Los
+límites por cuenta y por origen vienen de la regla 2.5 y no son configurables. Se agregó la
+dependencia `phonenumbers`. Las migraciones `accounts.0003`–`0005` agregan los
+campos y tablas y asignan un `public_id` distinto a las cuentas existentes.
+
+### Cómo se prueba
+
+```powershell
+.\.venv\Scripts\python.exe manage.py test accounts
+```
+
+Las pruebas corren contra PostgreSQL. Cubren la forma exacta de cada respuesta,
+campos ausentes y extra, tipos, normalización, longitudes de contraseña, el
+registro duplicado sin revelar existencia, límites con `Retry-After`, la huella
+del origen, los límites y fronteras de los desafíos con un reloj controlado
+(`unittest.mock.patch` sobre `apps.accounts.services.now`), el contacto ya
+verificado en otra cuenta con rancho y vínculo (lo conserva, sin cambios),
+las restricciones de base, la migración de `public_id` y concurrencia real con
+hilos y conexiones separadas (confirmaciones simultáneas, solicitudes
+simultáneas por cuenta, origen y destino, intentos fallidos simultáneos,
+registros simultáneos, varias cuentas confirmando el mismo contacto y dos
+cuentas que piden a la vez el contacto que la otra conserva; esta última ya no
+compite por ningún bloqueo, porque no se bloquean filas ajenas). También cubren el límite
+por destino, el origen IPv6 /64 y los proxies de confianza, correos Unicode
+equivalentes, JSON anidado o con sustitutos, variantes de formato del código,
+`no-store` en 404/400/500, la configuración de desarrollo rechazada sin DEBUG,
+fallos del proveedor y que ni la bitácora ni `Auditoria` contengan IP, teléfono,
+correo, contraseña o código. La entrega en las pruebas usa un buzón en memoria
+definido solo en la suite.
+
+Esas pruebas de concurrencia corren con hilos dentro de un proceso. Bajo el
+servidor de despliegue, con Gunicorn `gthread` de 2 procesos × 2 hilos, lo
+comprueba el ensayo de concurrencia (`docs/VERIFICACIONES.md`):
+
+```bash
+python tools/verificar.py --concurrencia gthread    # Linux, macOS, CI o Docker
+```
+
+```powershell
+.\.venv\Scripts\python.exe tools\verificar.py --concurrencia hilos   # Windows: un proceso, no acredita gthread
+```
+
+El ensayo usa las rutas reales de `auth/` con ráfagas simultáneas repartidas
+entre los dos procesos y comprueba: el límite de registro por origen exacto y
+por red IPv6 /64 (exactamente 5 altas y el resto `429` con `Retry-After`);
+altas simultáneas con el mismo teléfono y correo (todas 201, cuentas distintas,
+sin revelar existencia); el intervalo de 60 s por cuenta y canal, el límite por
+destino entre cuentas y orígenes distintos y los 5 desafíos por hora por origen
+(exactamente los aceptados que corresponden y los mismos códigos entregados);
+confirmaciones simultáneas del mismo desafío (una sola 200, `version` +1, una
+auditoría); el tope de 5 intentos con confirmaciones incorrectas simultáneas
+(después el código correcto también se rechaza); el mismo teléfono confirmado
+a la vez por dos cuentas (sin 5xx, una 200 y una 409 de cuentas distintas; la
+primera lo conserva y la otra queda sin cambios), y en todo el bloque cero 5xx, `Cache-Control: no-store` y `X-Request-ID`
+igual a `meta.request_id`. Solo con `config.settings_ensayo`, las rutas de
+verificación aceptan una cuenta sintética de ensayo (no hay inicio de sesión) y
+los códigos se entregan a un buzón en la base de ensayo; nada de eso existe en
+la configuración normal y no hay atajo en `accounts/`.
+
+### Límites y pendientes
+
+- **Sin proveedor de SMS ni correo no hay verificación real.** Por omisión pedir
+  un código responde 503. Conforme a SRS §1.1 la demostración no afirma
+  identidades verificadas.
+- **Sesiones del producto.** API-006 agrega autenticación JWT con consulta en
+  línea de cuenta/sesión; las rutas de verificación aceptan el Bearer de una sesión
+  activa. `config.settings_ensayo` conserva su autenticador sintético aislado para
+  las pruebas de concurrencia.
+- **Contraseñas comprometidas.** La regla 2.5 exige bloquearlas; requiere un
+  servicio externo y no está implementado. `CommonPasswordValidator` solo usa la
+  lista local de Django.
+- **Sin procedimiento para reasignar un contacto.** Quien recibe un número
+  reciclado que la cuenta anterior dejó verificado puede registrarse y pedir
+  códigos, pero no verificarlo: la confirmación responde 409 y la cuenta
+  anterior lo conserva. Liberarlo o reasignarlo corresponde al cambio seguro de
+  contactos y a la recuperación (API-007), con su autorización, su aviso a los
+  canales previos y su rastro. Hasta entonces no hay salida para ese caso.
+- **Quien demuestra la posesión sabe que otra cuenta lo tiene verificado.** El
+  409 no dice cuál ni da datos suyos, y solo lo recibe quien presentó el código
+  correcto enviado a ese contacto. Ocultarlo también exigiría responder 200 sin
+  verificar, que sería afirmar algo falso.
+- **Sin aviso a la cuenta que conserva el contacto.** No se le avisa de que otra
+  persona demostró tener su teléfono o correo (no hay proveedor de SMS ni
+  correo); el rastro queda solo en la cuenta que lo intentó.
+- **Agotar el cupo de un destino retrasa a su dueño.** Un atacante que declare
+  el número de otra persona puede consumir el cupo de envíos de ese destino
+  (10 al día) y retrasar a su dueño legítimo mientras dure el ataque. Es
+  temporal (ventanas móviles), no un bloqueo permanente, pero no hay forma de
+  distinguir al dueño mientras su contacto no esté verificado.
+- **Proxies.** `TRUSTED_PROXY_COUNT` debe coincidir con la infraestructura real
+  (OPS). Si se deja en 0 detrás de un proxy, todos los clientes comparten un
+  origen; si se pone mayor que el real, el cliente puede elegir su origen.
+- **Detección de patrones de abuso** más allá de los límites (regla 2.5) no está
+  implementada.
+- **Entrega dentro de la transacción.** Con un proveedor real el envío ocurre
+  dentro de la transacción y con los bloqueos tomados; hay que revisarlo (tiempo
+  de respuesta, reintentos, envío fuera de la transacción) cuando exista
+  proveedor.
+- **Dominios internacionalizados** (correo con dominio no ASCII) se rechazan;
+  admitirlos requiere convertirlos a punycode de forma correcta.
+- Recuperación de cuenta, cambios/reasignación de contacto y MFA pertenecen a
+  issues posteriores; el prototipo no integra proveedores ni códigos OTP/TOTP.
+- **Lo que el ensayo bajo Gunicorn aún no comprueba.** La verificación con la
+  sesión real del producto (se usa la autenticación de ensayo), la entrega por
+  un proveedor real (latencia y fallos con los bloqueos tomados), el escenario
+  A-01 completo con invitaciones, los límites por hora y por día agotados con el
+  paso real del tiempo (5 envíos por cuenta, 5/10 por destino; con reloj
+  controlado solo en `accounts/tests.py`), la vigencia de 10 minutos y el origen
+  detrás de los proxies reales del despliegue (el ensayo fija
+  `TRUSTED_PROXY_COUNT=1` y escribe `X-Forwarded-For` él mismo).
+- **Bloqueo del desafío redundante hoy.** Al confirmar, el `select_for_update`
+  del desafío está cubierto por el bloqueo del destino y el de la fila de la
+  cuenta: quitarlo solo no hace fallar ninguna prueba ni el ensayo. Quitar el
+  bloqueo del destino sí lo detecta el ensayo (el mismo teléfono en disputa
+  recibe dos `409` en lugar de uno).
+- **`.env` de desarrollo con `DJANGO_DEBUG=false`.** El `.env` que trae
+  `PRIVACY_NOTICE_VERSION=dev-provisional-0` impide arrancar con DEBUG falso,
+  como debe. Por eso la corrida en Docker que monta el repositorio usa
+  `PYTHON_DOTENV_DISABLED=1`, y el ensayo de concurrencia nunca lee `.env`.
+
+## API-006: sesiones por dispositivo
+
+Implementa el acceso por identificador verificado, sesiones centralizadas por dispositivo,
+renovación rotatoria y revocable, bloqueo web por inactividad, reautenticación y perfil propio
+(RF-01, RNF-02, ADR-004 v1.0 y DOC-002 §1.6.3). No implementa verificación OTP/SMS ni TOTP/MFA;
+`django-otp` queda fuera del prototipo.
+
+Todas las rutas usan `SafeJSONParser`, `StrictSerializer` para cuerpos y el envoltorio común.
+Las respuestas bajo `/api/v1/auth/` llevan `Cache-Control: no-store`.
+`device_id` exige una cadena UUID v4 canónica con guiones (mayúsculas admitidas,
+salida en minúsculas); no acepta números, UUID nulos u otras versiones. El
+`refresh_token` enviado en JSON a renovación o cierre admite de 1 a 4,096 caracteres.
+
+### Rutas
+
+| Ruta | Acceso | Entrada | Resultado |
+|---|---|---|---|
+| `POST /api/v1/auth/login/` | Público; WEB protegido por CSRF | `identifier`, `password`, `client_type`, `device_id`, `device_name?` | 200 con Bearer (15 min), `session_id` y usuario. Móvil recibe `refresh_token` JSON; WEB recibe cookie HttpOnly |
+| `POST /api/v1/auth/refresh/` | Refresh actual; WEB/cookie requiere CSRF | `refresh_token` móvil o cookie | 200: nuevo acceso y renovación del mismo canal; nunca extiende el máximo absoluto de 30 días |
+| `POST /api/v1/auth/logout/` | WEB: cookie de refresh con CSRF (puede acompañarse de Bearer vencido); MOBILE: Bearer válido o refresh en cuerpo JSON | `{}` o `refresh_token` MOBILE (no se acepta cookie y cuerpo juntos ni canales cruzados) | 204, revoca esta sesión y limpia cookie web |
+| `POST /api/v1/auth/logout-all/` | Bearer y reautenticación ≤5 min | `{}` | 204, revoca todas las sesiones de la cuenta |
+| `GET /api/v1/auth/me/` | Bearer válido | Sin cuerpo | 200 perfil propio y vínculos activos/vigentes |
+| `PATCH /api/v1/auth/me/` | Bearer válido; WEB/cookie requiere CSRF | `nombre`, `base_version` | 200 perfil/versionado; versión obsoleta devuelve 409 `VERSION_CONFLICT` |
+| `POST /api/v1/auth/reauthenticate/` | Bearer válido; también cookie de refresh WEB vigente con CSRF, incluso con Bearer vencido de esa misma sesión | `password` | 200 `authenticated_at` y `valid_until` (5 min); no extiende sesión absoluta |
+| `POST /api/v1/auth/activity/` | Bearer WEB, cookie de refresh actual de la misma sesión y CSRF | `{}` | 204, registra actividad explícita del usuario con hora del servidor; no desbloquea ni reautentica |
+
+Antes del primer login WEB, el cliente debe hacer un GET a una página HTML servida por Django bajo el mismo origen que establece `csrftoken` (por ejemplo, una página Django que renderice `{% csrf_token %}` o use `ensure_csrf_cookie`). Después envía el valor de esa cookie en `X-CSRFToken` en el login y en cada escritura protegida por cookies. No se agrega una ruta de API para obtener CSRF.
+
+### Reglas de sesión y credenciales
+
+- El login normaliza teléfono o correo. Si la cuenta todavía no tiene ningún contacto verificado,
+  permite iniciar sesión con cualquiera de sus contactos declarados (200), para que la persona pueda
+  verificar el primero; el negocio permanece bloqueado hasta verificarlo (si varias cuentas activas
+  comparten ese contacto sin verificar con contrase?as distintas, cada una entra con la suya; si
+  tambi?n comparten la misma contrase?a, el login rechaza con 401 por ambig?edad). Si la cuenta ya
+  verific? otro canal, intentar iniciar por el canal a?n no verificado devuelve 401. Cuenta inexistente,
+  contraseña incorrecta o cuenta suspendida/cerrada/inactiva también reciben el mismo 401
+  `AUTHENTICATION_REQUIRED` y `WWW-Authenticate: Bearer`.
+- Access JWT usa `public_id` en `user_id`, `session_id`, `jti` y `token_type`; la API valida firma,
+  expiración, cuenta y sesión en base de datos en cada solicitud. No confía en roles/permisos
+  dentro del JWT. Las rutas del producto solo aceptan autenticación Ovi JWT: una cookie
+  de sesión Django del administrador no concede acceso a la API ni evita su revocación.
+- `SesionDispositivo.absolute_expires_at` es `started_at + 30 días` e inmutable. Cada renovación
+  bloquea en PostgreSQL el token y la sesión, consume una sola vez el `jti` y registra el nuevo
+  `jti` sin guardar credenciales en claro. Reutilizar un token consumido revoca toda la sesión
+  con motivo `REFRESH_REUSE_DETECTED`; los registros consumidos se conservan hasta el límite
+  absoluto. La revocación se comprueba en línea.
+- WEB se bloquea al alcanzar 30 minutos sin actividad. Consultar, sondear y renovar no cambian
+  el reloj de actividad. El portal envía `POST auth/activity/` solo ante interacción real
+  (teclado, puntero o tacto), agrupando eventos; nunca desde un temporizador ni al recibir
+  respuestas o hacer tareas de fondo. Se usa la hora del servidor, sin aceptar timestamps
+  del cliente. La señal requiere Bearer, refresh vigente de la misma sesión y CSRF; no
+  renueva tokens, no concede autenticación reciente y no desbloquea una sesión vencida.
+  La aplicación del portal debe integrar esta señal al conectar las sesiones del producto;
+  mientras no la envíe, la sesión exige reautenticación a los 30 minutos del último login
+  o reautenticación. La señal autenticada es una declaración del cliente, no prueba física
+  de presencia de una persona. Como antes,
+  mientras está bloqueada solo se permite reautenticar o cerrar sesión. Una contraseña correcta
+  reinicia actividad y concede una ventana de 5 minutos, sin ampliar la sesión absoluta.
+- WEB recibe renovación únicamente en `ovi_refresh_token` (`HttpOnly`, `SameSite=Lax`, sin
+  `Domain`, ruta `/api/v1/auth/`, `Secure` si `DEBUG=False`). Login WEB, cookie presente y las
+  acciones WEB protegidas validan CSRF incluso si el cuerpo se etiqueta como MOBILE. Móvil
+  recibe su renovación en JSON.
+- `RegistroSeguridadSesion` conserva solo eventos, usuario/sesión opcionales, hora y huella HMAC
+  del origen; no registra IP cruda, contraseñas, códigos ni tokens. Los adaptadores de
+  `apps/accounts/session_adapters.py` derivan sesión y frescura desde el servidor. Como no hay MFA,
+  password reciente no se presenta como TOTP y la política sensible de API-008 sigue denegando
+  hasta que una implementación posterior verifique el factor independiente.
+
+### Verificación
+
+```powershell
+docker compose exec api python manage.py makemigrations --check
+docker compose exec api python manage.py migrate
+docker compose exec api python manage.py check
+docker compose exec api python manage.py test apps.accounts.test_sessions
+```
+
+`apps/accounts/test_sessions.py` comprueba login por teléfono/correo verificados, JWT de 15 minutos,
+rotación y reutilización concurrente, expiración absoluta, cookies/CSRF, bloqueo web, reautenticación,
+logout/logout-all, perfil versionado y adaptadores contra PostgreSQL. La suite completa se ejecuta
+con `docker compose exec api python manage.py test`.
+
+## API-055: auditoría inmutable
+
+Implementa el historial de negocio de RF-19 y RNF-08 según DOC-003 §1.7.18: cada
+cambio sensible y cada resolución deja un evento con actor, ámbito, versión,
+motivo y tiempos, que los permisos de captura no pueden modificar. No incluye el
+registro de seguridad (accesos y fallos), que es otro conjunto (DOC-003 §1.7.18).
+
+### Qué se guarda
+
+`apps.auditing.models.Auditoria`, una fila por evento:
+
+| Dato | Campo | Regla |
+|---|---|---|
+| Recurso exacto | `resource_type`, `resource_id` | Nombre del modelo y UUID; un `Usuario` se identifica por `public_id`, nunca por la llave interna |
+| Ámbito | `scope` | `ranch:<uuid>`, `association:<uuid>` o `account:<uuid>`, armado por el servidor a partir de un registro que existe |
+| Acción | `action` | Del conjunto publicado `core.audit.ACCIONES` |
+| Actor | `actor_type`, `actor`, `system_rule` | `USER` con un usuario real y sin regla, o `SYSTEM` sin usuario y con una regla declarada en `core.audit.REGLAS_SISTEMA` |
+| Responsable del hecho | `responsable` | Solo si difiere de quien lo transcribe |
+| Versiones | `before_version`, `after_version` | Un alta (`CREATE`, `BIRTH_CREATED`) no tiene versión anterior y sí resultante; una acción de cambio (`UPDATE`, `CORRECT`, `ANNUL`, `REVOKE`, `CLOSE`, `REOPEN`, `CANCEL`, `WITHDRAW`, `CHANGE_PERMISSIONS` y las de verificación) exige ambas; si hay ambas, la nueva es mayor |
+| Cambios | `changes` | Lista `{field, before, after}` con la nulabilidad original, o `{field, changed: true, redacted: "SENSITIVE"}` para un campo sensible |
+| Motivo | `reason` | Recortado, hasta 1,000 caracteres; obligatorio donde la regla lo exige (abajo) |
+| Resolución causante | `resolution_id` | UUID sin llave foránea: el modelo de resoluciones aún no existe |
+| Fecha y hora efectivas | `effective_date`, `effective_time` | Solo si se conocen; no se inventa una hora |
+| Registro central | `recorded_at` | Lo fija la base en cada alta, aunque se envíe otro valor |
+| Operación y petición | `operation`, `request_id` | Intención estable (ADR-005) y la petición HTTP que confirmó el acto |
+| Compensación | `compensates` | Evento anterior del mismo recurso y ámbito que una corrección, reversión o anulación afecta; ambos se conservan y cada acto se compensa a lo sumo una vez |
+
+Los datos de `BaseRegistro` de la fila (`created_by`, `created_by_type`,
+`created_by_rule`, `updated_by`) repiten el actor de la auditoría. En las filas
+de usuario `created_by_rule` queda vacío: la regla solo identifica a un actor de
+sistema.
+
+**Acciones que exigen motivo** (10 a 1,000 caracteres) cuando las hace una
+persona: `CORRECT`, `ANNUL`, `RESOLVE`, `REVOKE`, `CLOSE`, `REOPEN`, `VALIDATE`,
+`CANCEL`, `WITHDRAW` y `CHANGE_PERMISSIONS`; y toda compensación, también de una
+regla de sistema. La base aplica la misma regla. Viene de CONTRATOS_API §1.6.2
+(«Motivo»: correcciones, anulaciones, resoluciones y revocaciones), de las rutas
+que lo piden (cierre, reapertura, validación, cancelaciones, salida de
+afiliación, `PATCH R/members/{id}/permissions/`) y de REGLAS 3.4 y 7.2. Un
+rechazo es un `RESOLVE` con su motivo (A-13).
+
+- `CORRECT` es la corrección de un hecho confirmado; `UPDATE`, la edición
+  ordinaria de un dato mutable, no exige motivo, aunque un servicio puede pedirlo
+  con `exigir_motivo=True`.
+- **Cambio de permisos.** `apps.accounts.access_policy.grant_vinculo_permissions`
+  registra `CHANGE_PERMISSIONS` (no `UPDATE`) con motivo, versión y
+  `access_revision` en el mismo bloque atómico. La concesión inicial queda como
+  `GRANT`; la revocación como `REVOKE`. El endpoint público de permisos aún no está
+  implementado.
+- En una captura factual ordinaria (`CREATE`, `BIRTH_CREATED`, `PAYMENT`…) no se
+  inventa un motivo: va vacío salvo que la persona haya escrito uno. Una regla de
+  sistema se identifica por `system_rule` y no recibe texto inventado.
+
+La base solo restringe la **forma** de la acción, no una lista cerrada: cada
+módulo publicará acciones nuevas en `core.audit.ACCIONES`, y una lista cerrada en
+una `CHECK` obligaría a una migración por cada una. Las que tienen reglas
+propias (altas, cambios y motivo) sí están en la base.
+
+### Secretos y binarios
+
+`core.audit.es_campo_sensible(nombre)` decide qué campo es sensible. El nombre se
+separa en palabras (por `_`, `-`, `.` y mayúsculas, sin acentos):
+
+- **Siempre sensibles**, aunque formen parte de una palabra: `password`,
+  `passwd`, `passphrase`, `passcode`, `contrasena`/`contraseña`, `secret`,
+  `token`, `apikey`, `authorization`, `bearer`, `credential`/`credencial`,
+  `cookie`, `signature`, `privatekey` (así `password1`, `newpassword`,
+  `refreshToken`).
+- **Sensibles como palabra completa**: `pwd`, `otp`, `totp`, `hotp`, `mfa`,
+  `seed`, `salt`, `hash`, `digest`, `hmac`, `sha1`, `sha256`, `sha512`, `md5`,
+  `jwt`, `cvv`, `cvc`, `firma`, `nonce`, `pem` (`mfa_seed`, `code_sha256`).
+- **Sensibles solo con calificador de credencial**: `key`, `clave`, `llave`,
+  `pin`, `nip`, `pass`, `refresh`, `code`, `codigo` cuentan si van solos o junto
+  a `api`, `secret`, `private`, `access`/`acceso`, `signing`, `cifrado`,
+  `verification`, `recovery`, `reset`, `auth`, `login`, `mfa`, `otp`, `session`,
+  `s3`, `client`, `master` y equivalentes (`api_key`, `clave_s3`,
+  `verification_code`). Así no se ocultan datos de negocio como `clave_upp`,
+  `sort_key`, `breed_code` o `categoria_codigo`.
+- **No sensibles** cuando la última palabra describe un metadato del secreto y no
+  el secreto: `tokens_used`, `password_changed_at`, `token_type`,
+  `refresh_interval`. Y palabras de negocio como `secretaria`.
+- Ante la duda, el servicio declara sus campos con `sensibles=`.
+
+La regla se aplica a los campos de primer nivel y, a cualquier profundidad, a las
+llaves de objetos y listas (por ejemplo `Vinculo.permissions` o
+`EventoReproductivo.data`): de un campo sensible se guarda
+`{field, changed: true, redacted: "SENSITIVE"}` y de una llave anidada sensible,
+`{"redacted": "SENSITIVE"}` en lugar de su valor; ni valores ni huella. Una
+entrada ya redactada por `calcular_cambios(sensibles=…)` se acepta al registrar
+aunque no se repita `sensibles`. Como red de seguridad, la base rechaza valores
+bajo nombres inequívocos (`password`, `passphrase`, `api_key`, `bearer`,
+`client_secret`, `access_token`, `refresh_token`…), también anidados.
+
+Un binario se guarda como `{omitido: "BINARIO", tamano_bytes, huella}`; un texto
+de más de 2,000 caracteres o un objeto o lista de más de 4,000 en JSON, a
+cualquier profundidad, como `{omitido: "DEMASIADO_GRANDE", tamano_bytes,
+huella}`. La huella es HMAC-SHA256 con una clave derivada de `DJANGO_SECRET_KEY`
+(como las huellas de `accounts/services.py`): un código de 6 dígitos no se
+recupera por fuerza bruta sin la clave. Cambiar la clave cambia las huellas
+nuevas, no las guardadas. Toda la lista `changes` está acotada a 100 campos y
+60,000 caracteres en el servicio y a 100,000 en la base. El motivo está acotado a
+1,000. Fechas e instantes se guardan en ISO 8601 (instantes en UTC), decimales
+como texto con su escala y UUID como texto.
+
+### Cómo se escribe
+
+Siempre con `core.audit.registrar_auditoria(...)`, en el **mismo bloque atómico**
+que el hecho. Es la única vía del ORM: el modelo rechaza `save()` y
+`save_base()`, y su queryset (también `_base_manager` y las variantes
+asíncronas) rechaza `create()`, `get_or_create()`, `update_or_create()`,
+`bulk_create()`, `bulk_update()`, `update()` y `delete()`.
+
+- Fuera de `transaction.atomic()` es un error de programación
+  (`AuditoriaFueraDeTransaccion`).
+- Si la auditoría no puede guardarse, el servicio marca para revertirse el bloque
+  atómico en curso, aunque quien llama capture la excepción. **Límite:**
+  `set_rollback` solo alcanza el bloque más interno. Si quien llama envuelve solo
+  la auditoría en un `atomic()` propio y captura el error, ese bloque interno se
+  revierte y el exterior confirma el hecho sin rastro. Django no ofrece un gancho
+  previo a la confirmación para impedirlo sin trucos frágiles, así que es una
+  regla de uso, fijada con una prueba: el hecho y su auditoría van en el mismo
+  bloque, como hace `update_versioned`.
+- Con `operacion`, un segundo registro del mismo recurso y acción con el mismo
+  contenido (sin contar `request_id`) devuelve el evento existente; con otro
+  actor, versiones, cambios o motivo es una anomalía y se rechaza. La alta usa
+  `INSERT … ON CONFLICT DO NOTHING`: si otra transacción ya insertó el mismo
+  evento, se espera a que confirme y se reutiliza, sin `IntegrityError`.
+- El ámbito se construye con `ambito_rancho`, `ambito_asociacion` o
+  `ambito_cuenta` desde una instancia guardada o un UUID que existe.
+
+Quién lo usa hoy:
+
+- `apps.reproduction.services.create_birth_atomic`: `BIRTH_CREATED` con la operación, la fecha
+  efectiva, el responsable si difiere del autor y, en `changes`, madre, fecha,
+  tipo de registro, estado, gestación y crías. Guarda solo el motivo que mandó la
+  persona (ya no «Registro de parto»). La hora efectiva, cuando se conoce, es el
+  mismo instante con zona que quedó en el parto (ya validado por el servicio) y
+  aparece también en `changes`; si no se conoce, queda ausente en los dos.
+- `create_folio_for_stay`, `create_measurement` y `create_identifier`: un
+  `CREATE` con los campos del alta, en su misma transacción.
+- `apps.accounts.services`: el alta de la cuenta (estado, indicadores de verificado,
+  versión y fecha del aviso) y cada verificación (el indicador y su instante),
+  sin teléfono ni correo. Una confirmación retenida porque otra cuenta conserva
+  el contacto deja `PHONE_VERIFICATION_WITHHELD` o `EMAIL_VERIFICATION_WITHHELD`
+  en la cuenta que lo intentó, sin versiones ni cambios: la cuenta no cambió.
+  Las acciones `*_VERIFICATION_REVOKED` y la regla
+  `contacto_verificado_por_otra_cuenta` ya no las emite ningún servicio; siguen
+  publicadas por los eventos que una base anterior pueda conservar.
+- `core.versioning.update_versioned(..., auditoria=ContextoAuditoria(...))`:
+  solo si hubo cambios efectivos, el evento con valores antes/después y
+  versiones; además actualiza `updated_by` y `updated_at`. Sin contexto se
+  comporta igual que antes. El contexto se valida al construirse y los cambios se
+  calculan dentro del bloque protegido del servicio.
+
+### Migración de filas previas
+
+`core.0003_auditoria_inmutable` altera filas existentes solo en dos puntos, antes
+de crear las restricciones:
+
+1. **Regla del actor.** En las filas de sistema la regla pasa de
+   `created_by_rule` a `system_rule`; en las de usuario `created_by_rule` queda
+   vacío. Al revertir se restaura.
+2. **Motivo.** Se le quitan los espacios en blanco de los extremos
+   (`str.strip()`), porque los servicios anteriores lo guardaban sin recortar.
+   Al revertir esos espacios **no** se restauran.
+
+Las demás restricciones se revisaron contra todo lo que el código anterior podía
+escribir (acciones, ámbitos, versiones y actor de `create_birth_atomic` y
+`apps.accounts.services`) y lo admiten tal cual; la prueba de migración lo comprueba
+con esas filas. «Registro de parto» se conserva en las filas antiguas.
+
+### Qué impide modificarla y qué no
+
+- **Base de datos.** Los disparadores rechazan todo `UPDATE` y `DELETE` de
+  cualquier fila (SQLSTATE `42501`, mensaje `core_auditoria_inmutable`), también
+  por SQL directo y en `INSERT … ON CONFLICT DO UPDATE`. Están en modo
+  `ENABLE ALWAYS`: actúan también con `session_replication_role = replica`. Otro
+  disparador fija `recorded_at` y exige que una compensación refiera al mismo
+  recurso y ámbito. Las restricciones `CHECK` protegen el actor y `BaseRegistro`,
+  las versiones, la forma de acción, ámbito, tipo y `changes`, el motivo
+  recortado (sin ningún espacio en blanco de `[[:space:]]` en los extremos, no
+  solo el espacio que quita `TRIM`) y obligatorio, el tamaño de `changes`, los
+  valores bajo nombres de secreto y la versión fija; dos índices únicos, un
+  evento por operación y una compensación por acto.
+- **Aplicación.** Ver «Cómo se escribe»: el ORM no tiene vía de escritura fuera
+  del servicio.
+- **Referencias.** Todas las llaves de la tabla son `PROTECT` en Django y
+  `NO ACTION` en PostgreSQL: borrar el usuario, la operación o el evento
+  compensado falla y la auditoría queda intacta.
+- **Rutas.** Ninguna ruta del producto crea, edita ni borra auditoría, ningún
+  módulo del producto fuera del servicio escribe en ella, y el administrador de
+  Django no la registra.
+
+**Lo que no impide.** La revisión independiente de API-055 confirmó, con la cuenta
+de desarrollo y de CI (superusuario y dueña de las tablas), que funcionan todas
+estas vías; desde entonces solo el modo réplica dejó de servir:
+
+| Vía | Qué exige |
+|---|---|
+| `ALTER TABLE core_auditoria DISABLE TRIGGER …` y luego `UPDATE`/`DELETE` | Ser dueño de la tabla |
+| `DROP TRIGGER …` | Ser dueño de la tabla |
+| `CREATE OR REPLACE FUNCTION core_auditoria_inmutable()` con un cuerpo vacío | Ser dueño de la función |
+| `ALTER TABLE … DROP CONSTRAINT …` o `DROP TABLE` | Ser dueño de la tabla |
+| `TRUNCATE core_auditoria` | Ser dueño o tener el privilegio `TRUNCATE` sobre ella |
+| `TRUNCATE accounts_user CASCADE` (u otra tabla referenciada), que vacía también la auditoría | Ser dueño o tener `TRUNCATE` sobre la tabla y las alcanzadas por la cascada |
+| `SET session_replication_role = replica` | Superusuario (o el permiso `SET` sobre ese parámetro, PostgreSQL 15+). Ya no desactiva estos disparadores (`ENABLE ALWAYS`), pero sí los de otras tablas |
+| Cualquier otra cosa | Un superusuario puede todo lo anterior y más |
+
+Ninguna de estas vías está al alcance de una cuenta que no sea dueña ni
+superusuario y no tenga `TRUNCATE`. Conforme a DOC-003 §1.7.18 no se promete
+inmutabilidad criptográfica ni frente a administradores de infraestructura. El
+ensayo de concurrencia informa (sin fallar) con qué privilegios corre su cuenta.
+
+**Pendiente de OPS**, para que la protección valga en el despliegue:
+
+- Un rol de migración, dueño de las tablas y de las funciones, distinto del rol
+  de ejecución con el que corre la API.
+- El rol de ejecución sin ser superusuario, sin propiedad sobre `core_auditoria`
+  ni sobre `core_auditoria_inmutable()` y `core_auditoria_alta()`, y sin
+  `TRUNCATE` sobre ninguna tabla que referencie a `core_auditoria` o sea
+  referenciada por ella (directa o en cascada: usuarios, operaciones y la propia
+  auditoría).
+- `manage.py migrate` con el rol de migración; la aplicación, con el de
+  ejecución.
+
+### Cómo se prueba
+
+`apps/core/test_audit.py`, contra PostgreSQL: cada restricción y el disparador de
+compensación provocados con SQL directo; inmutabilidad por todas las vías del
+ORM (incluidos `_base_manager`, `save_base`, `acreate`,
+`bulk_create(update_conflicts=True)`), por `UPDATE`, `DELETE` e
+`INSERT … ON CONFLICT DO UPDATE` directos, en modo réplica y al borrar usuario u
+operación referenciados, comparando la fila completa antes y después; criterio
+de sensibles en los dos sentidos, secretos anidados, binarios, huella HMAC y
+topes de tamaño; atomicidad (si falla la auditoría no queda el cambio, ni el
+parto, ni la medición) y el límite del `atomic()` interno; idempotencia con
+contenido distinto y un reintento simultáneo real (`TransactionTestCase`, dos
+conexiones); ediciones simultáneas con hilos reales; migración con filas previas
+(motivos con espacios, tabuladores y vacíos), su reversión y que `flush` siga
+funcionando. El rastro de **corrección** (con su compensación y el rechazo de una
+compensación ajena), **permiso** (concesión, cambio de permisos y revocación de
+un `Vinculo`), **resolución** (aprobación con `resolution_id`, rechazo y
+cancelación con motivo) y **anulación** (sin anular dos veces) se prueba con los
+modelos reales, `update_versioned` y el servicio: esas pruebas ejercitan el
+rastro, no los servicios de dominio, que no existen.
+
+El ensayo de concurrencia agrega tres comprobaciones bajo el servidor real y un
+informe de privilegios (ver `docs/VERIFICACIONES.md`).
+
+### Límites y pendientes
+
+- **Lectura.** `GET R/audit-events/` y `GET A/history/` no existen: exigen sesión
+  (API-006) y permisos por ámbito y por campo (API-009). No se implementaron.
+- **Servicios de dominio.** Concesión, cambio y revocación de permisos,
+  solicitudes y resoluciones de corrección, cancelaciones y anulación de fichas o
+  muertes son de otros issues. Cuando existan deben escribir su evento con este
+  servicio y en su mismo bloque atómico; las acciones y su motivo ya están
+  declarados.
+- **Atomic interno.** Ver «Cómo se escribe»: es una regla de uso, no una garantía
+  técnica.
+- **OPS.** Ver «Pendiente de OPS» arriba.
+- **Mantenimiento excepcional y disociación** (REGLAS 7.1): no hay vía para
+  saltarse los disparadores. Retirar datos personales del historial requerirá un
+  procedimiento propio, autorizado y con su propio rastro.
+- `resolution_id` no tiene llave foránea hasta que exista el modelo de
+  resoluciones.
+- Espacios distintos de `[[:space:]]` (por ejemplo, el espacio duro U+00A0) los
+  quita el servicio pero la `CHECK` de la base depende de la configuración de
+  caracteres de PostgreSQL.
+
 ## Estructura
 
 ```text
-accounts/          Usuario extensible, administrador y migración inicial
-config/            Configuración, rutas, WSGI y ASGI
-core/              Endpoint de estado y sus pruebas
+config/                     Configuración, rutas, WSGI y ASGI
+apps/
+  accounts/                 Usuarios, registro y verificación de contactos
+  associations/             Asociaciones y afiliaciones
+  ranches/                  Ranchos, vínculos e invitaciones de codueños
+  animals/                  Inventario, folios, mediciones y estancias
+  reproduction/             Gestación, parto y crías
+  health/, nutrition/       Paquetes reservados para sanidad y nutrición
+  finances/, reports/       Paquetes reservados para finanzas y reportes
+  synchronization/          Operaciones e idempotencia
+  auditing/                 Eventos y escritura de auditoría
+  storage/                  Paquete reservado para almacenamiento
+  core/                     Infraestructura HTTP, migraciones y registro de modelos
 .env.example       Plantilla de configuración local
 requirements.in    Dependencias directas y rangos compatibles
 requirements.txt   Versiones resueltas para instalación reproducible
@@ -234,17 +865,81 @@ docs/              VERIFICACIONES.md y evidencia conservada
 .github/workflows/ Verificación automática en cada Pull Request
 ```
 
-El modelo accounts.User se configura desde la primera migración para permitir su evolución sin sustituir después el usuario de Django. Referencia: [usuario propio al iniciar un proyecto](https://docs.djangoproject.com/en/5.2/topics/auth/customizing/#using-a-custom-user-model-when-starting-a-project).
+Django conserva las etiquetas `accounts` y `core` de las migraciones, permisos y
+tablas existentes. Los módulos de dominio importan los modelos desde su paquete
+y `apps.core.models` conserva el registro compartido. Los paquetes reservados
+marcan dónde irá el código que se implemente en sus respectivas entregas.
+
+El modelo `accounts.User` se configura desde la primera migración para permitir su evolución sin sustituir después el usuario de Django. Referencia: [usuario propio al iniciar un proyecto](https://docs.djangoproject.com/en/5.2/topics/auth/customizing/#using-a-custom-user-model-when-starting-a-project).
 
 ## Integración y límites
 
+El flujo de alta de ranchos independientes y administración de codueños se
+describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-codueños).
+
+### API-009: perfiles versionados y permisos por ámbito
+
+La política de dominio vive en `apps/accounts/access_policy.py` y reutiliza los
+modelos registrados con la etiqueta histórica `core` desde `apps.core.models`.
+`evaluate_access` aplica denegación por defecto y la intersección del perfil
+versionado, las concesiones del vínculo y su vigencia; también comprueba ámbito,
+afiliación, acreditación y el corte/estado de una captura offline. Las mutaciones
+`grant_vinculo_permissions` y `revoke_vinculo` vuelven a validar al actor y sus
+vínculos bajo bloqueo ordenado, aumentan `version`/`access_revision` y escriben
+la auditoría en la misma transacción.
+
+No se agregan rutas HTTP en API-009. El flujo HTTP de revocación del codueño que
+ya existe en API-011 conserva su operación/idempotencia y auditoría propias; la
+política general no duplica ese endpoint. Las pruebas específicas están en
+`apps/accounts/test_access_policy.py` y usan PostgreSQL.
+
 ### API-010 · Retiro de vínculos y estado de cuenta
 
-El servicio interno `accounts.account_lifecycle.revoke_ranch_link` aplica el retiro de un vínculo de rancho según SRS §§2.2, 2.5, 4.3 y 7.1. Serializa el cambio sobre la fila del rancho en PostgreSQL y registra la fecha de corte, revisión y auditoría en la misma transacción. Solo el dueño oficial puede retirar a un codueño y debe pasar la política de MFA y autenticación reciente de API-008. El servicio conserva al dueño oficial, los demás vínculos y la autoría previa.
+El servicio interno `apps.accounts.account_lifecycle.revoke_ranch_link` bloquea el
+rancho en PostgreSQL y revalida la membresía y el permiso del actor antes de
+retirar el vínculo. Solo el dueño oficial puede retirar a un codueño, con MFA y
+autenticación reciente según API-008. El dueño oficial, los demás vínculos y la
+autoría previa se conservan.
 
-El adaptador pendiente debe obtener la sesión viva de API-006, resolver su identidad canónica a la PK de Django y comprobar `members.manage` con el perfil versionado y la concesión efectiva de API-009. Ninguna de esas señales se toma de la petición del cliente. Otros escritores que afecten la propiedad deberán coordinarse con el mismo bloqueo por rancho. La auditoría usa el modelo existente y queda pendiente su integración con API-055.
+El cambio y el evento `REVOKE` de API-055 se guardan en la misma transacción.
+El evento registra el ámbito del rancho, el vínculo, el actor, el motivo, las
+versiones y los cambios de estado, vigencia y revisión. Su instante efectivo
+coincide con el corte del vínculo. Si falla la auditoría, se revierte el cambio.
 
-El backend de Django aplica el estado de cuenta tanto al iniciar sesión como al recuperar al usuario de una sesión. Las sesiones emitidas con la ruta anterior del backend de Django requieren un nuevo inicio. La suspensión global por soporte, la continuidad del último dueño, el cierre de cuenta y el expediente verificable de privacidad requieren sus flujos autorizados y auditables. La cancelación y la disposición de datos personales son trámites distintos. Este servicio no ejecuta supresión ni disociación. Para A-22 y A-23 siguen pendientes las sesiones de API-006, la entrega restringida y el acuse de API-028, y la conservación y purga local por parte del cliente.
+El backend de Django comprueba el estado de cuenta al iniciar sesión y recuperar
+una sesión. Las sesiones Django emitidas con la ruta anterior del backend
+requieren iniciar sesión de nuevo. Los autenticadores JWT de API-006 conservan
+sus comprobaciones de cuenta y sesión. Queda pendiente el adaptador concreto de
+API-010 para enlazar la sesión de API-006, la política de API-008 y el permiso
+`members.manage` de API-009. También quedan pendientes los flujos de suspensión
+y cierre, continuidad del último dueño, privacidad y sincronización A-22/A-23.
+
+Las pruebas de integración de API-010 están en
+`apps/accounts/test_account_lifecycle.py` y requieren PostgreSQL para comprobar
+los bloqueos entre conexiones.
+
+API-010 sigue siendo una implementación parcial. El issue #14 permanece abierto.
+
+**Validación local en PostgreSQL 18.7, en una rama aislada de Neon**
+
+- API-010: 10 pruebas aprobadas, 0 fallidas y 0 omitidas (42.598 s).
+  Pasaron las tres pruebas deterministas de concurrencia y la de rollback de
+  auditoría.
+- Suite completa de Django: 577 pruebas contabilizadas, 575 aprobadas,
+  0 fallidas y 2 omitidas (1823.991 s). Resultado `OK (skipped=2)`.
+  El resumen de la corrida no identifica las pruebas omitidas.
+- Versionado: `PostgreSQLVersionTests` se ejecutó por separado con
+  `OVIAPI_RUN_POSTGRES_VERSION_TESTS=1`. Pasaron
+  `test_no_effective_change_keeps_version` y
+  `test_only_one_concurrent_write_commits`, sin omisiones (10.833 s).
+- Migraciones: todas se aplicaron correctamente.
+  `manage.py makemigrations --check --dry-run` devolvió `No changes detected`.
+  `manage.py check` pasó.
+- Ensayo compartido en modo `hilos`: código de salida 0, 24 comprobaciones
+  aprobadas, 3 sin ejecutar en este modo, 17 pendientes y 1 informativa.
+  Pasaron las comprobaciones de partos, folios, idempotencia, auditoría,
+  rollback y conflictos de versión. La validación multiproceso con Gunicorn
+  `gthread` sigue pendiente de GitHub Actions.
 
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 

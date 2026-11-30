@@ -58,8 +58,58 @@ def estancia_de(animal_id):
     return U(10000 + int(animal_id.rsplit('-', 1)[1]))
 
 
+# --- API-005: registro y verificación de contactos -------------------------------------
+#
+# Valores de configuración que el conductor fija en el entorno de los procesos del ensayo
+# (nunca se toman del .env de quien desarrolla). La versión del aviso es propia del ensayo y
+# no usa el prefijo de desarrollo «dev-», que la configuración rechaza con DEBUG falso.
+AVISO_ENSAYO = 'ensayo-aviso-qa-1'
+LIMITE_REGISTRO_HORA = 5
+ENTREGA_ENSAYO = 'ensayo.entrega.EntregaEnsayo'
+PROXIES_CONFIANZA = 1
+
+
+def telefono(n):
+    """Teléfono ficticio con formato válido para ``phonenumbers``: +52 33 1200 NNNN."""
+    return f'+52331200{n:04d}'
+
+
+def correo(etiqueta):
+    """Correo ficticio en el dominio reservado ``example.invalid`` (RFC 2606/6761)."""
+    return f'{etiqueta}@example.invalid'
+
+
+def _cuenta_vf(n, telefono_n=None):
+    return f'qa-ensayo-vf-{n:02d}', {
+        'nombre': f'Persona QA verificación {n:02d} (ficticia)',
+        'telefono': telefono(telefono_n if telefono_n is not None else n),
+        'correo': correo(f'qa-vf-{n:02d}'),
+    }
+
+
+# Cuentas sintéticas con teléfono y correo declarados (sin verificar) para las rutas reales de
+# verificación. Cada comprobación usa las suyas, con destinos propios, para no contaminar a las
+# demás con los límites por cuenta, origen y destino.
+VF_INTERVALO = 'qa-ensayo-vf-01'
+VF_DESTINO = tuple(f'qa-ensayo-vf-{n:02d}' for n in range(10, 18))  # mismo teléfono: telefono(10)
+VF_ORIGEN = tuple(f'qa-ensayo-vf-{n:02d}' for n in range(20, 28))   # un teléfono cada una
+VF_CONFIRMA = 'qa-ensayo-vf-30'
+VF_INTENTOS = 'qa-ensayo-vf-40'                                     # usa el canal de correo
+VF_RECICLADO = ('qa-ensayo-vf-50', 'qa-ensayo-vf-51')                # mismo teléfono: telefono(50)
+
+CUENTAS_VERIFICACION = dict([
+    _cuenta_vf(1),
+    *(_cuenta_vf(int(u[-2:]), 10) for u in VF_DESTINO),
+    *(_cuenta_vf(int(u[-2:])) for u in VF_ORIGEN),
+    _cuenta_vf(30),
+    _cuenta_vf(40),
+    *(_cuenta_vf(int(u[-2:]), 50) for u in VF_RECICLADO),
+])
+
 DESCRIPCION = (
     'Base sintética de ensayo: ranchos ficticios A=U(1) y B=U(2); cuentas '
     f'{CUENTA_A} y {CUENTA_W} (rancho A) y {CUENTA_B} (rancho B), sin contraseña; '
-    f'{len(ANIMALES)} hembras con estancia abierta y folio (madre D4-PARTO U(6001)/QA-MADRE-001 en A).'
+    f'{len(ANIMALES)} hembras con estancia abierta y folio (madre D4-PARTO U(6001)/QA-MADRE-001 en A); '
+    f'{len(CUENTAS_VERIFICACION)} cuentas de verificación (qa-ensayo-vf-NN) sin contraseña, con teléfono '
+    '+52 33 1200 NNNN y correo @example.invalid declarados y sin verificar.'
 )

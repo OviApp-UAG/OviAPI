@@ -311,7 +311,14 @@ def paso_despliegue():
     titulo = '2. Configuración de despliegue'
     comando = 'DJANGO_DEBUG=false DJANGO_SECRET_KEY=<generada> python manage.py check --deploy'
     consola.titulo(f'{titulo}: {comando}')
-    extra = {'DJANGO_DEBUG': 'false', 'DJANGO_SECRET_KEY': secrets.token_urlsafe(50)}
+    # Como en la imagen de producción, no se lee el .env de quien desarrolla
+    # (python-dotenv respeta PYTHON_DOTENV_DISABLED): sus valores de desarrollo
+    # no deben decidir si la configuración de despliegue es válida.
+    extra = {
+        'DJANGO_DEBUG': 'false',
+        'DJANGO_SECRET_KEY': secrets.token_urlsafe(50),
+        'PYTHON_DOTENV_DISABLED': '1',
+    }
     codigo, salida = ejecutar(manage('check', '--deploy'), extra=extra)
     avisos = sorted(set(re.findall(r'\(([a-z_]+\.W\d+)\)', salida)))
     errores = sorted(set(re.findall(r'\(([a-z_]+\.E\d+)\)', salida)))
