@@ -921,7 +921,10 @@ solo consulta operaciones de la cuenta autenticada y responde 404 para ids ajeno
 o inexistentes.
 
 El contexto de captura conserva `declared_at`, `server_reference_at`,
-`monotonic_elapsed_ms`, `boot_context_id` y `time_confidence`. La recepción sin
-evidencia temporal suficiente queda `UNDER_REVIEW`; ese estado no significa que el
-hecho de negocio haya sido aplicado. La ejecución tipada y atómica de los kinds
-offline del contrato sigue pendiente de conectarse a los servicios de dominio.
+`monotonic_elapsed_ms`, `boot_context_id` y `time_confidence`. Una captura cuya
+ventana cruza vencimiento/revocación o tiene discrepancia superior a cinco minutos
+se rechaza o queda `UNDER_REVIEW`, según pueda probarse que ocurrió después del
+corte. Actualmente toda operación recibida queda `UNDER_REVIEW`: el despachador de
+hechos de negocio aún no está conectado, por lo que el acuse no afirma que se creó
+un parto, peso u otro hecho. El registro durable y su auditoría sí se escriben en la
+misma transacción.
