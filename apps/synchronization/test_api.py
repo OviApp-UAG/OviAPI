@@ -15,7 +15,7 @@ from apps.accounts.session_adapters import acting_session_for_sensitive_policy
 from apps.auditing.models import Auditoria
 from apps.core.models import Ranch, Vinculo
 from .models import AutorizacionOffline, Operacion
-from .services import fingerprint_payload
+from .services import fingerprint_payload, resolve_operation_concurrency
 
 
 @override_settings(ALLOWED_HOSTS=["testserver"])
@@ -73,6 +73,97 @@ class OfflineSyncApiTests(APITestCase):
             "payload": {"fecha_efectiva": instant.date().isoformat(), "motivo": "test"}}
         payload.update(overrides)
         return payload
+
+    def make_operation(self, *, kind="WEIGHT_CREATE", base_version=None, resource_id=None,
+                       resource_version=None, status="UNDER_REVIEW", payload=None, ranch=None, author=None):
+        payload = payload or {"weight": 12}
+        return Operacion.objects.create(operation_id=uuid4(), author=author or self.user,
+            device_id=None, ranch=ranch or self.ranch, kind=kind,
+            normalized_fingerprint=fingerprint_payload(payload), status=status, received_at=timezone.now(),
+            base_version=base_version, resource_id=resource_id, resource_version=resource_version,
+            response_data={"status": status, "requires_review": status == "UNDER_REVIEW",
+                "review_data": {"payload": payload}})
+
+    def test_concurrency_engine_keeps_independent_create_events(self):
+        first = self.make_operation(payload={"event": 1})
+        second = self.make_operation(payload={"event": 2})
+        resolve_operation_concurrency(first, current_version=0, current_values={})
+        resolve_operation_concurrency(second, current_version=0, current_values={})
+        self.assertEqual(Operacion.objects.filter(pk__in=(first.pk, second.pk)).count(), 2)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.status, second.status), ("UNDER_REVIEW", "UNDER_REVIEW"))
+
+    def test_concurrency_engine_merges_disjoint_fields_on_stale_base(self):
+        resource_id = uuid4()
+        previous = self.make_operation(base_version=1, resource_id=resource_id, resource_version=2,
+            status="CONFIRMED", payload={"weight": 10})
+        proposed = self.make_operation(base_version=1, resource_id=resource_id, status="RECEIVED",
+            payload={"condition": "GOOD"})
+        resolve_operation_concurrency(proposed, current_version=2, current_values={"weight": 10, "condition": "UNKNOWN"},
+            intervening_operations=[previous])
+        proposed.refresh_from_db()
+        self.assertEqual(proposed.status, "CONFIRMED")
+        self.assertEqual(proposed.resource_version, 3)
+        self.assertEqual(proposed.response_data["review_data"]["payload"], {"weight": 10, "condition": "GOOD"})
+
+    def test_concurrency_engine_marks_same_field_and_protected_event_conflicts(self):
+        resource_id = uuid4()
+        previous = self.make_operation(base_version=1, resource_id=resource_id, resource_version=2,
+            status="CONFIRMED", payload={"weight": 10})
+        overlap = self.make_operation(base_version=1, resource_id=resource_id, payload={"weight": 11})
+        resolve_operation_concurrency(overlap, current_version=2, current_values={"weight": 10},
+            intervening_operations=[previous])
+        overlap.refresh_from_db()
+        self.assertEqual(overlap.status, "CONFLICT")
+        self.assertEqual(overlap.safe_error["conflict"]["conflicting_fields"], ["weight"])
+        protected = self.make_operation(kind="DEATH_CREATE", base_version=1, resource_id=resource_id,
+            payload={"condition": "DEAD"})
+        resolve_operation_concurrency(protected, current_version=2, current_values={"condition": "ACTIVE"},
+            intervening_operations=[])
+        protected.refresh_from_db()
+        self.assertEqual(protected.status, "CONFLICT")
+        self.assertEqual(protected.safe_error["conflict"]["reason"], "PROTECTED_EVENT")
+
+    def test_conflicts_are_ranch_isolated_and_require_resolution_authority(self):
+        conflict = self.make_operation(kind="WEIGHT_UPDATE", base_version=1, resource_id=uuid4(), status="CONFLICT",
+            payload={"weight": 12})
+        conflict.response_data["conflict"] = {"current_version": 2, "base_version": 1,
+            "conflicting_fields": ["weight"], "current_values": {"weight": 11},
+            "proposed_values": {"weight": 12}, "reason": "OVERLAPPING_FIELDS"}
+        conflict.save(update_fields=["response_data"])
+        listing = self.client.get("/api/v1/sync/conflicts/")
+        self.assertEqual(listing.status_code, 200, listing.data)
+        self.assertEqual(listing.data["meta"]["pagination"]["total_items"], 1)
+        denied = self.client.post(f"/api/v1/sync/conflicts/{conflict.operation_id}/resolve/",
+            {"action": "ACCEPT_PROPOSED", "reason": "Resolver esta operacion"}, format="json")
+        self.assertEqual(denied.status_code, 403, denied.data)
+
+        foreign = Ranch.objects.create(name="B", country="México", state="Jalisco", municipality="QA",
+            locality="B", descriptive_location="QA", official_owner=self.other,
+            created_by=self.other, created_by_type="USER", updated_by=self.other)
+        hidden = self.make_operation(kind="WEIGHT_UPDATE", base_version=1, resource_id=uuid4(), status="CONFLICT",
+            ranch=foreign, payload={"weight": 9})
+        self.assertEqual(self.client.post(f"/api/v1/sync/conflicts/{hidden.operation_id}/resolve/",
+            {"action": "KEEP_CURRENT", "reason": "No tengo permiso"}, format="json").status_code, 404)
+
+    def test_conflict_resolution_updates_operation_and_audits_atomically(self):
+        self.link.profile = "OWNER"
+        self.link.principal = True
+        self.link.permissions = [PermissionCode.RANCH_READ.value, PermissionCode.CORRECTION_RESOLVE.value]
+        self.link.save(update_fields=["profile", "principal", "permissions"])
+        conflict = self.make_operation(kind="WEIGHT_UPDATE", base_version=1, resource_id=uuid4(), status="CONFLICT",
+            payload={"weight": 12})
+        conflict.response_data["conflict"] = {"current_version": 2, "base_version": 1,
+            "conflicting_fields": ["weight"], "current_values": {"weight": 11},
+            "proposed_values": {"weight": 12}, "reason": "OVERLAPPING_FIELDS"}
+        conflict.save(update_fields=["response_data"])
+        response = self.client.post(f"/api/v1/sync/conflicts/{conflict.operation_id}/resolve/",
+            {"action": "ACCEPT_PROPOSED", "reason": "La propuesta fue revisada"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        conflict.refresh_from_db()
+        self.assertEqual((conflict.status, conflict.resource_version), ("CONFIRMED", 3))
+        self.assertEqual(Auditoria.objects.filter(operation=conflict, action="RESOLVE", actor=self.user).count(), 1)
 
     def test_authorization_is_capped_at_seven_days_and_session_expiry(self):
         auth = self.issue_authorization()

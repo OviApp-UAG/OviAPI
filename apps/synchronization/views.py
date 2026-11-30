@@ -1,11 +1,12 @@
 from datetime import datetime, timedelta
+import uuid
 from uuid import UUID
 
 from django.db import IntegrityError, transaction
 from django.http import Http404
 from django.utils import timezone
 from rest_framework import serializers, status
-from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -17,6 +18,7 @@ from .services import fingerprint_payload
 from apps.accounts.access_policy import OfflineCaptureContext
 from apps.accounts.sensitive_action_policy import ActingSessionState
 from apps.auditing.services import ambito_rancho, registrar_auditoria
+from apps.core.pagination import StrictPageNumberPagination
 
 KIND_PERMISSION = {
     "WEIGHT_CREATE": PermissionCode.MEASUREMENT_CAPTURE,
@@ -269,3 +271,107 @@ class OperationReceiptView(APIView):
         if op is None:
             raise Http404
         return Response({"success": True, "data": op.response_data, "meta": {"receipt": op.response_data}})
+
+
+class ConflictResolutionInput(StrictSerializer):
+    action = serializers.ChoiceField(choices=("KEEP_CURRENT", "ACCEPT_PROPOSED", "MERGE_FIELDS"))
+    reason = serializers.CharField(min_length=10, max_length=1000, trim_whitespace=True)
+    fields = serializers.DictField(required=False)
+
+    def validate(self, attrs):
+        if attrs["action"] == "MERGE_FIELDS" and "fields" not in attrs:
+            raise serializers.ValidationError({"fields": "Se requiere el mapa de campos fusionados."})
+        if attrs["action"] != "MERGE_FIELDS" and "fields" in attrs:
+            raise serializers.ValidationError({"fields": "Solo aplica a MERGE_FIELDS."})
+        return attrs
+
+
+def _conflict_visible(request, operation):
+    if operation.status != "CONFLICT":
+        return False
+    decision = evaluate_access(request.user, Scope(ScopeKind.RANCH, operation.ranch_id),
+        PermissionCode.RANCH_READ, session=request.acting_session)
+    return decision.allowed
+
+
+class ConflictListView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request):
+        # Filter per current policy rather than trusting historical offline grants.
+        visible_ids = []
+        candidates = Operacion.objects.filter(status="CONFLICT").order_by("-received_at", "pk")
+        for ranch_id in candidates.order_by().values_list("ranch_id", flat=True).distinct():
+            decision = evaluate_access(request.user, Scope(ScopeKind.RANCH, ranch_id),
+                PermissionCode.RANCH_READ, session=request.acting_session)
+            if decision.allowed:
+                visible_ids.append(ranch_id)
+        queryset = candidates.filter(ranch_id__in=visible_ids)
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        data = [{
+            "operation_id": str(op.operation_id), "kind": op.kind, "ranch_id": str(op.ranch_id),
+            "resource_id": str(op.resource_id) if op.resource_id else None,
+            "received_at": op.received_at, "safe_error": op.safe_error,
+            "conflict": (op.response_data or {}).get("conflict"),
+        } for op in page]
+        return paginator.get_paginated_response(data)
+
+
+class ConflictResolveView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, operation_id):
+        incoming = ConflictResolutionInput(data=request.data)
+        incoming.is_valid(raise_exception=True)
+        values = incoming.validated_data
+        # A conflict outside the caller's readable ranch is indistinguishable from absence.
+        op = Operacion.objects.filter(operation_id=operation_id, status="CONFLICT").first()
+        if op is None or not _conflict_visible(request, op):
+            raise NotFound()
+        decision = evaluate_access(request.user, Scope(ScopeKind.RANCH, op.ranch_id),
+            PermissionCode.CORRECTION_RESOLVE, session=request.acting_session)
+        if not decision.allowed:
+            raise PermissionDenied()
+
+        with transaction.atomic():
+            op = Operacion.objects.select_for_update().filter(pk=op.pk, status="CONFLICT").first()
+            if op is None:
+                raise NotFound()
+            conflict = dict((op.response_data or {}).get("conflict") or {})
+            action = values["action"]
+            if action == "KEEP_CURRENT":
+                op.status = "REJECTED"
+            else:
+                proposed = _payload_for_resolution(op)
+                if action == "ACCEPT_PROPOSED":
+                    merged = proposed
+                else:
+                    merged = values["fields"]
+                    if not set(merged).issubset(set(proposed) | set(conflict.get("current_values", {}))):
+                        raise serializers.ValidationError({"fields": "Incluye únicamente campos propuestos o vigentes del conflicto."})
+                op.status = "CONFIRMED"
+                op.resource_version = int(conflict.get("current_version") or op.base_version or 0) + 1
+            before_status = "CONFLICT"
+            response = dict(op.response_data or {})
+            response["status"] = op.status
+            response["resolution"] = {"action": action, "reason": values["reason"], "status": op.status}
+            if action != "KEEP_CURRENT":
+                response["merged_values"] = merged
+                response["resource_version"] = op.resource_version
+            op.response_data = response
+            op.safe_error = None
+            op.save(update_fields=("status", "resource_version", "response_data", "safe_error", "updated_at"))
+            registrar_auditoria(ambito=ambito_rancho(op.ranch), recurso=op, accion="RESOLVE",
+                actor=request.user, operacion=op, motivo=values["reason"],
+                antes={"status": before_status}, despues={"status": op.status, "action": action},
+                version_antes=1, version_despues=2, resolution_id=uuid.uuid4())
+        return Response({"success": True, "data": {"operation_id": str(op.operation_id),
+            "status": op.status, "resource_version": op.resource_version,
+            "resolution": op.response_data["resolution"]}})
+
+
+def _payload_for_resolution(operation):
+    return ((operation.response_data or {}).get("review_data") or {}).get("payload") or {}
