@@ -46,7 +46,7 @@ DROP FUNCTION IF EXISTS core_archivoafiliacion_inmutable();
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('core', '0004_ranch_owner_lifecycle'),
+        ('core', '0012_transferproposal_transferproposalmember'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

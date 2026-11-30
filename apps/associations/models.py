@@ -174,7 +174,7 @@ class ArchivoAfiliacion(BaseRegistro):
 
     Se escribe una sola vez, en la misma transacción que pasa la afiliación a ENDED, con lo
     efectivamente compartido en ``snapshot_at`` (= ``ended_at``). No se modifica ni se borra:
-    el modelo lo impide y los disparadores de ``core.0005_afiliaciones`` también. El plazo de
+    el modelo lo impide y los disparadores de ``core.0013_afiliaciones`` también. El plazo de
     conservación del archivo está pendiente de DOC-007; nada se elimina automáticamente.
     """
 

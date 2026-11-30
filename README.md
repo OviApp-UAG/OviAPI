@@ -876,7 +876,7 @@ Código, en `apps/associations/`: `models.py` (`Afiliacion`, `Solicitud`, `Archi
 `views.py`, `urls.py`, `routes.py` (nombres de las rutas) y `settings_checks.py`. El convertidor de
 ruta `uuid4` vive en `apps/core/converters.py`. El comando
 `apps/core/management/commands/vencer_bajas_afiliacion.py` y la migración
-`apps/core/migrations/0005_afiliaciones.py` quedan en `apps/core`, la única aplicación instalada con
+`apps/core/migrations/0013_afiliaciones.py` quedan en `apps/core`, la única aplicación instalada con
 la etiqueta `core`.
 
 ### Rutas
