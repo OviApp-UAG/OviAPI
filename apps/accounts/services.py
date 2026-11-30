@@ -53,6 +53,7 @@ from apps.auditing.services import ambito_cuenta, registrar_auditoria
 
 from .contacts import ContactFormatError, canonical_contact, normalize_email, normalize_phone, same_contact
 from .delivery import DeliveryUnavailable, get_delivery_backend
+from .contact_policy import needs_contact_verification
 from .models import (
     DesafioVerificacion,
     RegistroOrigen,
@@ -824,7 +825,7 @@ def record_web_activity(*, session, refresh_token_id):
         user = User.objects.select_for_update().filter(
             pk=session.user_id, status="ACTIVE", is_active=True,
         ).first()
-        if user is None or not (user.phone_verified or user.email_verified):
+        if user is None or needs_contact_verification(user):
             raise AuthenticationFailed("Se requieren credenciales válidas.")
         locked = SesionDispositivo.objects.select_for_update().filter(
             pk=session.pk, user=user, client_type="WEB", status="ACTIVE",

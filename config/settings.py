@@ -107,6 +107,8 @@ DATABASES = {
 }
 
 
+AUTHENTICATION_BACKENDS = ['apps.accounts.authentication.AccountStatusBackend']
+
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
 
@@ -187,6 +189,10 @@ SIMPLE_JWT = {
 }
 
 # API-005: registro y verificación de contactos.
+# False solo en la demo: permite acceso sin declarar verificados los contactos.
+CONTACT_VERIFICATION_REQUIRED = os.getenv(
+    'CONTACT_VERIFICATION_REQUIRED', 'true',
+).strip().lower() not in {'false', '0', 'no'}
 # Versión vigente del aviso de privacidad. Vacía = no se crean cuentas (503).
 # El prefijo de desarrollo "dev-" se rechaza al arrancar con DEBUG falso.
 PRIVACY_NOTICE_VERSION = check_privacy_notice_version(os.getenv('PRIVACY_NOTICE_VERSION', '').strip(), DEBUG)
