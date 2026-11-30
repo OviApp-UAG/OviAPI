@@ -956,9 +956,9 @@ pedir o aprobar, baja ya efectiva); `409 VERSION_CONFLICT` (`base_version` obsol
 afiliación objetivo cambió de versión desde que se pidió el trámite); `409
 IDEMPOTENCY_CONFLICT` (mismo `operation_id` con otro contenido); `503 SERVICE_UNAVAILABLE` (no
 hay condiciones de afiliación publicadas). Sin sesión o con la cuenta suspendida o inactiva el
-contrato pide `401 AUTHENTICATION_REQUIRED`; hoy `SessionAuthentication` lo entrega como `403
-PERMISSION_DENIED` (cambian el estado HTTP y el código), como en API-005, hasta que exista el
-autenticador de API-006.
+contrato pide `401 AUTHENTICATION_REQUIRED`, y así se responde desde que `testing` trae el
+autenticador JWT de API-006 (antes `SessionAuthentication` lo entregaba como `403
+PERMISSION_DENIED`).
 
 ### Reglas aplicadas
 
@@ -1127,8 +1127,7 @@ y nunca usa `is_staff`/`is_superuser`.
   trámite o vínculo en curso con él ve en `GET ranches/{id}/affiliations/` solo las afiliaciones
   con esa asociación (el alcance de su vínculo institucional, no el del dueño).
 - **Cuenta suspendida o inactiva**: se rechaza antes de mirar ningún recurso, con la misma
-  respuesta exista o no. Es el `401 AUTHENTICATION_REQUIRED` del contrato, que hoy se entrega
-  como `403 PERMISSION_DENIED` (ver «Sin API-006»).
+  respuesta exista o no. Es el `401 AUTHENTICATION_REQUIRED` del contrato.
 - **La autorización se repite al guardar** (ADR-004). Cada escritura vuelve a evaluar la misma
   decisión dentro de su transacción, con el rancho y sus trámites ya bloqueados. Si el vínculo o
   el permiso se retiró entre la comprobación de la vista y el guardado, responde 403 o 404 y no
@@ -1211,7 +1210,8 @@ ya tratan la baja como terminada.
   por rancho, fecha del hecho y sección de API-009, pensada para consultar hechos sueltos.
 - **Sin acreditación profesional**: no existe quien verifique la de técnicos y veterinarios
   institucionales, así que la política les deniega estas rutas.
-- **Sin API-006** no hay sesión real: sin credenciales se responde 403 (no 401).
+- **Con API-006** (ya en `testing`) sin credenciales se responde el 401 del contrato. Las pruebas
+  de afiliación siguen autenticando con `force_authenticate`, no con la sesión JWT real.
 - **`Operacion.device_id` nulo: desviación de MODELO_DE_DATOS** (tabla de `Operacion`, donde
   `device_id` es requerido). Las escrituras en línea de afiliación no tienen dispositivo hasta
   API-006/API-028, así que lo guardan nulo, igual que las de API-011. Se usa el mismo mecanismo que

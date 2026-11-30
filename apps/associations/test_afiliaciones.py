@@ -349,11 +349,11 @@ class AltaAfiliacionTests(BaseAfiliacion):
         User.objects.filter(pk=self.dueno_a.pk).update(status='SUSPENDED')
         self.dueno_a.refresh_from_db()
         self.assert_error(self.post(self.dueno_a, self.url_afiliaciones(self.rancho_a), self.cuerpo_alta(self.s1)),
-                          403, 'PERMISSION_DENIED')
-        # Con SessionAuthentication DRF responde 403 sin WWW-Authenticate; el 401 llega con API-006.
+                          401, 'AUTHENTICATION_REQUIRED')
+        # Con el autenticador JWT de API-006 la respuesta ya es el 401 del contrato.
         anonimo = APIClient()
         respuesta = anonimo.post(self.url_afiliaciones(self.rancho_a), self.cuerpo_alta(self.s1), format='json')
-        self.assert_error(respuesta, 403, 'PERMISSION_DENIED')
+        self.assert_error(respuesta, 401, 'AUTHENTICATION_REQUIRED')
 
     def test_terminos_no_aceptados_o_con_tipo_incorrecto(self):
         for valor, codigo in ((False, 'INVALID_VALUE'), ('true', 'INVALID_FORMAT'), (1, 'INVALID_FORMAT')):
@@ -658,8 +658,8 @@ class PoliticaApi009Tests(BaseAfiliacion):
         for url in (self.url_solicitudes(self.s1), self.url_solicitudes(self.s2),
                     self.url_afiliaciones(self.rancho_a), self.url_ranchos(self.s1)):
             with self.subTest(url=url):
-                # 401 del contrato; con SessionAuthentication DRF lo entrega como 403 hasta API-006.
-                self.assert_error(self.get(self.admin_s1, url), 403, 'PERMISSION_DENIED')
+                # 401 del contrato, que el autenticador JWT de API-006 ya entrega como tal.
+                self.assert_error(self.get(self.admin_s1, url), 401, 'AUTHENTICATION_REQUIRED')
 
 
 # --- Acuses de ADR-005 ------------------------------------------------------------------------

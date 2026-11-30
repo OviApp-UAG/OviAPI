@@ -61,7 +61,7 @@ def _validar_orden(valor):
 def traducir(exc):
     """Error de la política o del servicio → excepción de DRF con el código de ADR-002."""
     if isinstance(exc, P.NoAutenticado):
-        # 401 del contrato; con SessionAuthentication DRF lo entrega como 403 hasta API-006.
+        # 401 del contrato: con el autenticador JWT de API-006 DRF lo entrega como 401.
         return exceptions.NotAuthenticated()
     if isinstance(exc, P.NoEncontrado):
         return exceptions.NotFound()
