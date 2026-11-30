@@ -116,6 +116,16 @@ class OviJWTAuthentication(BaseAuthentication):
         if blocked and not allowed_while_blocked:
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
+        # Resolve the current database-backed session once more into the policy
+        # type consumed by ScopedActionPermission. Authentication runs before
+        # DRF assigns request.user/request.auth, so pass the validated records
+        # explicitly rather than relying on those attributes being populated.
+        from .session_adapters import acting_session_for_sensitive_policy
+
+        request.acting_session = acting_session_for_sensitive_policy(
+            request, user=user, session=session,
+        )
+
         # Authenticate requests without treating polling or refresh as human
         # activity. WEB activity is reported explicitly through auth/activity/.
         return user, session

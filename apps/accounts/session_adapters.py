@@ -23,6 +23,7 @@ from .sensitive_action_policy import (
     EvidenceOrigin as PolicyEvidenceOrigin,
     Factor,
     Freshness,
+    OperationGrant,
     ReinforcedEvidence,
     TrustedAuthorizationContext,
 )
@@ -31,9 +32,9 @@ REAUTHENTICATION_TTL = timedelta(minutes=5)
 WEB_IDLE_TTL = timedelta(minutes=30)
 
 
-def _live_session(request):
-    user = getattr(request, "user", None)
-    session = getattr(request, "auth", None)
+def _live_session(request, *, user=None, session=None):
+    user = user if user is not None else getattr(request, "user", None)
+    session = session if session is not None else getattr(request, "auth", None)
     if not isinstance(user, get_user_model()) or not user.is_authenticated:
         return None
     if not isinstance(session, SesionDispositivo):
@@ -106,9 +107,9 @@ def evidence_for_sensitive_policy(request):
     )
 
 
-def acting_session_for_sensitive_policy(request):
-    user = getattr(request, "user", None)
-    session = getattr(request, "auth", None)
+def acting_session_for_sensitive_policy(request, *, user=None, session=None):
+    user = user if user is not None else getattr(request, "user", None)
+    session = session if session is not None else getattr(request, "auth", None)
     if not isinstance(user, get_user_model()) or not user.is_authenticated or not isinstance(session, SesionDispositivo):
         return None
     identity = ActingIdentity(account_id=user.public_id, session_id=session.pk)
@@ -139,10 +140,38 @@ class SessionAuthorizationContext(TrustedAuthorizationContext):
         return acting_session_for_sensitive_policy(self.request)
 
     def grant_for(self, identity, operation):
-        # API-009 will provide a server-side effective-permission reader.
-        if self.grant_reader is None:
+        # Bind the grant to the same live identity/session used by this context.
+        # A caller-supplied reader remains useful for trusted integrations/tests,
+        # but the default path reads effective permissions from API-009.
+        session = self.acting_session()
+        if (
+            session is None
+            or session.state is not ActingSessionState.ACTIVE
+            or session.identity != identity
+        ):
             return None
-        return self.grant_reader(identity, operation)
+
+        if self.grant_reader is None:
+            from .access_policy import build_operation_grant
+            from .credentials import DatabaseAccreditationReader
+
+            grant = build_operation_grant(
+                identity,
+                operation,
+                session=session,
+                accreditation_reader=DatabaseAccreditationReader(),
+                now=services.now(),
+            )
+        else:
+            grant = self.grant_reader(identity, operation)
+
+        if (
+            not isinstance(grant, OperationGrant)
+            or grant.identity != identity
+            or grant.operation != operation
+        ):
+            return None
+        return grant
 
     def evidence_for(self, identity):
         evidence = evidence_for_sensitive_policy(self.request)
