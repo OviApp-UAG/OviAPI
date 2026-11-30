@@ -99,6 +99,12 @@ class Migration(migrations.Migration):
             name='withdrawal_requested_at',
             field=models.DateTimeField(blank=True, null=True),
         ),
+        # DOC-002 §1.6.2.B: ``terms_version`` es un VersionCatalogo de 1–32 caracteres.
+        migrations.AlterField(
+            model_name='afiliacion',
+            name='terms_version',
+            field=models.CharField(max_length=32),
+        ),
         migrations.AlterField(
             model_name='operacion',
             name='status',

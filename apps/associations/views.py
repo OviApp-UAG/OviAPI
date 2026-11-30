@@ -22,7 +22,7 @@ from apps.core.pagination import StrictPageNumberPagination
 from . import policy as P
 from . import serializers as S
 from . import services as A
-from .models import Afiliacion, ArchivoAfiliacion, Solicitud
+from .models import Afiliacion, Solicitud
 
 ORDEN_PREDETERMINADO = '-created_at'
 
@@ -36,7 +36,9 @@ def _validar_codigo(opciones):
 
 
 def _validar_nombre(valor):
-    if not 1 <= len(valor) <= 120:
+    # DOC-002 §1.6.2.B: ``nombre`` es texto de 2–120 caracteres recortado.
+    valor = valor.strip()
+    if not 2 <= len(valor) <= 120:
         raise ValidationError('Fuera de rango.', code='out_of_range')
     return valor
 
@@ -150,6 +152,7 @@ class AfiliacionesRanchoView(VistaAfiliacion):
             actor=request.user, rancho=rancho, asociacion_id=datos['association_id'],
             secciones=datos['shared_sections'], terms_version=datos['terms_version'],
             operation_id=datos['operation_id'],
+            autorizar=lambda: P.autorizar_solicitar_alta(request.user, ranch_id),
         )
         ahora = timezone.now()
         return self.escritura(res, ahora, S.datos_solicitud(res.solicitud, ahora))
@@ -168,6 +171,7 @@ class BajaAfiliacionView(VistaAfiliacion):
         res = A.solicitar_baja(
             actor=request.user, rancho=rancho, afiliacion_id=affiliation_id, motivo=datos['motivo'],
             base_version=datos['base_version'], operation_id=datos['operation_id'],
+            autorizar=lambda: P.autorizar_pedir_baja(request.user, ranch_id),
         )
         ahora = timezone.now()
         return self.escritura(res, ahora, {
@@ -231,6 +235,16 @@ def _solicitud_de(asociacion, request_id):
     return solicitud
 
 
+def _autorizar_resolucion(usuario, association_id, solicitud):
+    """Facultad de revisar en la asociación e independencia frente a ``solicitud``.
+
+    La vista lo exige antes de validar la entrada y el servicio lo repite dentro de su
+    transacción (ADR-004).
+    """
+    P.autorizar_revision(usuario, association_id)
+    P.autorizar_resolver(usuario, solicitud)
+
+
 class ResolverSolicitudView(VistaAfiliacion):
     """POST ``associations/{association_id}/affiliation-requests/{request_id}/resolve/``."""
 
@@ -244,6 +258,7 @@ class ResolverSolicitudView(VistaAfiliacion):
         res = A.resolver_solicitud(
             actor=request.user, asociacion=asociacion, solicitud_id=solicitud.pk, decision=datos['decision'],
             motivo=datos['motivo'], base_version=datos['base_version'], operation_id=datos['operation_id'],
+            autorizar=lambda: _autorizar_resolucion(request.user, association_id, solicitud),
         )
         return self.escritura(res, timezone.now())
 
@@ -261,6 +276,7 @@ class ConfirmarBajaView(VistaAfiliacion):
         res = A.confirmar_baja(
             actor=request.user, asociacion=asociacion, solicitud_id=solicitud.pk, motivo=datos['motivo'],
             base_version=datos['base_version'], operation_id=datos['operation_id'],
+            autorizar=lambda: _autorizar_resolucion(request.user, association_id, solicitud),
         )
         return self.escritura(res, timezone.now())
 
@@ -268,8 +284,9 @@ class ConfirmarBajaView(VistaAfiliacion):
 class ArchivoAfiliacionView(VistaAfiliacion):
     """GET ``associations/{association_id}/archives/{affiliation_id}/``: expediente congelado.
 
-    Solo existe para una afiliación terminada de esa asociación. Si la baja venció y aún no se
-    materializó, se termina aquí de forma atómica e idempotente antes de responder.
+    Solo existe para una afiliación terminada de esa asociación. Si la baja venció y la tarea
+    del servidor aún no registró el término, responde con el expediente al corte sin escribir
+    nada (ADR-008: GET no cambia negocio; ver ``services.consultar_expediente``).
     """
 
     http_method_names = ['get', 'options']
@@ -279,11 +296,8 @@ class ArchivoAfiliacionView(VistaAfiliacion):
         afiliacion = Afiliacion.objects.filter(pk=affiliation_id, association=asociacion).first()
         if afiliacion is None:
             raise P.NoEncontrado()
-        if A.vencida(afiliacion):
-            A.vencer_si_corresponde(afiliacion.pk)
-        archivo = ArchivoAfiliacion.objects.filter(afiliacion_id=afiliacion.pk).select_related(
-            'afiliacion', 'afiliacion__requested_by',
-        ).first()
-        if archivo is None:
+        ahora = timezone.now()
+        datos = A.consultar_expediente(afiliacion, lambda archivo: S.datos_archivo(archivo, ahora), ahora)
+        if datos is None:
             raise P.NoEncontrado()
-        return Response(S.datos_archivo(archivo, timezone.now()))
+        return Response(datos)

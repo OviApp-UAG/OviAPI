@@ -97,7 +97,7 @@ class AltaSerializer(StrictSerializer):
     association_id = UUID4Field()
     shared_sections = SeccionesField()
     # Mismo límite que Afiliacion.terms_version y apps.associations.settings_checks.MAX_VERSION.
-    terms_version = StrictCharField(trim_whitespace=False, min_length=1, max_length=20)
+    terms_version = StrictCharField(trim_whitespace=False, min_length=1, max_length=32)
     terms_accepted = StrictBooleanField()
 
     def validate_terms_accepted(self, valor):

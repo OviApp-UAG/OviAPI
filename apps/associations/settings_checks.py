@@ -8,7 +8,7 @@ from datetime import date
 from django.core.exceptions import ImproperlyConfigured
 
 DEVELOPMENT_PREFIX = 'dev-'
-MAX_VERSION = 20  # Afiliacion.terms_version
+MAX_VERSION = 32  # Afiliacion.terms_version (VersionCatalogo)
 
 
 def check_affiliation_terms_version(version, debug):

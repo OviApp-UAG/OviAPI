@@ -130,6 +130,20 @@ class ConcurrenciaAfiliacionTests(TransactionTestCase):
         self.assertEqual(respuestas[0].json()['data'], respuestas[1].json()['data'])
         self.assertEqual(Auditoria.objects.filter(resource_id=solicitud['resource_id'], action='RESOLVE').count(), 1)
 
+    def test_la_misma_alta_enviada_dos_veces_a_la_vez_crea_una_sola_solicitud(self):
+        cuerpo = {
+            'operation_id': str(uuid.uuid4()), 'association_id': str(self.asociaciones[0].pk),
+            'shared_sections': [], 'terms_version': TERMINOS, 'terms_accepted': True,
+        }
+        url = f'/api/v1/ranches/{self.rancho.pk}/affiliations/'
+        respuestas = en_paralelo([lambda: self.post(self.dueno, url, cuerpo)] * 2)
+        self.assertEqual([r.status_code for r in respuestas], [201, 201], [r.content for r in respuestas])
+        self.assertEqual(respuestas[0].json()['data'], respuestas[1].json()['data'])
+        self.assertEqual(respuestas[0].json()['meta']['receipt'], respuestas[1].json()['meta']['receipt'])
+        self.assertEqual((Afiliacion.objects.count(), Solicitud.objects.count()), (1, 1))
+        self.assertEqual(Operacion.objects.filter(operation_id=cuerpo['operation_id']).count(), 1)
+        self.assertEqual(Auditoria.objects.filter(resource_id=respuestas[0].json()['data']['id'], action='CREATE').count(), 1)
+
     def afiliar(self):
         solicitud = self.solicitar(self.asociaciones[0])
         self.assertEqual(self.aprobar(self.admins[0], self.asociaciones[0], solicitud)().status_code, 200)

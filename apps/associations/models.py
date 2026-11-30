@@ -32,7 +32,7 @@ class Afiliacion(BaseRegistro):
     association = models.ForeignKey(Association, on_delete=models.PROTECT, related_name="afiliaciones")
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default="PENDING")
     shared_sections = models.JSONField(default=list)
-    terms_version = models.CharField(max_length=20)
+    terms_version = models.CharField(max_length=32)
     requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="afiliaciones_solicitadas")
     requested_at = models.DateTimeField()
     active_from = models.DateTimeField(null=True, blank=True)

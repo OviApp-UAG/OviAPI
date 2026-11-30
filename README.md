@@ -892,6 +892,7 @@ resultado durable lleva `meta.receipt` (ADR-005 «Acuse y estados»: `operation_
 |---|---|---|
 | Alta, resolución o confirmación de baja aplicada | 201 / 200 | `CONFIRMED` |
 | Baja pedida (la salida aún no surte efecto: espera confirmación o plazo) | 202 | `UNDER_REVIEW` |
+| Repetición de esa baja cuando la salida ya surtió efecto (confirmada o vencida) | 200 | `CONFIRMED` |
 | Conflicto de estado o de versión conocido | 409 `STATE_CONFLICT` / `VERSION_CONFLICT` | `CONFLICT` |
 | Rechazo de validación de negocio (condiciones no vigentes, asociación inexistente) | 400 `VALIDATION_ERROR` | `REJECTED` |
 
@@ -899,8 +900,16 @@ En un rechazo o conflicto la respuesta conserva el error de ADR-002 (`success: f
 agrega `meta.receipt`; repetir el mismo `operation_id` con el mismo contenido devuelve el mismo
 estado HTTP, el mismo error y el mismo acuse, con un `request_id` nuevo. No llevan acuse los
 errores sin resultado de negocio: cuerpo o campos inválidos del serializador, 401/403/404,
-`IDEMPOTENCY_CONFLICT` y `503`. La repetición de una baja devuelve el mismo 202 `UNDER_REVIEW`
-aunque después se haya confirmado o vencido: el acuse describe el resultado de esa entrega.
+`IDEMPOTENCY_CONFLICT` y `503`.
+
+El acuse de la baja no es terminal: mientras la salida espera, repetirla devuelve el mismo 202
+`UNDER_REVIEW`. Cuando la salida surte efecto (confirmación o vencimiento del plazo), el acuse de
+esa entrega pasa a `CONFIRMED` en la misma transacción que termina la afiliación, con el
+`resource_version` de la solicitud ya resuelta, y el cambio queda en la bitácora (evento `UPDATE`
+del acuse, hecho por quien confirmó o por la regla `vencimiento_baja_afiliacion`). Desde entonces
+la repetición responde 200 con ese acuse y el recurso actual (ADR-005: si el resultado cambia «se
+devuelve o consulta el acuse actualizado con el estado HTTP correspondiente y se conserva el
+historial»). No se crea otra solicitud de baja.
 
 | Ruta | Quién | Entrada exacta | Resultado |
 |---|---|---|---|
@@ -938,16 +947,18 @@ desconocido, repetido o inválido es `400 VALIDATION_ERROR` con el nombre en `de
 **Errores.** `400 VALIDATION_ERROR` (campos no enumerados, tipos, motivo, secciones, condiciones
 no aceptadas o distintas de las vigentes, asociación inexistente en `association_id`); `403
 PERMISSION_DENIED` (ámbito visible sin la facultad: permiso no concedido en el vínculo o fuera del
-techo de su perfil, trabajador del rancho, técnico o veterinario de la asociación, autoaprobación,
-cuenta suspendida o sin sesión); `404 NOT_FOUND` (rancho,
+techo de su perfil, trabajador del rancho, técnico o veterinario de la asociación,
+autoaprobación); `404 NOT_FOUND` (rancho,
 asociación, solicitud, afiliación o archivo fuera del ámbito o inexistente, mismo mensaje y
 `details: []`); `409 STATE_CONFLICT` (afiliación activa o en salida, petición pendiente con la
 misma asociación, solicitud ya resuelta, tipo de solicitud equivocado, asociación no activa al
 pedir o aprobar, baja ya efectiva); `409 VERSION_CONFLICT` (`base_version` obsoleta, o la
 afiliación objetivo cambió de versión desde que se pidió el trámite); `409
 IDEMPOTENCY_CONFLICT` (mismo `operation_id` con otro contenido); `503 SERVICE_UNAVAILABLE` (no
-hay condiciones de afiliación publicadas). Sin sesión, `SessionAuthentication` responde 403 (no
-401), como en API-005: el 401 del contrato llega con el autenticador de API-006.
+hay condiciones de afiliación publicadas). Sin sesión o con la cuenta suspendida o inactiva el
+contrato pide `401 AUTHENTICATION_REQUIRED`; hoy `SessionAuthentication` lo entrega como `403
+PERMISSION_DENIED` (cambian el estado HTTP y el código), como en API-005, hasta que exista el
+autenticador de API-006.
 
 ### Reglas aplicadas
 
@@ -960,8 +971,9 @@ hay condiciones de afiliación publicadas). Sin sesión, `SessionAuthentication`
   por concesión expresa). Se guarda la unión de las institucionales con lo pedido; `[]` no retira
   el expediente obligatorio. Códigos desconocidos, en minúsculas o repetidos: 400 con la ruta
   `shared_sections[i]`.
-- **Condiciones.** `terms_version` (1 a 20 caracteres, el mismo límite del modelo y de
-  `AFFILIATION_TERMS_VERSION`) debe ser la vigente y `terms_accepted` el booleano `true`. Una
+- **Condiciones.** `terms_version` (1 a 32 caracteres, el `VersionCatalogo` de DOC-002 §1.6.2.B;
+  el mismo límite del modelo y de `AFFILIATION_TERMS_VERSION`) debe ser la vigente y
+  `terms_accepted` el booleano `true`. Una
   versión distinta de la vigente es un rechazo de negocio con acuse `REJECTED`, como una asociación
   inexistente.
 - **Una afiliación activa.** Con una afiliación `ACTIVE` o `WITHDRAWAL_PENDING` vigente no se
@@ -998,11 +1010,20 @@ hay condiciones de afiliación publicadas). Sin sesión, `SessionAuthentication`
   materializado: las lecturas calculan el estado efectivo sin escribir (`status: ENDED`,
   `ended_at` = fecha límite; la solicitud de baja aparece `APPROVED`, `decision: APPROVE` y
   `resolved_by: null`, igual que al materializarse) y
-  `S/ranches/` deja de mostrar el rancho. Toda acción institucional sobre ella (pedir alta,
-  resolver, pedir o confirmar baja, consultar el archivo) primero la termina de forma atómica e
-  idempotente con `ended_at` = fecha límite exacta y actor de sistema `vencimiento_baja_afiliacion`;
-  confirmarla entonces responde `409 STATE_CONFLICT`. El comando `vencer_bajas_afiliacion` hace lo
-  mismo para todas.
+  `S/ranches/` deja de mostrar el rancho. Toda acción POST sobre ella (pedir alta, resolver,
+  pedir o confirmar baja) primero la termina de forma atómica e idempotente con `ended_at` = fecha
+  límite exacta y actor de sistema `vencimiento_baja_afiliacion`; confirmarla entonces responde
+  `409 STATE_CONFLICT`. El comando `vencer_bajas_afiliacion` hace lo mismo para todas.
+- **Ningún GET escribe** (ADR-008: «GET consulta y no cambia negocio»). `S/archives/` de una baja
+  vencida que la tarea del servidor aún no registró responde 200 con el expediente al corte, pero
+  no termina la afiliación ni guarda el archivo ni la bitácora: lo arma con el mismo procedimiento
+  del término dentro de una transacción que siempre se revierte
+  (`services.consultar_expediente`), así que el contenido, el corte y la identidad son los que
+  tendrá el registro definitivo. La identidad del expediente se deriva de la de su afiliación
+  (`services.identidad_del_archivo`); solo `created_at` cambia, porque es la hora en que el
+  servidor lo registra.
+- **Filtro `nombre`** de `S/ranches/`: se recorta y debe tener de 2 a 120 caracteres (DOC-002
+  §1.6.2.B); fuera de ese rango, 400.
 - **Expediente compartido vivo** (`S/ranches/`): solo afiliaciones `ACTIVE` o `WITHDRAWAL_PENDING`
   no vencidas de esa asociación. Consultar una asociación no abre otra ni otro rancho (A-03).
 - **Expediente congelado** (`ArchivoAfiliacion`): se escribe una sola vez al pasar a `ENDED`, con
@@ -1106,7 +1127,12 @@ y nunca usa `is_staff`/`is_superuser`.
   trámite o vínculo en curso con él ve en `GET ranches/{id}/affiliations/` solo las afiliaciones
   con esa asociación (el alcance de su vínculo institucional, no el del dueño).
 - **Cuenta suspendida o inactiva**: se rechaza antes de mirar ningún recurso, con la misma
-  respuesta exista o no. Es el 401 del contrato, que hoy se entrega como 403 (ver «Sin API-006»).
+  respuesta exista o no. Es el `401 AUTHENTICATION_REQUIRED` del contrato, que hoy se entrega
+  como `403 PERMISSION_DENIED` (ver «Sin API-006»).
+- **La autorización se repite al guardar** (ADR-004). Cada escritura vuelve a evaluar la misma
+  decisión dentro de su transacción, con el rancho y sus trámites ya bloqueados. Si el vínculo o
+  el permiso se retiró entre la comprobación de la vista y el guardado, responde 403 o 404 y no
+  deja operación, acuse ni cambio.
 - Recurso de otro ámbito → 404 genérico; ámbito visible sin la facultad → 403.
 
 ### Configuración nueva
@@ -1145,7 +1171,11 @@ ya tratan la baja como terminada.
   no aceptadas, secciones desconocidas, UUID mal formado, idempotencia y la instantánea que no
   cambia con animales, partos y cambios del rancho posteriores a la salida. También: acuses de
   ADR-005 (409 `CONFLICT` y 400 `REJECTED` en el primer envío y en la repetición, 202
-  `UNDER_REVIEW`, sin acuse en `IDEMPOTENCY_CONFLICT`), la traducción de la restricción
+  `UNDER_REVIEW`, el acuse de la baja que pasa a `CONFIRMED` y responde 200 al confirmarse o
+  vencer, sin acuse en `IDEMPOTENCY_CONFLICT`), el expediente de una baja vencida consultado sin
+  escribir y con la misma identidad que el registro definitivo, la autorización repetida dentro
+  de la transacción (permiso retirado entre la vista y el guardado, en las cuatro escrituras), el
+  filtro `nombre` de 2–120 recortado, `terms_version` de 32 caracteres, la traducción de la restricción
   `uniq_pending_afiliacion_ranch_association` a 409 saltándose los bloqueos, versión objetivo
   cambiada, la instantánea materializada tarde (valor anterior desde la bitácora, campos «no
   disponible» sin bitácora, rancho renombrado o reubicado, materialización a tiempo), la
@@ -1154,7 +1184,7 @@ ya tratan la baja como terminada.
   `0005` con operaciones de afiliación ya guardadas.
 - `apps/associations/test_afiliaciones_concurrencia.py` (`TransactionTestCase`, hilos reales sobre PostgreSQL):
   dos aprobaciones simultáneas de afiliaciones del mismo rancho en dos asociaciones (tres rondas),
-  la misma aprobación enviada dos veces a la vez, confirmaciones de baja simultáneas con dos
+  la misma aprobación y la misma alta enviadas dos veces a la vez, confirmaciones de baja simultáneas con dos
   ejecuciones del vencimiento, dos dueños pidiendo la baja a la vez y el plazo que vence entre la
   comprobación previa y el bloqueo (determinista: el bloqueo espera a que el reloj real pase la
   fecha límite). «Aprobar un alta mientras otro dueño pide la baja de una afiliación del mismo

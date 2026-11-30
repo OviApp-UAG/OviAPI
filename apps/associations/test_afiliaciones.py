@@ -93,8 +93,10 @@ class DiasHabilesTests(SimpleTestCase):
         self.assertEqual(check_affiliation_terms_version('dev-provisional-0', True), 'dev-provisional-0')
         with self.assertRaises(ImproperlyConfigured):
             check_affiliation_terms_version('dev-provisional-0', False)
+        # DOC-002 §1.6.2.B: VersionCatalogo de 1–32 caracteres.
+        self.assertEqual(check_affiliation_terms_version('x' * 32, True), 'x' * 32)
         with self.assertRaises(ImproperlyConfigured):
-            check_affiliation_terms_version('x' * 21, True)
+            check_affiliation_terms_version('x' * 33, True)
 
 
 # --- Base de las pruebas de API -------------------------------------------------------------
@@ -372,12 +374,26 @@ class AltaAfiliacionTests(BaseAfiliacion):
         self.assertEqual(respuesta.json()['meta']['receipt']['status'], 'REJECTED')
         self.assertEqual(Operacion.objects.get(operation_id=cuerpo['operation_id']).status, 'REJECTED')
 
-    def test_version_de_condiciones_de_mas_de_20_caracteres(self):
-        cuerpo = self.cuerpo_alta(self.s1, terms_version='x' * 21)
+    def test_version_de_condiciones_de_mas_de_32_caracteres(self):
+        cuerpo = self.cuerpo_alta(self.s1, terms_version='x' * 33)
         error = self.assert_error(self.post(self.dueno_a, self.url_afiliaciones(self.rancho_a), cuerpo),
                                   400, 'VALIDATION_ERROR')
         self.assertEqual([(d['field'], d['code']) for d in error['details']], [('terms_version', 'OUT_OF_RANGE')])
         self.assertFalse(Operacion.objects.exists())
+
+    def test_version_de_condiciones_de_32_caracteres_cabe_en_el_tipo(self):
+        # DOC-002 §1.6.2.B: VersionCatalogo de 1–32. Una versión de ese largo que no es la vigente
+        # es un rechazo de negocio con acuse, no un error de forma.
+        cuerpo = self.cuerpo_alta(self.s1, terms_version='x' * 32)
+        respuesta = self.post(self.dueno_a, self.url_afiliaciones(self.rancho_a), cuerpo)
+        error = self.assert_error(respuesta, 400, 'VALIDATION_ERROR')
+        self.assertEqual([(d['field'], d['code']) for d in error['details']], [('terms_version', 'INVALID_VALUE')])
+        self.assertEqual(respuesta.json()['meta']['receipt']['status'], 'REJECTED')
+        with override_settings(AFFILIATION_TERMS_VERSION='v' * 32):
+            aceptada = self.post(self.dueno_a, self.url_afiliaciones(self.rancho_a),
+                                 self.cuerpo_alta(self.s1, terms_version='v' * 32))
+        self.assertEqual(aceptada.status_code, 201, aceptada.content)
+        self.assertEqual(Afiliacion.objects.get().terms_version, 'v' * 32)
 
     @override_settings(AFFILIATION_TERMS_VERSION='')
     def test_sin_condiciones_publicadas_responde_503(self):
@@ -578,6 +594,55 @@ class PoliticaApi009Tests(BaseAfiliacion):
                 Vinculo.objects.filter(user=self.admin_s1).update(profile=perfil)
                 self.assert_error(self.get(self.admin_s1, self.url_solicitudes(self.s1)), 403, 'PERMISSION_DENIED')
 
+    def retirando_permisos(self, usuario):
+        """Simula que el permiso se retira después de la comprobación de la vista y antes de guardar."""
+        original = A._bloquear
+
+        def bloquear(rancho_id):
+            Vinculo.objects.filter(user=usuario).update(permissions=[])
+            return original(rancho_id)
+
+        return mock.patch.object(A, '_bloquear', bloquear)
+
+    def test_la_autorizacion_se_repite_dentro_de_la_transaccion(self):
+        """ADR-004: «las comprobaciones de una transición sensible se repiten al guardar»."""
+        afiliacion = self.afiliar()
+        pendiente = self.solicitar(rancho=self.rancho_b, dueno=self.dueno_b)
+        version_pendiente = Solicitud.objects.get(pk=pendiente['id']).version
+
+        def cuerpo(**campos):
+            return {'operation_id': str(uuid.uuid4()), 'motivo': MOTIVO, **campos}
+
+        casos = (
+            ('alta', self.dueno_b, 'OWNER', self.url_afiliaciones(self.rancho_b), self.cuerpo_alta(self.s2)),
+            ('baja', self.dueno_a, 'OWNER', self.url_baja(self.rancho_a, afiliacion.pk),
+             cuerpo(base_version=afiliacion.version)),
+            ('resolver', self.admin_s1, 'ASSOCIATION_ADMIN', self.url_resolver(self.s1, pendiente['id']),
+             cuerpo(base_version=version_pendiente, decision='APPROVE')),
+        )
+        for nombre, usuario, perfil, url, entrada in casos:
+            with self.subTest(accion=nombre):
+                antes = (Afiliacion.objects.count(), Solicitud.objects.count(), Auditoria.objects.count())
+                with self.retirando_permisos(usuario):
+                    self.assert_error(self.post(usuario, url, entrada), 403, 'PERMISSION_DENIED')
+                # Una denegación no deja acuse ni cambio.
+                self.assertFalse(Operacion.objects.filter(operation_id=entrada['operation_id']).exists())
+                self.assertEqual((Afiliacion.objects.count(), Solicitud.objects.count(), Auditoria.objects.count()), antes)
+                self.conceder(usuario, self.techo(perfil))
+        afiliacion.refresh_from_db()
+        self.assertEqual(afiliacion.status, 'ACTIVE')
+        self.assertEqual(Solicitud.objects.get(pk=pendiente['id']).status, 'PENDING')
+        # Confirmación de la baja: el revisor pierde el permiso entre la vista y el guardado.
+        baja = self.pedir_baja(afiliacion).json()['data']
+        entrada = cuerpo(base_version=Solicitud.objects.get(pk=baja['withdrawal_request_id']).version)
+        with self.retirando_permisos(self.admin_s1):
+            self.assert_error(self.post(self.admin_s1, self.url_confirmar(self.s1, baja['withdrawal_request_id']), entrada),
+                              403, 'PERMISSION_DENIED')
+        self.assertFalse(Operacion.objects.filter(operation_id=entrada['operation_id']).exists())
+        afiliacion.refresh_from_db()
+        self.assertEqual(afiliacion.status, 'WITHDRAWAL_PENDING')
+        self.assertFalse(ArchivoAfiliacion.objects.exists())
+
     def test_la_politica_nunca_usa_staff_ni_superusuario(self):
         intruso = self.usuario('Personal QA sin vínculo')
         User.objects.filter(pk=intruso.pk).update(is_staff=True, is_superuser=True)
@@ -659,6 +724,57 @@ class AcuseTests(BaseAfiliacion):
         confirmada = self.confirmar(primera.json()['data']['withdrawal_request_id'])
         self.assertEqual(confirmada.status_code, 200, confirmada.content)
         self.assertEqual(confirmada.json()['meta']['receipt']['status'], 'CONFIRMED')
+
+    def baja_recibida(self):
+        afiliacion = self.afiliar()
+        cuerpo = {'operation_id': str(uuid.uuid4()), 'base_version': afiliacion.version, 'motivo': MOTIVO}
+        url = self.url_baja(self.rancho_a, afiliacion.pk)
+        primera = self.post(self.dueno_a, url, cuerpo)
+        self.assertEqual((primera.status_code, primera.json()['meta']['receipt']['status']), (202, 'UNDER_REVIEW'))
+        return afiliacion, url, cuerpo, primera
+
+    def assert_baja_repetida_ya_efectiva(self, url, cuerpo, primera):
+        """ADR-005: si el resultado cambia, la repetición devuelve el acuse actualizado y su estado HTTP."""
+        repetida = self.post(self.dueno_a, url, cuerpo)
+        self.assertEqual(repetida.status_code, 200, repetida.content)
+        solicitud = Solicitud.objects.get(pk=primera.json()['data']['withdrawal_request_id'])
+        operacion = Operacion.objects.get(operation_id=cuerpo['operation_id'])
+        self.assertEqual((operacion.status, operacion.resource_id, operacion.resource_version),
+                         ('CONFIRMED', solicitud.pk, solicitud.version))
+        acuse = repetida.json()['meta']['receipt']
+        self.assertEqual(acuse, {**primera.json()['meta']['receipt'], 'status': 'CONFIRMED',
+                                 'resource_version': solicitud.version})
+        datos = repetida.json()['data']
+        self.assertEqual((datos['withdrawal_request_id'], datos['request']['status'], datos['resource']['status']),
+                         (str(solicitud.pk), 'APPROVED', 'ENDED'))
+        self.assertEqual(Solicitud.objects.filter(kind='WITHDRAWAL').count(), 1)
+        self.assertEqual(ArchivoAfiliacion.objects.count(), 1)
+        # El historial del acuse se conserva en la bitácora, una sola vez.
+        return Auditoria.objects.get(resource_id=operacion.pk)
+
+    def test_el_acuse_de_la_baja_pasa_a_confirmed_al_confirmarse_la_salida(self):
+        _, url, cuerpo, primera = self.baja_recibida()
+        self.assertEqual(self.confirmar(primera.json()['data']['withdrawal_request_id']).status_code, 200)
+        evento = self.assert_baja_repetida_ya_efectiva(url, cuerpo, primera)
+        self.assertEqual((evento.action, evento.actor_type, evento.actor_id, evento.before_version, evento.after_version),
+                         ('UPDATE', 'USER', self.admin_s1.pk, 1, 2))
+        cambio = next(c for c in evento.changes if c['field'] == 'status')
+        self.assertEqual((cambio['before'], cambio['after']), ('UNDER_REVIEW', 'CONFIRMED'))
+
+    def test_el_acuse_de_la_baja_pasa_a_confirmed_al_vencer_el_plazo(self):
+        afiliacion, url, cuerpo, primera = self.baja_recibida()
+        self.vencer(afiliacion)
+        call_command('vencer_bajas_afiliacion', stdout=StringIO())
+        evento = self.assert_baja_repetida_ya_efectiva(url, cuerpo, primera)
+        self.assertEqual((evento.action, evento.actor_type, evento.actor_id, evento.system_rule),
+                         ('UPDATE', 'SYSTEM', None, A.REGLA_VENCIMIENTO))
+
+    def test_repetir_la_baja_tras_el_plazo_registra_el_termino_y_devuelve_el_acuse_actualizado(self):
+        afiliacion, url, cuerpo, primera = self.baja_recibida()
+        limite = self.vencer(afiliacion)
+        self.assert_baja_repetida_ya_efectiva(url, cuerpo, primera)
+        afiliacion.refresh_from_db()
+        self.assertEqual((afiliacion.status, afiliacion.ended_at), ('ENDED', limite))
 
     def test_alta_y_resolucion_aplicadas_llevan_acuse_confirmed(self):
         cuerpo = self.cuerpo_alta(self.s1)
@@ -945,7 +1061,12 @@ class RanchosCompartidosTests(BaseAfiliacion):
         self.assertEqual(self.get(self.admin_s1, url, affiliation_status='ENDED').json()['data'], [])
         self.assertEqual(len(self.get(self.admin_s1, url, affiliation_status='ACTIVE').json()['data']), 2)
         self.assertEqual(len(self.get(self.admin_s1, url, ordering='-created_at').json()['data']), 2)
-        for parametros in ({'affiliation_status': 'activa'}, {'nombre': 'x' * 121}, {'ordering': 'nombre'},
+        # DOC-002 §1.6.2.B: ``nombre`` es texto de 2–120 caracteres recortado.
+        self.assertEqual([r['nombre'] for r in self.get(self.admin_s1, url, nombre='  qa b ').json()['data']],
+                         ['Rancho QA B'])
+        self.assertEqual(len(self.get(self.admin_s1, url, nombre='qa').json()['data']), 2)
+        for parametros in ({'affiliation_status': 'activa'}, {'nombre': 'x' * 121}, {'nombre': 'a'},
+                           {'nombre': ' a '}, {'nombre': '   '}, {'ordering': 'nombre'},
                            {'page_size': 101}, {'sexo': 'FEMALE'}):
             with self.subTest(parametros=parametros):
                 self.assert_error(self.get(self.admin_s1, url, **parametros), 400, 'VALIDATION_ERROR')
@@ -1171,12 +1292,35 @@ class VencimientoTests(BaseAfiliacion):
         self.assertEqual(Auditoria.objects.filter(resource_id=afiliacion.pk, action='CLOSE').get().actor_type, 'SYSTEM')
         self.assertEqual(ArchivoAfiliacion.objects.count(), 1)
 
-    def test_el_archivo_materializa_una_vencida(self):
-        afiliacion, _, limite = self.preparar()
-        respuesta = self.get(self.admin_s1, self.url_archivo(self.s1, afiliacion.pk))
-        self.assertEqual(respuesta.status_code, 200, respuesta.content)
-        self.assertEqual(respuesta.json()['data']['snapshot_at'], A.instante(limite))
-        self.assertEqual(self.ejecutar_comando().count('terminadas por esta ejecución: 0'), 1)
+    def test_el_archivo_de_una_vencida_se_consulta_sin_escribir(self):
+        """ADR-008: GET consulta y no cambia negocio. El término lo registra la tarea del servidor."""
+        afiliacion, solicitud_id, limite = self.preparar()
+        eventos = Auditoria.objects.count()
+        consultas = []
+        for _ in range(2):
+            respuesta = self.get(self.admin_s1, self.url_archivo(self.s1, afiliacion.pk))
+            self.assertEqual(respuesta.status_code, 200, respuesta.content)
+            consultas.append(respuesta.json()['data'])
+        previa = consultas[0]
+        self.assertEqual((previa['snapshot_at'], previa['affiliation']['status'], previa['affiliation']['ended_at']),
+                         (A.instante(limite), 'ENDED', A.instante(limite)))
+        estables = ('id', 'version', 'snapshot_at', 'shared_sections', 'content')
+        self.assertEqual({c: consultas[0][c] for c in estables}, {c: consultas[1][c] for c in estables})
+        # Nada quedó escrito: ni la afiliación, ni la solicitud, ni el archivo, ni la bitácora, ni el acuse.
+        afiliacion.refresh_from_db()
+        self.assertEqual((afiliacion.status, afiliacion.ended_at), ('WITHDRAWAL_PENDING', None))
+        self.assertEqual(Solicitud.objects.get(pk=solicitud_id).status, 'PENDING')
+        self.assertFalse(ArchivoAfiliacion.objects.exists())
+        self.assertEqual(Auditoria.objects.count(), eventos)
+        self.assertEqual(Operacion.objects.get(kind='AFFILIATION_WITHDRAW').status, 'UNDER_REVIEW')
+        # La tarea del servidor registra el término: mismo expediente, misma identidad.
+        self.assertIn('terminadas por esta ejecución: 1', self.ejecutar_comando())
+        definitiva = self.get(self.admin_s1, self.url_archivo(self.s1, afiliacion.pk)).json()['data']
+        self.assertEqual({c: definitiva[c] for c in estables}, {c: previa[c] for c in estables})
+        self.assertEqual(definitiva['id'], str(ArchivoAfiliacion.objects.get().pk))
+        self.assertEqual((definitiva['affiliation']['status'], definitiva['affiliation']['ended_at'],
+                          definitiva['affiliation']['version']),
+                         ('ENDED', A.instante(limite), previa['affiliation']['version']))
 
     def test_tras_vencer_el_rancho_puede_afiliarse_de_nuevo(self):
         self.preparar()

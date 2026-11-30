@@ -24,6 +24,7 @@ institucional sobre ella primero la termina de forma atómica e idempotente
 En ambos casos ``ended_at`` es la fecha límite exacta, no el instante en que se materializa.
 """
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
@@ -288,11 +289,25 @@ def _error_guardado(operacion):
     return clase('Resultado registrado de esta operación.', detalles)
 
 
-#: Estado HTTP del resultado confirmado de cada tipo; una repetición devuelve el mismo.
+#: Estado HTTP de la respuesta inicial de cada tipo (ADR-005 «Acuse y estados»).
 ESTADO_HTTP = {
     TIPOS_OPERACION['alta']: 201, TIPOS_OPERACION['resolver']: 200,
     TIPOS_OPERACION['baja']: 202, TIPOS_OPERACION['confirmar']: 200,
 }
+
+
+def _estado_http_registrado(tipo, operacion):
+    """Estado HTTP de una repetición: el del acuse vigente de la operación.
+
+    ADR-005: un resultado terminal sin cambios mantiene su estado HTTP; si una revisión cambia
+    el resultado «se devuelve o consulta el acuse actualizado con el estado HTTP
+    correspondiente». La baja se recibe con 202 (``UNDER_REVIEW``) y, cuando la salida surte
+    efecto, su acuse pasa a ``CONFIRMED`` (``_actualizar_acuse_de_baja``): desde entonces la
+    repetición responde 200, el estado de una actualización confirmada.
+    """
+    if tipo == TIPOS_OPERACION['baja'] and operacion.status == 'CONFIRMED':
+        return 200
+    return ESTADO_HTTP[tipo]
 
 
 #: Las escrituras de afiliación son en línea: no tienen dispositivo hasta API-006/API-028, así
@@ -334,7 +349,8 @@ def _con_operacion(*, actor, operation_id, tipo, rancho_id, contenido, base_vers
     mismo contenido: devuelve el resultado durable sin ejecutar de nuevo, también un rechazo o
     conflicto conocido, que se guarda en la misma transacción que la operación (el cambio se
     revierte a un punto de guardado). Contenido distinto: 409 IDEMPOTENCY_CONFLICT. La
-    autorización se revisa antes de llegar aquí en cada envío, también en una repetición.
+    autorización se revisa antes de llegar aquí en cada envío, también en una repetición, y
+    ``accion`` la repite con los bloqueos tomados (``_reautorizar``).
     """
     huella = fingerprint_payload({'kind': tipo, 'ranch_id': str(rancho_id), **contenido})
     error = None
@@ -354,7 +370,10 @@ def _con_operacion(*, actor, operation_id, tipo, rancho_id, contenido, base_vers
                 raise ConflictoIdempotencia('La operación ya fue recibida con otro contenido.')
             if operacion.status in ESTADOS_ACUSE_APLICADO and operacion.resource_id:
                 solicitud = Solicitud.objects.select_related('afiliacion').get(pk=operacion.resource_id)
-                return Resultado(ESTADO_HTTP[tipo], solicitud, solicitud.afiliacion, operacion, repetida=True)
+                return Resultado(
+                    _estado_http_registrado(tipo, operacion), solicitud, solicitud.afiliacion, operacion,
+                    repetida=True,
+                )
             if operacion.safe_error:
                 guardado = _error_guardado(operacion)
                 guardado.operacion = operacion
@@ -441,6 +460,19 @@ def _bloquear(rancho_id):
     return afiliaciones, solicitudes
 
 
+def _reautorizar(autorizar):
+    """Repite la autorización de la ruta dentro de la transacción, con los bloqueos ya tomados.
+
+    ADR-004: «Las comprobaciones de una transición sensible se repiten al guardar dentro de la
+    operación transaccional». ``autorizar`` es la misma decisión de ``policy`` que la vista ya
+    tomó antes de entrar; si ahora deniega (el vínculo o el permiso se retiró entretanto), su
+    excepción revierte toda la transacción, también la ``Operacion``: una denegación no deja
+    acuse ni cambio.
+    """
+    if autorizar is not None:
+        autorizar()
+
+
 def _cancelar_por_sistema(solicitud, afiliacion, regla, ahora):
     """Cierra expresamente una petición de alta pendiente (y su afiliación PENDING)."""
     ambito = ambito_asociacion(solicitud.association_id)
@@ -480,7 +512,7 @@ def materializar_vencimientos_del_rancho(rancho_id, ahora=None):
         vencer_si_corresponde(afiliacion_id, ahora)
 
 
-def solicitar_afiliacion(*, actor, rancho, asociacion_id, secciones, terms_version, operation_id):
+def solicitar_afiliacion(*, actor, rancho, asociacion_id, secciones, terms_version, operation_id, autorizar=None):
     """POST R/affiliations/ (dueño ya autorizado). 201 con la Solicitud PENDING."""
     vigente = getattr(settings, 'AFFILIATION_TERMS_VERSION', '')
     if not vigente:
@@ -490,10 +522,11 @@ def solicitar_afiliacion(*, actor, rancho, asociacion_id, secciones, terms_versi
     materializar_vencimientos_del_rancho(rancho.pk)
 
     def accion(operacion):
+        afiliaciones, _ = _bloquear(rancho.pk)
+        _reautorizar(autorizar)
         # Rechazo de negocio con acuse durable, igual que «asociación inexistente».
         if terms_version != vigente:
             raise Validacion('Las condiciones aceptadas no son las vigentes.', [('terms_version', 'INVALID_VALUE')])
-        afiliaciones, _ = _bloquear(rancho.pk)
         asociacion = Association.objects.filter(pk=asociacion_id).first()
         if asociacion is None:
             raise Validacion('La asociación no existe.', [('association_id', 'INVALID_VALUE')])
@@ -540,7 +573,8 @@ def solicitar_afiliacion(*, actor, rancho, asociacion_id, secciones, terms_versi
 # --- Resolución del alta ------------------------------------------------------------------
 
 
-def resolver_solicitud(*, actor, asociacion, solicitud_id, decision, motivo, base_version, operation_id):
+def resolver_solicitud(*, actor, asociacion, solicitud_id, decision, motivo, base_version, operation_id,
+                       autorizar=None):
     """POST S/affiliation-requests/{id}/resolve/ (revisor ya autorizado e independiente)."""
     motivo = validar_motivo(motivo)
     previa = Solicitud.objects.get(pk=solicitud_id)
@@ -548,6 +582,7 @@ def resolver_solicitud(*, actor, asociacion, solicitud_id, decision, motivo, bas
 
     def accion(operacion):
         afiliaciones, pendientes = _bloquear(previa.ranch_id)
+        _reautorizar(autorizar)
         solicitud = Solicitud.objects.select_for_update().get(pk=solicitud_id)
         if solicitud.kind != 'AFFILIATION':
             raise ConflictoEstado('La solicitud no es un alta de afiliación; una baja se confirma por su ruta.')
@@ -599,13 +634,14 @@ def resolver_solicitud(*, actor, asociacion, solicitud_id, decision, motivo, bas
 # --- Baja ---------------------------------------------------------------------------------
 
 
-def solicitar_baja(*, actor, rancho, afiliacion_id, motivo, base_version, operation_id):
+def solicitar_baja(*, actor, rancho, afiliacion_id, motivo, base_version, operation_id, autorizar=None):
     """POST R/affiliations/{id}/withdraw/ (dueño ya autorizado). 202 con la solicitud de baja."""
     motivo = validar_motivo(motivo)
     vencer_si_corresponde(afiliacion_id)
 
     def accion(operacion):
         afiliaciones, _ = _bloquear(rancho.pk)
+        _reautorizar(autorizar)
         afiliacion = afiliaciones[afiliacion_id]
         if afiliacion.status != 'ACTIVE':
             raise ConflictoEstado('Solo una afiliación activa admite solicitar la baja.')
@@ -641,7 +677,7 @@ def solicitar_baja(*, actor, rancho, afiliacion_id, motivo, base_version, operat
     )
 
 
-def confirmar_baja(*, actor, asociacion, solicitud_id, motivo, base_version, operation_id):
+def confirmar_baja(*, actor, asociacion, solicitud_id, motivo, base_version, operation_id, autorizar=None):
     """POST S/affiliation-requests/{id}/confirm-withdrawal/ (revisor ya autorizado e independiente)."""
     motivo = validar_motivo(motivo)
     previa = Solicitud.objects.get(pk=solicitud_id)
@@ -653,6 +689,7 @@ def confirmar_baja(*, actor, asociacion, solicitud_id, motivo, base_version, ope
 
     def accion(operacion):
         afiliaciones, _ = _bloquear(previa.ranch_id)
+        _reautorizar(autorizar)
         solicitud = Solicitud.objects.select_for_update().get(pk=solicitud_id)
         afiliacion = afiliaciones[solicitud.afiliacion_id]
         if solicitud.status != 'PENDING' or afiliacion.status != 'WITHDRAWAL_PENDING':
@@ -674,6 +711,33 @@ def confirmar_baja(*, actor, asociacion, solicitud_id, motivo, base_version, ope
 
 
 # --- Término, vencimiento y expediente congelado ------------------------------------------
+
+
+CAMPOS_ACUSE = ('status', 'resource_version')
+
+
+def _actualizar_acuse_de_baja(solicitud_baja, *, ambito, actor, regla, motivo, operacion):
+    """Pasa a ``CONFIRMED`` el acuse de la entrega que pidió la baja, en la transacción en curso.
+
+    ADR-005 «Acuse y estados»: la baja se recibió con 202 y acuse ``UNDER_REVIEW`` porque la
+    salida aún no surtía efecto. «La resolución autorizada confirma cambio y actualización del
+    acuse en una transacción» y, si el resultado cambia, «se conserva el historial»: el cambio
+    del acuse queda en la bitácora con sus versiones, lo aplique una persona (confirmación) o
+    el sistema (vencimiento del plazo). Se bloquea después del rancho y sus trámites
+    (``_bloquear``); una repetición de la baja que tenga bloqueado su acuse no pide después
+    ningún otro bloqueo, así que no hay espera circular.
+    """
+    acuses = Operacion.objects.select_for_update().filter(
+        kind=TIPOS_OPERACION['baja'], resource_id=solicitud_baja.pk, status='UNDER_REVIEW',
+    ).order_by('id')
+    for acuse in acuses:
+        antes, version_antes = _foto(acuse, CAMPOS_ACUSE), acuse.version
+        acuse.status = 'CONFIRMED'
+        acuse.resource_version = solicitud_baja.version
+        _guardar(acuse, list(CAMPOS_ACUSE), actor)
+        _auditar_cambio(ambito=ambito, registro=acuse, accion='UPDATE', antes=antes, version_antes=version_antes,
+                        campos=CAMPOS_ACUSE, actor=actor, regla=regla, motivo=motivo, operacion=operacion,
+                        resolucion=solicitud_baja)
 
 
 def _terminar(afiliacion, solicitud_baja, *, ended_at, actor, regla, motivo, operacion):
@@ -702,6 +766,8 @@ def _terminar(afiliacion, solicitud_baja, *, ended_at, actor, regla, motivo, ope
     _auditar_cambio(ambito=ambito, registro=solicitud_baja, accion='RESOLVE', antes=antes_s, version_antes=version_s,
                     campos=CAMPOS_SOLICITUD, actor=actor, regla=regla, motivo=motivo, operacion=operacion,
                     resolucion=solicitud_baja)
+    _actualizar_acuse_de_baja(solicitud_baja, ambito=ambito, actor=actor, regla=regla, motivo=motivo,
+                              operacion=operacion)
     # Trámites pendientes entre el rancho y esta asociación: se cierran expresamente (REGLAS 2.4).
     abiertas = Solicitud.objects.filter(
         ranch_id=afiliacion.ranch_id, association_id=afiliacion.association_id, status='PENDING',
@@ -709,6 +775,7 @@ def _terminar(afiliacion, solicitud_baja, *, ended_at, actor, regla, motivo, ope
     for pendiente in abiertas:
         _cancelar_por_sistema(pendiente, pendiente.afiliacion, REGLA_CIERRE_SALIDA, ended_at)
     archivo = ArchivoAfiliacion.objects.create(
+        id=identidad_del_archivo(afiliacion.pk),
         afiliacion=afiliacion, ranch_id=afiliacion.ranch_id, association_id=afiliacion.association_id,
         snapshot_at=ended_at, sections=list(afiliacion.shared_sections),
         content=construir_instantanea(afiliacion, ended_at), **_metadatos(actor, regla or ''),
@@ -741,6 +808,40 @@ def vencer_si_corresponde(afiliacion_id, ahora=None):
         _terminar(afiliacion, solicitud, ended_at=afiliacion.withdrawal_due_at, actor=None,
                   regla=REGLA_VENCIMIENTO, motivo='', operacion=None)
         return True
+
+
+def identidad_del_archivo(afiliacion_id):
+    """Identidad del expediente congelado de una afiliación: un UUID derivado de la suya.
+
+    Hay un solo expediente por afiliación. Derivar su identidad permite que la consulta de un
+    término vencido y aún no registrado (``consultar_expediente``) muestre la misma identidad
+    que tendrá el registro definitivo. Tiene forma de UUID versión 4 y es opaca para el cliente.
+    """
+    resumen = hashlib.sha256(b'oviapp:archivo-afiliacion:' + uuid.UUID(str(afiliacion_id)).bytes).digest()
+    return uuid.UUID(bytes=resumen[:16], version=4)
+
+
+def consultar_expediente(afiliacion, serializar, ahora=None):
+    """Expediente congelado de ``afiliacion`` ya serializado, o None si no le corresponde uno.
+
+    ADR-008: «GET consulta y no cambia negocio». Si la baja venció y la tarea del servidor
+    todavía no registró el término, el expediente se arma con el mismo procedimiento del
+    término (``vencer_si_corresponde``) dentro de una transacción que **siempre se revierte**:
+    la respuesta es idéntica a la que dará el registro definitivo (mismo corte, mismo contenido,
+    misma identidad), pero la consulta no deja afiliación terminada, archivo ni bitácora. El
+    término lo registran la tarea ``vencer_bajas_afiliacion`` y las acciones POST.
+    """
+    ahora = _ahora(ahora)
+    archivos = ArchivoAfiliacion.objects.select_related('afiliacion', 'afiliacion__requested_by')
+    if not vencida(afiliacion, ahora):
+        archivo = archivos.filter(afiliacion_id=afiliacion.pk).first()
+        return None if archivo is None else serializar(archivo)
+    with transaction.atomic():
+        vencer_si_corresponde(afiliacion.pk, ahora)
+        archivo = archivos.filter(afiliacion_id=afiliacion.pk).first()
+        datos = None if archivo is None else serializar(archivo)
+        transaction.set_rollback(True)
+    return datos
 
 
 def vencer_bajas_pendientes(ahora=None, al_empezar=None):
