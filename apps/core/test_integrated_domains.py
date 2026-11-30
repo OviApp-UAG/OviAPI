@@ -221,7 +221,7 @@ class IntegratedDatabaseTests(TestCase):
         replay = self.post(f'{self.root}/births/', data)
         self.assertEqual(first, replay)
         self.assertEqual(BirthReservation.objects.get(pk=reservation['id']).status, 'CONSUMED')
-        child = first['crias'][0]['animal_id']
+        child = first['client_refs'][0]['animal_id']
         self.assertEqual(Parentage.objects.get(animal_id=child, role='MOTHER').parent_id, self.animal.pk)
 
     def test_failed_birth_returns_reservation_to_active(self):

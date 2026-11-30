@@ -10,8 +10,9 @@ from apps.core.responses import request_id_for
 class BirthsView(DomainAPIView):
     def post(self, request, ranch_id):
         values = self.input(BirthInput)
-        body, status = submit(request.user, ranch_id, values, session_device(request), request_id_for(request))
-        return Response(body, status=status)
+        body, status, receipt = submit(request.user, ranch_id, values, session_device(request), request_id_for(request))
+        # ADR-005: el resultado durable viaja con su acuse; el renderizador agrega `request_id`.
+        return Response({'success': True, 'data': body, 'meta': {'receipt': receipt}}, status=status)
 
 
 class ReservationView(DomainAPIView):

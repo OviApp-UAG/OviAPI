@@ -226,18 +226,26 @@ def _raise_integrity_error(exc):
     logger.exception("Error de integridad no clasificado en API-002", exc_info=exc)
     raise PersistenceError("No fue posible confirmar la operación.") from exc
 
-def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None, reservation_id=None):
-    """Confirma parto, crías, estancias, folios y mediciones como una sola unidad."""
+def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None, reservation_id=None,
+                        fingerprint=None):
+    """Confirma parto, crías, estancias, folios y mediciones como una sola unidad.
+
+    ``fingerprint`` es la huella del contenido que envió el cliente, cuando quien llama ya la
+    calculó (API-021). Sin ella se usa la huella de ``payload``; ese ``payload`` puede traer
+    datos que resolvió el servidor (responsable, custodio), que cambian sin que cambie la
+    captura, así que una ruta del producto debe pasar la suya.
+    """
     payload = _normalized_birth_payload(payload)
     _validate_birth_payload(payload)
-    complete_intent = {
-        "payload": payload,
-        "mother_id": str(mother.pk),
-        "ranch_id": str(ranch.pk),
-    }
-    if reservation_id is not None:
-        complete_intent['reservation_id'] = str(reservation_id)
-    fingerprint = fingerprint_payload(complete_intent)
+    if fingerprint is None:
+        complete_intent = {
+            "payload": payload,
+            "mother_id": str(mother.pk),
+            "ranch_id": str(ranch.pk),
+        }
+        if reservation_id is not None:
+            complete_intent['reservation_id'] = str(reservation_id)
+        fingerprint = fingerprint_payload(complete_intent)
 
     with transaction.atomic():
         operation, created = Operacion.objects.get_or_create(
