@@ -1,10 +1,145 @@
-from django.test import SimpleTestCase
-from django.urls import resolve
+from datetime import timedelta
+from uuid import uuid4
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.test import override_settings
+from django.test import RequestFactory
+from django.utils import timezone
+from rest_framework.test import APITestCase
+
+from apps.accounts.access_policy import PermissionCode, Scope, ScopeKind, evaluate_access
+from apps.accounts.models import SesionDispositivo
+from apps.accounts.services import ACCESS_TTL, SESSION_TTL, _issue_session_tokens
+from apps.accounts.session_adapters import acting_session_for_sensitive_policy
+from apps.auditing.models import Auditoria
+from apps.core.models import Ranch, Vinculo
+from .models import AutorizacionOffline, Operacion
 
 
-class SynchronizationRoutesTests(SimpleTestCase):
-    def test_issue_028_routes_are_registered(self):
-        self.assertEqual(resolve("/api/v1/sync/authorization/").url_name, "sync-authorization")
-        self.assertEqual(resolve("/api/v1/sync/operations/").url_name, "sync-operations")
-        self.assertEqual(resolve("/api/v1/sync/operations/00000000-0000-4000-8000-000000000001/").url_name,
-                         "sync-operation-receipt")
+@override_settings(ALLOWED_HOSTS=["testserver"])
+class OfflineSyncApiTests(APITestCase):
+    def setUp(self):
+        self.now = timezone.now()
+        User = get_user_model()
+        self.user = User.objects.create_user(username="offline-a", password="x",
+            phone="+523312340001", phone_verified=True)
+        self.other = User.objects.create_user(username="offline-b", password="x",
+            phone="+523312340002", phone_verified=True)
+        self.ranch = Ranch.objects.create(name="A", country="México", state="Jalisco",
+            municipality="QA", locality="A", descriptive_location="QA",
+            official_owner=self.other, created_by=self.other, created_by_type="USER", updated_by=self.other)
+        self.link = Vinculo.objects.create(user=self.user, scope_type="RANCH", ranch=self.ranch,
+            profile="WORKER", permissions=[PermissionCode.RANCH_READ.value, PermissionCode.ISOLATION_CAPTURE.value],
+            profile_version="1.0", status="ACTIVE", valid_from=self.now-timedelta(days=1), access_revision=3,
+            principal=False)
+        self.session, self.token = self.make_session(self.user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.token}")
+
+    def make_session(self, user, expires=None):
+        now = timezone.now()
+        session = SesionDispositivo.objects.create(user=user, device_id=uuid4(), client_type="MOBILE",
+            started_at=now, absolute_expires_at=now+SESSION_TTL, last_user_activity_at=now)
+        if expires is not None:
+            # Session.save makes its absolute lifetime immutable, as required.
+            SesionDispositivo.objects.filter(pk=session.pk).update(absolute_expires_at=expires)
+            session.refresh_from_db()
+        access, _, _ = _issue_session_tokens(session, now)
+        return session, access
+
+    def issue_authorization(self):
+        request = RequestFactory().get("/", HTTP_AUTHORIZATION=f"Bearer {self.token}")
+        acting = acting_session_for_sensitive_policy(request, user=self.user, session=self.session)
+        decision = evaluate_access(self.user, Scope(ScopeKind.RANCH, self.ranch.pk),
+            PermissionCode.ISOLATION_CAPTURE, session=acting)
+        self.assertTrue(decision.allowed, decision.reason)
+        try:
+            [evaluate_access(self.user, Scope(ScopeKind.RANCH, self.ranch.pk), p, session=acting)
+             for p in PermissionCode]
+        except Exception as exc:
+            self.fail(f"effective-permission scan raised {type(exc).__name__}: {exc}")
+        response = self.client.post("/api/v1/sync/authorization/", {"ranch_ids": [str(self.ranch.pk)]}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        return AutorizacionOffline.objects.get(pk=response.data["data"]["id"])
+
+    def payload(self, auth, **overrides):
+        instant = timezone.now()
+        payload = {"operation_id": str(uuid4()), "authorization_id": str(auth.pk), "ranch_id": str(self.ranch.pk),
+            "kind": "ISOLATION_CREATE", "base_version": None, "fecha_efectiva": instant.date().isoformat(),
+            "capture_context": {"declared_at": instant.isoformat(), "server_reference_at": instant.isoformat(),
+                "monotonic_elapsed_ms": 0, "boot_context_id": str(uuid4()), "time_confidence": "CONTRASTABLE"},
+            "payload": {"fecha_efectiva": instant.date().isoformat(), "motivo": "test"}}
+        payload.update(overrides)
+        return payload
+
+    def test_authorization_is_capped_at_seven_days_and_session_expiry(self):
+        auth = self.issue_authorization()
+        self.assertLessEqual(auth.expires_at, auth.issued_at + timedelta(days=7))
+        short_session, short_token = self.make_session(self.user, timezone.now()+timedelta(days=2))
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {short_token}")
+        response = self.client.post("/api/v1/sync/authorization/", {"ranch_ids": [str(self.ranch.pk)]}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        capped = AutorizacionOffline.objects.get(pk=response.data["data"]["id"])
+        self.assertEqual(capped.expires_at, short_session.absolute_expires_at)
+
+    def test_authorization_expiration_does_not_change_when_new_session_is_issued(self):
+        auth = self.issue_authorization()
+        original = auth.expires_at
+        self.make_session(self.user)
+        auth.refresh_from_db()
+        self.assertEqual(auth.expires_at, original)
+
+    def test_invalid_or_foreign_session_is_not_authorized(self):
+        _, token = self.make_session(self.other)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.assertNotEqual(self.client.post("/api/v1/sync/authorization/", {"ranch_ids": [str(self.ranch.pk)]}, format="json").status_code, 201)
+
+    def test_operation_receipt_is_durable_idempotent_audited_and_private(self):
+        auth = self.issue_authorization()
+        data = self.payload(auth)
+        response = self.client.post("/api/v1/sync/operations/", data, format="json")
+        self.assertEqual(response.status_code, 202, response.data)
+        self.assertEqual(response.data["data"]["status"], "UNDER_REVIEW")
+        operation_id = data["operation_id"]
+        self.assertEqual(Operacion.objects.filter(author=self.user, operation_id=operation_id).count(), 1)
+        self.assertEqual(Auditoria.objects.filter(actor=self.user, resource_id=Operacion.objects.get(operation_id=operation_id).pk).count(), 1)
+        retry = self.client.post("/api/v1/sync/operations/", data, format="json")
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.data["data"], response.data["data"])
+        self.assertEqual(Auditoria.objects.filter(actor=self.user, resource_id=Operacion.objects.get(operation_id=operation_id).pk).count(), 1)
+        receipt = self.client.get(f"/api/v1/sync/operations/{operation_id}/")
+        self.assertEqual(receipt.status_code, 200)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.make_session(self.other)[1]}")
+        self.assertEqual(self.client.get(f"/api/v1/sync/operations/{operation_id}/").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/v1/sync/operations/{uuid4()}/").status_code, 404)
+
+    def test_changed_payload_conflicts_without_changing_saved_receipt(self):
+        auth = self.issue_authorization()
+        data = self.payload(auth)
+        first = self.client.post("/api/v1/sync/operations/", data, format="json")
+        altered = {**data, "payload": {"motivo": "different"}}
+        conflict = self.client.post("/api/v1/sync/operations/", altered, format="json")
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(Operacion.objects.filter(author=self.user, operation_id=data["operation_id"]).count(), 1)
+
+    def test_clock_discrepancy_requires_review_and_post_cutoff_is_rejected(self):
+        auth = self.issue_authorization()
+        data = self.payload(auth)
+        data["capture_context"]["declared_at"] = (timezone.now()+timedelta(minutes=8)).isoformat()
+        response = self.client.post("/api/v1/sync/operations/", data, format="json")
+        self.assertEqual(response.status_code, 202)
+        auth.expires_at = timezone.now()-timedelta(minutes=1)
+        auth.save(update_fields=["expires_at"])
+        late = self.payload(auth)
+        late["capture_context"]["server_reference_at"] = (auth.expires_at+timedelta(minutes=3)).isoformat()
+        late["capture_context"]["declared_at"] = late["capture_context"]["server_reference_at"]
+        self.assertEqual(self.client.post("/api/v1/sync/operations/", late, format="json").status_code, 403)
+
+    def test_audit_failure_rolls_back_operation_record(self):
+        auth = self.issue_authorization()
+        data = self.payload(auth)
+        with patch("apps.synchronization.views.registrar_auditoria", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                self.client.post("/api/v1/sync/operations/", data, format="json")
+        self.assertFalse(Operacion.objects.filter(author=self.user, operation_id=data["operation_id"]).exists())

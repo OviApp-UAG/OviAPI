@@ -15,6 +15,7 @@ from apps.accounts.access_policy import PermissionCode, Scope, ScopeKind, evalua
 from .models import AutorizacionOffline, Operacion
 from .services import fingerprint_payload
 from apps.accounts.access_policy import OfflineCaptureContext
+from apps.accounts.sensitive_action_policy import ActingSessionState
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 
 KIND_PERMISSION = {
@@ -51,7 +52,7 @@ class AuthorizationView(APIView):
 
     def post(self, request):
         session = request.auth
-        if (request.acting_session is None or request.acting_session.state.value != "ACTIVE"
+        if (request.acting_session is None or request.acting_session.state is not ActingSessionState.ACTIVE
                 or session.user_id != request.user.pk or session.status != "ACTIVE"
                 or session.absolute_expires_at <= timezone.now()):
             raise PermissionDenied()
