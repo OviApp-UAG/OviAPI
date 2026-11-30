@@ -155,3 +155,5 @@ class RegistroOrigen(models.Model):
 
     class Meta:
         indexes = [models.Index(fields=["origin_hash", "created_at"], name="registro_origin_created_idx")]
+
+from .credentials import ProfessionalAccreditation

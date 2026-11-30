@@ -144,11 +144,13 @@ class InvitationListView(RanchAPIView):
 
 class RanchInvitationsView(InvitationListView):
     def get(self, request, ranch_id):
-        ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_INVITE_CO_OWNER, owner=True)
-        return self.invitation_page(RanchOwnerInvitation.objects.filter(ranch_id=ranch_id))
+        profiles = [profile for profile, permission in ranches.INVITE_PERMISSIONS.items()
+                    if ranches.allowed(request.user, ranch_id, permission).allowed]
+        if not profiles:
+            ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_INVITE_CO_OWNER, owner=True)
+        return self.invitation_page(RanchOwnerInvitation.objects.filter(ranch_id=ranch_id, profile__in=profiles))
 
     def post(self, request, ranch_id):
-        ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_INVITE_CO_OWNER, owner=True)
         return Response(ranches.invite_owner(
             request.user, ranch_id, self.input(inputs.OwnerInvitationCreate), request_id_for(request),
         ), status=201)
@@ -159,13 +161,22 @@ class OwnInvitationsView(InvitationListView):
         return self.invitation_page(ranches.inbox(request.user))
 
 
+class PermissionProfilesView(RanchAPIView):
+    def get(self, request):
+        if request.query_params:
+            raise ValidationError({'query': 'Esta consulta no admite filtros.'})
+        public = {**ranches.PROFILE_PUBLIC, 'EVALUATOR_TECH': 'EVALUATOR'}
+        return Response([{'code': public.get(code, code), 'version': version,
+                          'permissions': sorted(permission.value for permission in profile.max_permissions),
+                          'requires_professional_accreditation': profile.requires_professional_accreditation}
+                         for version, profiles in ranches.PROFILE_CATALOG.items() for code, profile in profiles.items()])
+
+
 class InvitationActionView(RanchAPIView):
     action = None
     serializer = inputs.VersionedOperation
 
     def post(self, request, invitation_id, ranch_id=None):
-        if ranch_id is not None:
-            ranches.require_ranch_access(request.user, ranch_id, PermissionCode.VINCULO_INVITE_CO_OWNER, owner=True)
         return Response(ranches.change_invitation(
             request.user, invitation_id, self.action, self.input(self.serializer),
             request_id_for(request), ranch_id=ranch_id,

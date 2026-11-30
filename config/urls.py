@@ -22,9 +22,14 @@ from apps.core.urls import legacy_urlpatterns
 from apps.core.urls import urlpatterns as core_v1_urlpatterns
 
 from apps.ranches.urls import urlpatterns as ranches_v1_urlpatterns
+from apps.animals.urls import urlpatterns as animals_v1_urlpatterns
+from apps.reproduction.urls import urlpatterns as reproduction_v1_urlpatterns
+from apps.health.urls import urlpatterns as health_v1_urlpatterns
+from apps.nutrition.urls import urlpatterns as nutrition_v1_urlpatterns
 
 # Un solo espacio de nombres por versión: NamespaceVersioning lo usa como request.version.
-v1_urlpatterns = [*core_v1_urlpatterns, *accounts_v1_urlpatterns, *ranches_v1_urlpatterns]
+v1_urlpatterns = [*core_v1_urlpatterns, *accounts_v1_urlpatterns, *ranches_v1_urlpatterns,
+                 *animals_v1_urlpatterns, *reproduction_v1_urlpatterns, *health_v1_urlpatterns, *nutrition_v1_urlpatterns]
 
 urlpatterns = [
     path('admin/', admin.site.urls),

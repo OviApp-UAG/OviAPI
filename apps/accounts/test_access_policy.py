@@ -16,6 +16,7 @@ from .sensitive_action_policy import (
     EvidenceOrigin,
     Factor,
     Freshness,
+    PolicyDecision,
     ReinforcedEvidence,
     Scope,
     ScopeKind,
@@ -994,7 +995,7 @@ class AccessPolicyIntegrationTests(TestCase):
         self.assertEqual(context.evidence_for(identity), evidence)
         from .sensitive_action_policy import evaluate_sensitive_operation
         decision = evaluate_sensitive_operation(operation, context=context)
-        self.assertEqual(decision, __import__("apps.accounts.sensitive_action_policy", fromlist=["PolicyDecision"]).PolicyDecision.INTERNAL_CHECK_PASSED)
+        self.assertEqual(decision, PolicyDecision.INTERNAL_CHECK_PASSED)
 
         worker_link = self.ranch_link(self.worker, self.ranch_a, permissions=[PermissionCode.FINANCE_AUTHORIZE])
         worker_identity = ActingIdentity(self.worker.public_id, uuid4())

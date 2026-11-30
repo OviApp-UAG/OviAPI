@@ -131,7 +131,9 @@ def _validate_birth_payload(payload):
         payload["effective_time"] = datetime.combine(effective_date, parsed_time)
 
     offspring = payload.get("offspring")
-    if not isinstance(offspring, list) or not 1 <= len(offspring) <= 10:
+    if not isinstance(offspring, list) or not 1 <= len(offspring) <= 1000 or (
+        len(offspring) > 10 and (not payload.get('extra_count_confirmed') or not payload.get('reason'))
+    ):
         raise ValidationError("La cantidad de crías debe estar entre 1 y 10.", [{"field": "offspring", "code": "OUT_OF_RANGE", "message": "Cantidad fuera del rango permitido."}])
 
     seen_refs = set()
@@ -224,7 +226,7 @@ def _raise_integrity_error(exc):
     logger.exception("Error de integridad no clasificado en API-002", exc_info=exc)
     raise PersistenceError("No fue posible confirmar la operación.") from exc
 
-def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None):
+def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None, reservation_id=None):
     """Confirma parto, crías, estancias, folios y mediciones como una sola unidad."""
     payload = _normalized_birth_payload(payload)
     _validate_birth_payload(payload)
@@ -233,6 +235,8 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
         "mother_id": str(mother.pk),
         "ranch_id": str(ranch.pk),
     }
+    if reservation_id is not None:
+        complete_intent['reservation_id'] = str(reservation_id)
     fingerprint = fingerprint_payload(complete_intent)
 
     with transaction.atomic():
@@ -263,6 +267,8 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             if existing.resource_id is not None:
                 return existing.resource_id, existing.resource_version, existing
 
+        from apps.accounts.services import _advisory_lock
+        _advisory_lock('parentage-graph', 'global')
         mother = Animal.objects.select_for_update().select_related().get(pk=mother.pk)
 
         effective_date = payload.get("effective_date")
@@ -289,6 +295,10 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
         existing.refresh_from_db()
         if existing.resource_id is not None:
             return existing.resource_id, existing.resource_version, existing
+
+        if reservation_id is not None:
+            from .reservations import consume_for_birth
+            consume_for_birth(author, ranch.pk, mother.pk, reservation_id, device_id)
 
         if payload.get("mother_id") not in (None, str(mother.pk)):
             raise ValidationError("La madre no coincide con la operación.", [{"field": "mother_id", "code": "INVALID_VALUE", "message": "Selecciona la madre indicada."}])
@@ -407,6 +417,18 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                     created_by_rule="create_birth_atomic",
                     updated_by=author,
                 )
+
+                # La filiación materna es el mismo hecho registrado por el parto,
+                # no una segunda captura independiente ni un animal duplicado.
+                from apps.animals.domain_models import Parentage
+                Parentage.objects.create(
+                    animal=animal, ranch=ranch, role='MOTHER', kind='INTERNAL',
+                    parent=mother, certainty='DECLARED', created_by=author,
+                    created_by_type='USER', updated_by=author,
+                )
+                if child.get('father'):
+                    from apps.animals.parentage import store_parentage
+                    store_parentage(author, ranch, animal, 'FATHER', child['father'], initial=True)
 
                 if child.get("birth_condition") == "LIVE" and child.get("birth_weight") is None:
                     weight_missing = next(
