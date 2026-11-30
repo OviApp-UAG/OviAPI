@@ -165,8 +165,7 @@ class PermissionProfilesView(RanchAPIView):
     def get(self, request):
         if request.query_params:
             raise ValidationError({'query': 'Esta consulta no admite filtros.'})
-        public = {**ranches.PROFILE_PUBLIC, 'EVALUATOR_TECH': 'EVALUATOR'}
-        return Response([{'code': public.get(code, code), 'version': version,
+        return Response([{'code': ranches.PROFILE_PUBLIC.get(code, code), 'version': version,
                           'permissions': sorted(permission.value for permission in profile.max_permissions),
                           'requires_professional_accreditation': profile.requires_professional_accreditation}
                          for version, profiles in ranches.PROFILE_CATALOG.items() for code, profile in profiles.items()])

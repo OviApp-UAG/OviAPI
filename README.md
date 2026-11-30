@@ -893,6 +893,71 @@ ya existe en API-011 conserva su operación/idempotencia y auditoría propias; l
 política general no duplica ese endpoint. Las pruebas específicas están en
 `apps/accounts/test_access_policy.py` y usan PostgreSQL.
 
+### API-014 · Listado institucional de miembros (issue #21)
+
+`GET /api/v1/associations/{association_id}/members/` lista vínculos de la
+asociación solicitada. Admite `profile`, `status` y la paginación común
+(`page`, `page_size`, `ordering`). Reutiliza los modelos `Association` y
+`Vinculo`, la sesión JWT de API-006 y los permisos versionados de API-009.
+Requiere un vínculo vigente de administrador con permiso de lectura de
+miembros. Los perfiles se publican con los códigos del catálogo existente y
+la respuesta incluye el UUID público de la cuenta, sin contactos ni
+credenciales. El ámbito se aplica antes de contar y paginar.
+
+Las pruebas de integración en `apps/associations/test_members.py` usan sesiones
+centrales persistentes y JWT. Cubren autorización, cuentas y vínculos inactivos,
+aislamiento entre asociaciones, filtros, paginación, listado vacío y
+minimización de datos. También ejercitan la aceptación de API-012 para verificar
+que la incorporación institucional del veterinario no sustituye la invitación
+del dueño ni la acreditación vigente.
+
+**Correcciones de la revisión técnica**
+
+- **P2, consistencia de autorización.** El listado bloquea solo el vínculo activo
+  del actor en la asociación, la misma fila que bloquean las mutaciones de API-009.
+  Tras adquirir el bloqueo, evalúa perfil, estado, vigencia y permiso con una
+  referencia temporal común. Materializa la página antes de liberar la fila.
+  Si la revocación confirma primero, el listado se deniega. Si el listado bloquea
+  primero, la revocación puede confirmar después de materializar la página.
+  La prueba determinista usa dos conexiones, la revocación real de API-009 y
+  `pg_blocking_pids()` para comprobar la espera antes de verificar el `404`.
+  El bloqueo del vínculo no serializa cambios independientes de cuenta,
+  sesión o asociación.
+- **P2, vigencia.** Los vínculos revocados, vencidos o futuros devuelven
+  `permissions: []` y conservan estado, fechas y concesiones persistidas.
+- **P2, JSON inválido.** El listado y el evaluador de API-009 comparten la
+  normalización defensiva. Las estructuras inválidas no conceden permisos y
+  la proyección no reescribe las concesiones guardadas.
+- **P3, cobertura de filtros.** Las pruebas verifican perfil y estado por
+  separado y combinados, con páginas, conteos y aislamiento entre asociaciones.
+- **P3, privacidad del error.** Las pruebas comparan los cuerpos de los `404`
+  salvo `request_id`, incluso con un filtro inválido sobre un ámbito ajeno.
+
+**Validación reportada en PostgreSQL sobre una rama aislada de Neon**
+
+| Etapa | Pruebas aprobadas | Duración |
+|---|---:|---:|
+| Histórica, API-014 antes de las correcciones | 13 | 20.423 s |
+| Histórica, regresiones de ranchos y API-009 | 39 | 151.745 s |
+| Posterior, `apps.associations.test_members` | 16 | 43.067 s |
+| Posterior, `apps.ranches.test_api` y `apps.accounts.test_access_policy` | 39 | 152.445 s |
+| Posterior, suite completa de Django | 583 | 1919.881 s |
+
+La validación histórica suma 52 pruebas. La posterior suma 55 pruebas
+específicas y de regresión. La suite completa se ejecutó con
+`python manage.py test --verbosity 2 --noinput` y terminó en `OK`, con
+0 fallidas y 0 omitidas. Django eliminó la base temporal `test_neondb`.
+
+La entrega es parcial y el issue #21 permanece abierto. Aporta cobertura
+parcial de aislamiento de RF-03, RNF-02 y A-03 y verifica una garantía
+existente de RF-04 vinculada a A-02. Siguen pendientes las invitaciones
+institucionales, las asignaciones, las revocaciones por HTTP y los acuses
+institucionales. El expediente compartido, la baja y las resoluciones requieren
+API-013 y los flujos responsables para completar
+la cobertura de RF-03, RF-19, A-02 y A-15. Aún deben aprobarse el modelo de
+asignaciones, la invitación institucional sobre API-012, el acuse de asociación
+y cualquier cambio de facultades del catálogo.
+
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.
