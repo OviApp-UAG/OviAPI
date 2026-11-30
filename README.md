@@ -1041,8 +1041,31 @@ La validación histórica suma 52 pruebas. La posterior suma 55 pruebas
 específicas y de regresión. La suite completa se ejecutó con
 `python manage.py test --verbosity 2 --noinput` y terminó en `OK`, con
 0 fallidas y 0 omitidas. Django eliminó la base temporal `test_neondb`.
-Las 583 pruebas corresponden a la base `1546ba4`.
-La validación sobre `b365419` queda pendiente.
+Las 583 pruebas son evidencia histórica de la base `1546ba4`.
+
+**Validación posterior a la integración de testing**
+
+El commit `c4bb2e8db89f5ec92518fa352a66881ce90b8f82` integra la base
+`b365419`, incluido el PR #74 de API-010. En PostgreSQL aislado de Neon se
+ejecutaron y aprobaron 254 pruebas en 1462.257 s, con 0 fallos, 0 errores y
+0 omisiones. La limpieza de `test_neondb` terminó sin errores reportados.
+El comando de esa ejecución no está confirmado, por lo que el resultado se
+registra sin atribuirlo a módulos específicos.
+
+La suite completa de Django sobre `b365419` aprobó 615 pruebas en
+1996.533 s, con 0 fallos, 0 errores y 0 omisiones. La limpieza de
+`test_neondb` terminó sin errores reportados. La configuración de la
+ejecución fue `CONTACT_VERIFICATION_REQUIRED=true`,
+`OVIAPI_RUN_POSTGRES_VERSION_TESTS=1` y `PYTHON_DOTENV_DISABLED=1`.
+
+Una interrupción de conectividad con Neon invalidó como evidencia concluyente
+la corrida anterior de 221 pruebas con 56 errores. Se recuperó la conexión y
+se identificó la base temporal residual antes de repetir la validación.
+Los resultados de las distintas ejecuciones se registran por separado.
+
+**P2 residual de API-009.** El escritor de concesiones de permisos aún calcula
+los permisos del delegador por separado. Queda pendiente que reutilice la
+normalización defensiva y que se verifique su comportamiento con JSON inválido.
 
 La entrega es parcial y el issue #21 permanece abierto. Aporta cobertura
 parcial de aislamiento de RF-03, RNF-02 y A-03 y verifica una garantía
