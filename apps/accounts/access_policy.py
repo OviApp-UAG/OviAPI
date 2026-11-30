@@ -280,6 +280,18 @@ def _decision(allowed, status, code, reason, effective=frozenset(), revision=Non
     return AccessDecision(allowed, status, code, reason, frozenset(effective), revision, review)
 
 
+def _offline_time_interval(offline_capture: OfflineCaptureContext):
+    uncertainty = max(offline_capture.clock_uncertainty or timedelta(0), timedelta(0))
+    estimates = [
+        timestamp
+        for timestamp in (offline_capture.estimated_server_time, offline_capture.captured_at)
+        if timestamp is not None
+    ]
+    if not estimates:
+        return None
+    return min(estimates) - uncertainty, max(estimates) + uncertainty
+
+
 def evaluate_access(
     actor,
     scope: Scope,
@@ -297,6 +309,11 @@ def evaluate_access(
     now=None,
 ):
     now = _now(now)
+    offline_interval = (
+        _offline_time_interval(offline_capture)
+        if isinstance(offline_capture, OfflineCaptureContext)
+        else None
+    )
     actor_ids = {actor.id}
     if getattr(actor, "public_id", None) is not None:
         actor_ids.add(actor.public_id)
@@ -340,12 +357,17 @@ def evaluate_access(
         direct_vinculos = Vinculo.objects.filter(user=actor, scope_type="RANCH", ranch_id=scope.id)
         vinculo = None
         for candidate in direct_vinculos:
-            if offline_capture is not None:
-                captured = offline_capture.captured_at
-                if captured is not None and captured >= candidate.valid_from and (
-                    candidate.valid_until is None or captured <= candidate.valid_until
+            if offline_interval is not None:
+                interval_start, interval_end = offline_interval
+                starts_after_valid_from = (
+                    candidate.valid_from is None or interval_end >= candidate.valid_from
+                )
+                overlaps_validity_window = (
+                    candidate.valid_until is None
+                    or interval_start <= candidate.valid_until
                     or candidate.status == "REVOKED"
-                ):
+                )
+                if starts_after_valid_from and overlaps_validity_window:
                     vinculo = candidate
                     break
             elif _vinculo_is_active(candidate, now):
@@ -557,26 +579,33 @@ def evaluate_access(
     if isinstance(offline_capture, OfflineCaptureContext):
         valid_from = getattr(vinculo, "valid_from", None)
         valid_until = getattr(vinculo, "valid_until", None)
-        captured = offline_capture.captured_at
-        uncertainty = offline_capture.clock_uncertainty or timedelta(0)
+        uncertainty = max(offline_capture.clock_uncertainty or timedelta(0), timedelta(0))
 
-        if valid_until is not None and captured is not None and captured > valid_until:
-            return _decision(False, 403, "PERMISSION_DENIED", "offline_revocation_elapsed", effective, vinculo.access_revision)
-        if valid_from is not None and captured is not None and captured < valid_from:
-            return _decision(False, 403, "PERMISSION_DENIED", "offline_before_valid_from", effective, vinculo.access_revision)
+        if offline_interval is None:
+            lower = upper = None
+        else:
+            lower, upper = offline_interval
 
-        review = uncertainty > timedelta(minutes=5)
-        if valid_until is not None and captured is not None:
-            lower = captured - uncertainty
-            upper = captured + uncertainty
-            crosses = lower < valid_until < upper
-            review = crosses or review
-            if captured <= valid_until:
-                reason = "offline_requires_review" if review else "offline_delivery_allowed"
-                return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
-        elif valid_until is None:
+        review = uncertainty > timedelta(minutes=5) or offline_interval is None
+        if valid_from is not None and upper is not None:
+            if upper < valid_from:
+                return _decision(False, 403, "PERMISSION_DENIED", "offline_before_valid_from", effective, vinculo.access_revision)
+            if lower <= valid_from <= upper:
+                review = True
+
+        if valid_until is not None and lower is not None:
+            # Classify the entire server-referenced uncertainty interval before
+            # deciding whether an offline capture is before or after revocation.
+            if lower <= valid_until <= upper:
+                review = True
+                return _decision(True, 200, None, "offline_requires_review", effective, offline_capture.access_revision, review)
+            if lower > valid_until:
+                return _decision(False, 403, "PERMISSION_DENIED", "offline_revocation_elapsed", effective, vinculo.access_revision)
             reason = "offline_requires_review" if review else "offline_delivery_allowed"
             return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
+
+        reason = "offline_requires_review" if review else "offline_delivery_allowed"
+        return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
 
     return _decision(True, 200, None, "allowed", effective, vinculo.access_revision)
 
@@ -725,7 +754,7 @@ def _grant_vinculo_permissions_atomic(
     if management_permission is None or management_permission not in effective_delegator_permissions:
         _raise_denied(403, "PERMISSION_DENIED")
 
-    if not requested <= profile.max_permissions:
+    if not requested <= effective_delegator_permissions:
         _raise_denied(403, "PERMISSION_DENIED")
 
     before_version = getattr(target_vinculo, "version", 1)

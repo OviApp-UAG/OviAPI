@@ -526,10 +526,11 @@ rechazo es un `RESOLVE` con su motivo (A-13).
 - `CORRECT` es la corrección de un hecho confirmado; `UPDATE`, la edición
   ordinaria de un dato mutable, no exige motivo, aunque un servicio puede pedirlo
   con `exigir_motivo=True`.
-- **Cambio de permisos.** El servicio futuro de `PATCH R/members/{id}/permissions/`
-  debe registrar `CHANGE_PERMISSIONS` (no `UPDATE`) con el motivo recibido, en el
-  mismo bloque atómico que el cambio del `Vinculo` y su `access_revision`; así la
-  base exige el motivo. La concesión inicial es `GRANT` y el retiro, `REVOKE`.
+- **Cambio de permisos.** `apps.accounts.access_policy.grant_vinculo_permissions`
+  registra `CHANGE_PERMISSIONS` (no `UPDATE`) con motivo, versión y
+  `access_revision` en el mismo bloque atómico. La concesión inicial queda como
+  `GRANT`; la revocación como `REVOKE`. El endpoint público de permisos aún no está
+  implementado.
 - En una captura factual ordinaria (`CREATE`, `BIRTH_CREATED`, `PAYMENT`…) no se
   inventa un motivo: va vacío salvo que la persona haya escrito uno. Una regla de
   sistema se identifica por `system_rule` y no recibe texto inventado.
@@ -793,6 +794,22 @@ El modelo `accounts.User` se configura desde la primera migración para permitir
 
 El flujo de alta de ranchos independientes y administración de codueños se
 describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-codueños).
+
+### API-009: perfiles versionados y permisos por ámbito
+
+La política de dominio vive en `apps/accounts/access_policy.py` y reutiliza los
+modelos registrados con la etiqueta histórica `core` desde `apps.core.models`.
+`evaluate_access` aplica denegación por defecto y la intersección del perfil
+versionado, las concesiones del vínculo y su vigencia; también comprueba ámbito,
+afiliación, acreditación y el corte/estado de una captura offline. Las mutaciones
+`grant_vinculo_permissions` y `revoke_vinculo` vuelven a validar al actor y sus
+vínculos bajo bloqueo ordenado, aumentan `version`/`access_revision` y escriben
+la auditoría en la misma transacción.
+
+No se agregan rutas HTTP en API-009. El flujo HTTP de revocación del codueño que
+ya existe en API-011 conserva su operación/idempotencia y auditoría propias; la
+política general no duplica ese endpoint. Las pruebas específicas están en
+`apps/accounts/test_access_policy.py` y usan PostgreSQL.
 
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 
