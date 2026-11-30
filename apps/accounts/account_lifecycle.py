@@ -1,4 +1,4 @@
-"""Internal account lifecycle operations. The HTTP adapters are pending."""
+"""Transactional ranch-link revocation; global account workflows are separate."""
 
 from dataclasses import dataclass
 from typing import Protocol
@@ -16,7 +16,7 @@ from apps.auditing.services import (
     recurso_de,
     registrar_auditoria,
 )
-from apps.core.exceptions import StateConflict
+from apps.core.exceptions import StateConflict, VersionConflict
 from apps.ranches.models import Ranch, Vinculo
 
 from .models import User
@@ -72,12 +72,17 @@ def _current_ranch_links(ranch_id, at):
 def revoke_ranch_link(
     *, ranch_id: UUID, link_id: UUID, reason: str,
     authorization: RanchRevocationAuthorization,
+    base_version: int | None = None, record_operation=None, request_id=None,
 ) -> Vinculo:
     """Revoke one ranch link and record its cutoff and audit in one transaction.
 
     Ownership, support suspension and privacy operations require their own
     workflow. All future writers affecting ranch ownership must coordinate on
     the same ranch row before changing the set of valid owners.
+
+    The HTTP adapter supplies base_version and a server-owned record_operation
+    callback so the confirmed receipt is available to this same audit event.
+    No callback or audit failure may commit the membership change on its own.
     """
     session = authorization.acting_session()
     if (
@@ -121,6 +126,8 @@ def revoke_ranch_link(
     target = next((link for link in locked_links if link.pk == link_id), None)
     if target is None:
         raise NotFound()
+    if base_version is not None and target.version != base_version:
+        raise VersionConflict()
     try:
         reason = normalizar_motivo(reason, requerido=True)
     except MotivoInvalido as exc:
@@ -160,11 +167,14 @@ def revoke_ranch_link(
         "status", "valid_until", "revocation_reason", "access_revision", "version",
         "updated_by", "updated_at",
     ])
+    operation = record_operation(target) if record_operation is not None else None
     registrar_auditoria(
         ambito=ambito_rancho(ranch),
         recurso=recurso_de(target),
         accion="REVOKE",
         actor=actor,
+        operacion=operation,
+        request_id=request_id,
         motivo=target.revocation_reason,
         version_antes=previous_version,
         version_despues=target.version,

@@ -16,6 +16,7 @@ from rest_framework_simplejwt.state import token_backend
 from rest_framework_simplejwt.tokens import AccessToken
 
 from .models import SesionDispositivo, TokenRenovacion, User
+from .contact_policy import needs_contact_verification
 
 
 AUTHENTICATION_ERROR = "Se requieren credenciales válidas."
@@ -96,8 +97,7 @@ class OviJWTAuthentication(BaseAuthentication):
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
 
         if (
-            not user.phone_verified
-            and not user.email_verified
+            needs_contact_verification(user)
             and not _allowed_before_contact_verification(request)
         ):
             raise PermissionDenied()
@@ -172,7 +172,7 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
 
         if resolved_cookie is not None:
             user, session, _ = resolved_cookie
-            if not user.phone_verified and not user.email_verified:
+            if needs_contact_verification(user):
                 raise PermissionDenied()
             return user, session
         raise AuthenticationFailed(AUTHENTICATION_ERROR)
@@ -271,7 +271,7 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
 
         if now() >= session.absolute_expires_at:
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
-        if not user.phone_verified and not user.email_verified:
+        if needs_contact_verification(user):
             raise PermissionDenied()
         return user, session
 

@@ -709,6 +709,7 @@ class ConductorTests(SimpleTestCase):
         from apps.accounts.settings_checks import check_privacy_notice_version
 
         de_desarrollo = {
+            'CONTACT_VERIFICATION_REQUIRED': 'false',
             'PRIVACY_NOTICE_VERSION': 'dev-provisional-0', 'VERIFICATION_DELIVERY_BACKEND': 'apps.accounts.delivery.EntregaConsola',
             'TRUSTED_PROXY_COUNT': '0', 'REGISTRATION_RATE_LIMIT_PER_HOUR': '99', 'DJANGO_DEBUG': 'true',
             'DB_NAME': 'oviapp', 'OVIAPI_OTRA': 'x', 'PYTHON_DOTENV_DISABLED': '0', 'OTRA_VARIABLE': 'se hereda',
@@ -725,6 +726,7 @@ class ConductorTests(SimpleTestCase):
             self.assertEqual(entorno[clave], valor, clave)
         self.assertEqual(entorno['PYTHON_DOTENV_DISABLED'], '1')
         self.assertEqual(entorno['PRIVACY_NOTICE_VERSION'], D.AVISO_ENSAYO)
+        self.assertEqual(entorno['CONTACT_VERIFICATION_REQUIRED'], 'true')
         self.assertEqual(check_privacy_notice_version(entorno['PRIVACY_NOTICE_VERSION'], False), D.AVISO_ENSAYO)
         self.assertEqual(entorno['VERIFICATION_DELIVERY_BACKEND'], ENTREGA_ENSAYO)
         self.assertEqual(entorno['TRUSTED_PROXY_COUNT'], '1')
