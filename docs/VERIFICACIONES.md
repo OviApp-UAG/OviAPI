@@ -120,6 +120,86 @@ La verificación reproducible es `python tools/verificar.py --concurrencia hilos
 con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
 queda acreditado por una ejecución con hilos en Windows.
 
+## API-020 · Evidencias privadas y archivos pendientes
+
+[OviAPI #25](https://github.com/OviApp-UAG/OviAPI/issues/25) implementa las rutas `files/` de
+DOC-002 §1.6.12 conforme a ADR-006: carga `multipart` de JPEG, PNG y WebP reales de hasta
+5,000,000 bytes, consulta y enlace temporal de S3 de máximo 300 segundos. El detalle está en
+el README, «API-020: evidencias privadas y archivos pendientes».
+
+```bash
+python manage.py makemigrations --check --dry-run
+python manage.py test apps.storage --noinput
+```
+
+`apps/storage/test_evidencias.py` corre contra PostgreSQL con las vistas reales y sesiones
+JWT. El almacén es `AlmacenMemoria`, que imita la escritura condicional y las versiones de S3
+y permite provocar fallos; `AlmacenS3` se comprueba contra el modelo de servicio de botocore.
+**Ninguna prueba toca un bucket real.**
+
+| Comprobación | Casos | Esperado |
+|---|---|---|
+| Foto de parto fallida y después agregada | A-12, RF-06, REGLAS 3.5, RNF-07 | Con el almacén caído: 503 con `Retry-After`, archivo `UPLOADING`, las dos crías siguen `EVIDENCE_PENDING` con la misma versión y no hay acuse. Al reintentar la misma petición: 201, las mismas dos crías `COMPLETE`, un vínculo con el parto, ningún parto ni animal nuevo. Repetirla otra vez devuelve lo mismo sin otra escritura |
+| Compra pendiente de evidencia | A-12, RF-05, REGLAS 5.1 | Ficha `PROVISIONAL` con faltante `evidence_ids`; al subir la foto, faltante `RESOLVED`, ficha `COMPLETE`, versión +1, misma ficha y estancia |
+| No se fuerza `COMPLETE` | DOC-003 §1.7.13 | Con otro faltante pendiente la ficha sigue `PROVISIONAL`; una foto `ANIMAL` no completa una cría pendiente de la evidencia del parto |
+| Bytes guardados y respuesta perdida; fallo de la base al confirmar | ADR-006, RNF-07 | Archivo `UPLOADING` con su objeto; el reintento adopta el objeto sin reescribirlo: 1 escritura, 1 vínculo |
+| Objeto previo que no es de esta carga | ADR-006 | 503; el objeto no se adopta ni se sobrescribe y el archivo sigue `UPLOADING` |
+| Ocho envíos simultáneos de la misma carga | ADR-005, ADR-006, RNF-07 | Ocho 201 idénticos; 1 archivo, 1 objeto, 1 vínculo, 1 acuse, 2 eventos `LINK_EVIDENCE` de ficha |
+| Tres fotos distintas del mismo parto a la vez | RNF-07 | Tres 201; cada cría queda con 3 evidencias y su versión sube exactamente 3 |
+| Límite exacto | ADR-006 | 5,000,000 bytes: 201. 5,000,001: 413 sin archivo ni acuse. Petición muy grande: 413 por `Content-Length` |
+| Tipo falso | ADR-006, REGLAS 6.2 | GIF, PDF, SVG, HTML, ejecutable y texto enviados como `foto.jpg`/`image/jpeg`: 415, archivo `REJECTED`, acuse rechazado; repetir da 415; el mismo `file_id` con otros bytes da 409 |
+| Contenido ilegible, huella incorrecta y dimensiones excesivas | ADR-006 | 400 `VALIDATION_ERROR` en `file` o en `sha256`; nada se escribe en el almacén; la ficha sigue pendiente. El acuse rechazado conserva código, mensaje e incidencias |
+| Fallo técnico al procesar | ADR-005, ADR-006 | Falta de memoria o error al reescribir: 500 sin archivo ni acuse; la misma identidad se acepta después |
+| Ubicación eliminada | ADR-006, REGLAS 6.2 | El JPEG de entrada trae GPS, marca y orientación EXIF; el objeto guardado no tiene EXIF ni la marca, conserva los píxeles ya orientados y su huella difiere de la de entrada. Igual con textos de PNG y EXIF de WebP |
+| Identidad repetida | ADR-005, ADR-006 | Mismo `file_id` y contenido con otra operación: mismo archivo, sin otro vínculo. Otros bytes, otro registro, otro propósito u otra operación reutilizada: 409 `IDEMPOTENCY_CONFLICT` |
+| Otro rancho | RNF-02, A-03 | Consulta, enlace y carga sobre un archivo o registro ajeno devuelven el mismo 404 que uno inexistente, sin dejar filas ni emitir enlaces; un `file_id` ajeno no se puede reutilizar |
+| Traslado y anulación de la estancia | RNF-02, ADR-006 | Tras el traslado, el origen conserva la consulta y el destino recibe 404 de la evidencia cargada en el origen; la evidencia nueva solo se adjunta en el destino; con la estancia de origen anulada, el origen recibe 404 |
+| Permiso del registro y su retiro | RNF-02, ADR-006 | Con `birth.read` se consulta y se obtiene enlace pero no se adjunta (403); sin `birth.read`, 403; con el vínculo revocado, 404 y ningún enlace nuevo. Una carga en curso solo la ve su autor |
+| Enlace temporal | REGLAS 6.2, ADR-006 | `url`, `expires_at`, `file_id`, `version`; vigencia de 300 s; `Cache-Control: no-store`; firmado con la versión confirmada del objeto; no cambia la versión del archivo |
+| Respuestas sin ubicación | Issue #25, DOC-003 §1.7 | Ni la carga ni la consulta ni la auditoría contienen la clave del objeto o la versión de S3 |
+| Restricciones y disparador | DOC-003 §1.7.13 | SQL directo no puede cambiar la clave, la huella de entrada, el propósito ni la identidad; ni reescribir o borrar un archivo `AVAILABLE`; un vínculo sin destino o con dos se rechaza |
+| `AlmacenS3` | ADR-006 | `put_object` con `IfNoneMatch='*'`, `ChecksumSHA256`, metadato de entrada y `CacheControl: private`; 412 y 409 condicionales no sobrescriben; `head_object` con `ChecksumMode`; URL SigV4 con `versionId` y `X-Amz-Expires` de 300 aunque se pidan 900 |
+| Configuración | ADR-006 | `EVIDENCE_URL_TTL_SECONDS` fuera de 1–300 y el almacén de pruebas impiden arrancar; sin almacén, 503 y ficha pendiente |
+
+### Cómo se sabe que estas pruebas detectan fallos
+
+El 2026-11-30, sobre `9ec722f`, se quitó un control a la vez en el árbol de trabajo (cada
+archivo se restauró enseguida) y se corrió `manage.py test apps.storage`. Los 30 casos
+terminaron con código 1:
+
+| Control quitado | Pruebas que fallan |
+|---|---|
+| Comprobación del objeto previo (entrada, huella y versión) | Bucket sin versionado; objeto previo de otra entrada (2 fallas) |
+| Permiso de consulta del registro asociado | Otro rancho; permiso y su retiro; traslado (3) |
+| Permiso de adjuntar sobre el rancho del parto | Otro rancho; permiso y su retiro (2) |
+| Carga sin vínculo visible solo para su autor | Carga en curso (1) |
+| Reescritura sin metadatos (se guarda lo recibido) | Ubicación eliminada; metadatos de PNG y WebP; fallo técnico (5) |
+| Orientación aplicada a los píxeles | Ubicación eliminada (1) |
+| Tablas de cuantización del JPEG original | JPEG ya comprimido no se infla (3 subpruebas) |
+| Fallo técnico separado del rechazo de contenido | Fallo técnico no durable (2) |
+| Firma de tipo admitido | Tipo falso; rechazos (7) |
+| Límite explícito de píxeles | Dimensiones excesivas, por la ruta y en el módulo (1 falla y 2 errores) |
+| Registro todavía en el rancho del archivo | Traslado y anulación de la estancia (1) |
+| Acuse propio de otra operación sobre una carga rechazada | Tipo falso (6 errores) |
+| Región obligatoria para firmar | Configuración de S3 (1) |
+| Límite de 5,000,000 bytes | Límite exacto (1 error) |
+| Rechazo de campos repetidos | Petición estricta (1) |
+| Comparación de la huella declarada | Huella incorrecta (1 error) |
+| Identidad de la carga (mismo `file_id`, otro contenido) | Tipo falso, tramo de corrección con el mismo `file_id` (1) |
+| Huella de la operación (misma `operation_id`, otro contenido) | Identidad repetida (1 error) |
+| Completitud calculada (se fuerza `COMPLETE`) | Otros faltantes (1) |
+| Evidencia de parto exigida para la cría pendiente | Foto de ficha no sustituye la del parto (1) |
+| Registro vigente (parto anulado) | Parto anulado; repetición tras anular (1 falla y 1 error) |
+| Enlace solo para archivo disponible y vinculado | Tipo falso; carga en curso (7) |
+| `Cache-Control: no-store` del enlace | Enlace temporal (1 error) |
+| Tope de 300 s al firmar | URL firmada de `AlmacenS3` (1) |
+| Versión del objeto en el enlace | URL firmada de `AlmacenS3` (3 errores) |
+| Escritura condicional `If-None-Match` | `put_object` contra el modelo de botocore (1 error) |
+| Tope de 300 s en la configuración | Vigencia de enlaces (1) |
+| Almacén de pruebas rechazado por configuración | Configuración (1) |
+| Disparador de inmutabilidad (quitado de la migración) | Clave e identidad; archivo disponible (11) |
+| Estado `AVAILABLE` exigido en `evidence_ids` | Alta con archivo en carga (1) |
+
 ## Ensayo de concurrencia
 
 ```powershell
@@ -305,6 +385,12 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Mantenimiento excepcional y disociación de la auditoría (REGLAS 7.1) | No hay vía para saltarse los disparadores; requerirá un procedimiento propio con su rastro |
 | Roles de base de datos separados (migración y ejecución) | El rol de ejecución no debe ser superusuario, ni dueño de `core_auditoria` ni de sus funciones, ni tener `TRUNCATE` sobre tablas que la referencien o que ella referencie. Tarea de OPS; el ensayo lo informa |
 | Hecho y auditoría en bloques atómicos distintos | `set_rollback` solo alcanza el bloque en curso: si alguien aísla la auditoría en un `atomic()` interno y captura el error, el hecho se confirma sin rastro. Regla de uso fijada con una prueba, no garantía técnica |
+| Carga, consulta y descarga contra un bucket S3 real (API-020) | No hay bucket ni credenciales. La escritura condicional, la huella de `head_object`, el versionado y la descarga con el enlace se comprobaron contra un almacén en memoria y contra el modelo de servicio de botocore, no contra AWS |
+| RNF-05: envío de foto de 5 MB en ≤40 s | Requiere el bucket real y la conexión especificada; corresponde a OPS-010 |
+| Vencimiento real de un enlace a los 300 s y enlace ya emitido tras retirar el permiso (API-020) | Requiere el bucket real; aquí se comprueba el parámetro firmado y que no se emiten enlaces nuevos |
+| Limpieza de objetos huérfanos tras 24 horas (ADR-006) | No se implementó el proceso de mantenimiento |
+| Foto pendiente por `sync/operations/` y canal restringido (A-12 sin conexión) | No existe esa ruta ni el «acuse propio» de `POST files/` |
+| Lista de pendientes, recordatorio y escalación de la evidencia faltante (REGLAS 3.5) | No existen esas rutas ni las notificaciones |
 
 ## Defectos encontrados en otros componentes
 
@@ -370,3 +456,4 @@ Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin co
 - La imagen Docker se construyó y se revisó a mano una vez; la prueba automática de `.dockerignore` interpreta sus reglas, no construye la imagen.
 - No mide capacidad: memoria, CPU y latencias bajo carga corresponden a OPS-010.
 - API-055: la inmutabilidad se comprobó con la cuenta de base de datos de desarrollo y de CI, que es dueña de las tablas; con ella `TRUNCATE` y desactivar disparadores siguen siendo posibles. El rastro de permisos, resoluciones y anulaciones se probó con los modelos y el servicio, no por rutas del producto, que no existen.
+- API-020: las evidencias se probaron con `AlmacenMemoria` y con el modelo de servicio de botocore; **nunca contra un bucket**. Los envíos simultáneos se probaron con hilos y conexiones reales de PostgreSQL en `TransactionTestCase`, no bajo Gunicorn ni dentro de `tools/ensayo_concurrencia.py`. La migración `core.0013` se aplicó y se revirtió sobre una base vacía (pasos 4 y 4b); su paso de datos no se probó con filas previas porque ningún servicio anterior las creaba.
