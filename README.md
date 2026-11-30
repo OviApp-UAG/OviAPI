@@ -915,10 +915,77 @@ afiliación, acreditación y el corte/estado de una captura offline. Las mutacio
 vínculos bajo bloqueo ordenado, aumentan `version`/`access_revision` y escriben
 la auditoría en la misma transacción.
 
-No se agregan rutas HTTP en API-009. El flujo HTTP de revocación del codueño que
-ya existe en API-011 conserva su operación/idempotencia y auditoría propias; la
-política general no duplica ese endpoint. Las pruebas específicas están en
+No se agregan rutas HTTP en API-009. API-010 conecta la ruta de revocación que
+ya existe en API-011 con sus sesiones y permisos efectivos, conservando la
+identidad de operación/idempotencia y una sola auditoría por acto. Las pruebas específicas están en
 `apps/accounts/test_access_policy.py` y usan PostgreSQL.
+
+### API-010 · Retiro de vínculos y estado de cuenta
+
+El servicio interno `apps.accounts.account_lifecycle.revoke_ranch_link` bloquea el
+rancho en PostgreSQL y revalida la membresía y el permiso del actor antes de
+retirar el vínculo. Solo el dueño oficial puede retirar a un codueño, con MFA y
+autenticación reciente según API-008. El dueño oficial, los demás vínculos y la
+autoría previa se conservan.
+
+El cambio y el evento `REVOKE` de API-055 se guardan en la misma transacción.
+El evento registra el ámbito del rancho, el vínculo, el actor, el motivo, las
+versiones y los cambios de estado, vigencia y revisión. Su instante efectivo
+coincide con el corte del vínculo. Si falla la auditoría, se revierte el cambio.
+
+El backend de Django comprueba el estado de cuenta al iniciar sesión y recuperar
+una sesión. Las sesiones Django emitidas con la ruta anterior del backend
+requieren iniciar sesión de nuevo. Los autenticadores JWT de API-006 conservan
+sus comprobaciones de cuenta y sesión.
+
+`RanchRevocationContext` liga la cuenta pública y la sesión real de API-006 con
+la política sensible de API-008 y los permisos de API-009. La ruta existente
+`POST /api/v1/ranches/{ranch_id}/members/{member_id}/revoke/` admite retirar un
+trabajador con `vinculo.manage_workers`, un veterinario con `vinculo.manage_vets`
+y un codueño con `vinculo.revoke_co_owner`. La política usa el perfil actual del
+miembro en la base; el cliente no envía ni acredita permisos o factores MFA.
+
+La entrada conserva `operation_id`, `base_version` y `motivo`. Un reintento
+idéntico devuelve el acuse original; contenido distinto con el mismo ID o una
+versión obsoleta produce 409. La revocación, el acuse y la auditoría referida a
+esa operación se confirman juntos; si falla alguno se revierten los tres.
+
+La reautenticación con contraseña no equivale a MFA. Como el prototipo todavía
+no emite evidencia TOTP real, retirar un codueño por HTTP responde 403 incluso
+para el dueño oficial con contraseña reciente; no se habilita una omisión. El
+retiro ordinario de trabajadores/veterinarios usa sus permisos específicos.
+El modo demo sin verificación de contactos no altera estas comprobaciones.
+
+Siguen pendientes los flujos de suspensión y cierre globales, continuidad del
+último dueño, privacidad y la recepción histórica/purga offline de A-22/A-23.
+
+Las pruebas de integración de API-010 están en
+`apps/accounts/test_account_lifecycle.py` y `apps/accounts/test_revocation_integration.py`.
+Requieren PostgreSQL y comprueban JWT reales, aislamiento, revocación de sesión,
+inactividad, control de versión, rollback y reintentos concurrentes entre conexiones.
+
+API-010 sigue siendo una implementación parcial. El issue #14 permanece abierto.
+
+**Validación local en PostgreSQL 18.7, en una rama aislada de Neon**
+
+- API-010: 10 pruebas aprobadas, 0 fallidas y 0 omitidas (42.598 s).
+  Pasaron las tres pruebas deterministas de concurrencia y la de rollback de
+  auditoría.
+- Suite completa de Django: 577 pruebas contabilizadas, 575 aprobadas,
+  0 fallidas y 2 omitidas (1823.991 s). Resultado `OK (skipped=2)`.
+  El resumen de la corrida no identifica las pruebas omitidas.
+- Versionado: `PostgreSQLVersionTests` se ejecutó por separado con
+  `OVIAPI_RUN_POSTGRES_VERSION_TESTS=1`. Pasaron
+  `test_no_effective_change_keeps_version` y
+  `test_only_one_concurrent_write_commits`, sin omisiones (10.833 s).
+- Migraciones: todas se aplicaron correctamente.
+  `manage.py makemigrations --check --dry-run` devolvió `No changes detected`.
+  `manage.py check` pasó.
+- Ensayo compartido en modo `hilos`: código de salida 0, 24 comprobaciones
+  aprobadas, 3 sin ejecutar en este modo, 17 pendientes y 1 informativa.
+  Pasaron las comprobaciones de partos, folios, idempotencia, auditoría,
+  rollback y conflictos de versión. La validación multiproceso con Gunicorn
+  `gthread` sigue pendiente de GitHub Actions.
 
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 

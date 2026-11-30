@@ -5,6 +5,7 @@ from datetime import timedelta
 from uuid import UUID
 
 import jwt
+from django.contrib.auth.backends import ModelBackend
 from django.db import transaction
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
@@ -273,3 +274,11 @@ class OviReauthenticationJWTAuthentication(OviJWTAuthentication):
         if needs_contact_verification(user):
             raise PermissionDenied()
         return user, session
+
+
+
+class AccountStatusBackend(ModelBackend):
+    """Check account status at login and when loading a Django session."""
+
+    def user_can_authenticate(self, user):
+        return user.allows_protected_access
