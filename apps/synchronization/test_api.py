@@ -300,12 +300,89 @@ class OfflineSyncApiTests(APITestCase):
         response = self.client.post("/api/v1/sync/operations/", data, format="json")
         self.assertEqual(response.status_code, 202, response.data)
         self.assertEqual(response.data["data"]["status"], "UNDER_REVIEW")
-        self.assertEqual(response.data["data"]["review_data"]["payload"], data["payload"])
+        self.assertTrue(response.data["data"]["restricted_channel"])
+        self.assertNotIn("review_data", response.data["data"])
 
         denied_auth.effective_permissions[str(self.ranch.pk)] = [PermissionCode.RANCH_READ.value]
         denied_auth.save(update_fields=["effective_permissions"])
         denied_data = self.payload(denied_auth)
         self.assertEqual(self.client.post("/api/v1/sync/operations/", denied_data, format="json").status_code, 403)
+
+    def test_restricted_delivery_before_revocation_is_durable_and_returns_only_purge_receipt(self):
+        auth = self.issue_authorization()
+        cutoff = auth.server_reference_at + timedelta(seconds=10)
+        auth.revoked_at = cutoff
+        auth.save(update_fields=["revoked_at"])
+        data = self.payload(auth)
+        estimated = auth.server_reference_at + timedelta(seconds=5)
+        data["capture_context"].update({"server_reference_at": auth.server_reference_at.isoformat(),
+            "monotonic_elapsed_ms": 5_000, "declared_at": estimated.isoformat()})
+
+        response = self.client.post("/api/v1/sync/operations/", data, format="json")
+
+        self.assertEqual(response.status_code, 202, response.data)
+        self.assertEqual(set(response.data["data"]), {
+            "operation_id", "status", "received_at", "purge_local_copy", "restricted_channel"})
+        self.assertEqual(response.data["data"]["status"], "UNDER_REVIEW")
+        self.assertTrue(response.data["data"]["purge_local_copy"])
+        self.assertTrue(response.data["data"]["restricted_channel"])
+        self.assertNotIn(str(self.ranch.pk), str(response.data))
+        self.assertNotIn("resource_id", response.data["data"])
+        stored = Operacion.objects.get(author=self.user, operation_id=data["operation_id"])
+        self.assertEqual(stored.status, "UNDER_REVIEW")
+        audit = Auditoria.objects.get(operation=stored, action="CREATE")
+        self.assertIn("restricted_channel", str(audit.changes))
+        self.assertIn("purge_local_copy_after_durable_receipt", str(audit.changes))
+        receipt = self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")
+        self.assertEqual(receipt.status_code, 200)
+        self.assertTrue(receipt.data["data"]["purge_local_copy"])
+        self.assertNotIn("review_data", receipt.data["data"])
+
+    def test_restricted_delivery_after_revocation_is_denied(self):
+        auth = self.issue_authorization()
+        auth.revoked_at = auth.server_reference_at + timedelta(seconds=5)
+        auth.save(update_fields=["revoked_at"])
+        data = self.payload(auth)
+        estimated = auth.server_reference_at + timedelta(seconds=10)
+        data["capture_context"].update({"server_reference_at": auth.server_reference_at.isoformat(),
+            "monotonic_elapsed_ms": 10_000, "declared_at": estimated.isoformat()})
+
+        response = self.client.post("/api/v1/sync/operations/", data, format="json")
+
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertFalse(Operacion.objects.filter(author=self.user, operation_id=data["operation_id"]).exists())
+
+    def test_restricted_delivery_with_uncertainty_crossing_revocation_is_quarantined(self):
+        auth = self.issue_authorization()
+        auth.revoked_at = auth.server_reference_at + timedelta(seconds=5)
+        auth.save(update_fields=["revoked_at"])
+        data = self.payload(auth)
+        estimated = auth.server_reference_at + timedelta(seconds=4)
+        declared = auth.server_reference_at + timedelta(seconds=7)
+        data["capture_context"].update({"server_reference_at": auth.server_reference_at.isoformat(),
+            "monotonic_elapsed_ms": 4_000, "declared_at": declared.isoformat()})
+
+        response = self.client.post("/api/v1/sync/operations/", data, format="json")
+
+        self.assertEqual(response.status_code, 202, response.data)
+        self.assertEqual(response.data["data"]["status"], "UNDER_REVIEW")
+        self.assertTrue(response.data["data"]["purge_local_copy"])
+        self.assertNotIn("review_data", response.data["data"])
+        self.assertNotIn("ranch_id", str(response.data))
+        self.assertEqual(Operacion.objects.get(operation_id=data["operation_id"]).status, "UNDER_REVIEW")
+
+    def test_global_security_suspension_requires_support_for_sync_delivery(self):
+        auth = self.issue_authorization()
+        data = self.payload(auth)
+        self.user.status = "SUSPENDED"
+        self.user.is_active = False
+        self.user.save(update_fields=["status", "is_active"])
+
+        response = self.client.post("/api/v1/sync/operations/", data, format="json")
+
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(response.data["error"]["code"], "GLOBAL_SUSPENSION_REQUIRES_SUPPORT")
+        self.assertFalse(Operacion.objects.filter(author=self.user, operation_id=data["operation_id"]).exists())
 
     def test_datetime_extremes_return_field_validation_error(self):
         auth = self.issue_authorization()

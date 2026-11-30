@@ -19,6 +19,7 @@ from apps.accounts.access_policy import OfflineCaptureContext
 from apps.accounts.sensitive_action_policy import ActingSessionState
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 from apps.core.pagination import StrictPageNumberPagination
+from apps.core.exceptions import GlobalSuspensionRequiresSupport
 
 KIND_PERMISSION = {
     "WEIGHT_CREATE": PermissionCode.MEASUREMENT_CAPTURE,
@@ -104,6 +105,42 @@ class Conflict(APIException):
     default_detail = "Esta operación ya fue recibida con otro contenido."
 
 
+def _restricted_access_context(user, auth, ranch_id):
+    """Return whether current ranch access is withdrawn and its server cutoff."""
+    from apps.core.models import Vinculo
+
+    links = list(Vinculo.objects.filter(user=user, ranch_id=ranch_id, scope_type="RANCH").order_by("-updated_at"))
+    link = links[0] if links else None
+    changed_revision = link is not None and link.access_revision != auth.access_revision
+    current_time = timezone.now()
+    link_inactive = link is None or link.status != "ACTIVE" or link.valid_from > current_time or (
+        link.valid_until is not None and link.valid_until <= current_time
+    )
+    restricted = auth.revoked_at is not None or link_inactive or changed_revision
+    cutoffs = [auth.expires_at]
+    if auth.revoked_at is not None:
+        cutoffs.append(auth.revoked_at)
+    if link is not None and (link_inactive or changed_revision):
+        cutoffs.append(link.valid_until or link.updated_at)
+    return restricted, min(cutoffs), link
+
+
+def _minimal_restricted_receipt(receipt):
+    receipt = receipt or {}
+    return {
+        "operation_id": receipt.get("operation_id"),
+        "status": receipt.get("status", "RECEIVED"),
+        "received_at": receipt.get("received_at"),
+        "purge_local_copy": True,
+        "restricted_channel": True,
+    }
+
+
+def _restricted_response(receipt, *, http_status=202):
+    minimal = _minimal_restricted_receipt(receipt)
+    return Response({"success": True, "data": minimal, "meta": {"receipt": minimal}}, status=http_status)
+
+
 class AuthorizationView(APIView):
     authentication_classes = (OviJWTAuthentication,)
     permission_classes = (IsAuthenticated,)
@@ -159,6 +196,10 @@ class OperationsView(APIView):
 
     def process_operation(self, request, data):
         now = timezone.now()
+        if getattr(request, "global_account_suspension", False) or (
+            request.user.status == "SUSPENDED" or not request.user.is_active
+        ):
+            raise GlobalSuspensionRequiresSupport()
         try:
             auth = AutorizacionOffline.objects.select_related("session").get(
                 pk=data["authorization_id"], user=request.user, session=request.auth,
@@ -169,20 +210,23 @@ class OperationsView(APIView):
         context = data["capture_context"]
         canonical = {key: value for key, value in data.items() if key not in ("request_id", "access_token", "refresh_token")}
         fingerprint = fingerprint_payload(canonical)
+        ranch_id = data["ranch_id"]
+        if str(ranch_id) not in auth.effective_permissions:
+            raise PermissionDenied()
+        kind = data["kind"]
+        permission = KIND_PERMISSION[kind]
+        snapshot_permissions = auth.effective_permissions.get(str(ranch_id), [])
+        if permission.value not in snapshot_permissions:
+            raise PermissionDenied("El permiso no estaba incluido en la autorización offline.")
+        restricted, restricted_cutoff, current_link = _restricted_access_context(request.user, auth, ranch_id)
         with transaction.atomic():
             existing = Operacion.objects.select_for_update().filter(author=request.user, operation_id=data["operation_id"]).first()
             if existing:
                 if existing.normalized_fingerprint != fingerprint:
                     raise Conflict()
+                if restricted:
+                    return _restricted_response(existing.response_data, http_status=200)
                 return Response({"success": True, "data": existing.response_data, "meta": {"receipt": existing.response_data}})
-            ranch_id = data["ranch_id"]
-            if str(ranch_id) not in auth.effective_permissions:
-                raise PermissionDenied()
-            kind = data["kind"]
-            permission = KIND_PERMISSION[kind]
-            snapshot_permissions = auth.effective_permissions.get(str(ranch_id), [])
-            if permission.value not in snapshot_permissions:
-                raise PermissionDenied("El permiso no estaba incluido en la autorización offline.")
             declared = context.get("declared_at")
             reference = auth.server_reference_at
             monotonic = context.get("monotonic_elapsed_ms")
@@ -202,10 +246,10 @@ class OperationsView(APIView):
                 raise serializers.ValidationError({
                     "declared_at": ["Fecha de captura fuera de rango válido."]
                 }) from None
-            cutoff = min(value for value in (auth.expires_at, auth.revoked_at) if value is not None)
+            cutoff = restricted_cutoff if restricted else auth.expires_at
             if lower_bound > cutoff:
-                raise PermissionDenied("La captura ocurrió después del corte de autorización.")
-            temporal_review = lower_bound <= cutoff <= upper_bound or now > auth.expires_at or auth.revoked_at is not None
+                raise PermissionDenied("PERMISSION_DENIED", code="PERMISSION_DENIED")
+            temporal_review = lower_bound <= cutoff <= upper_bound or now > auth.expires_at
             temporal_review = temporal_review or (discrepancy > timedelta(minutes=5)
                                or not boot_id or context.get("time_confidence") != "CONTRASTABLE"
                                or temporal_review)
@@ -214,16 +258,23 @@ class OperationsView(APIView):
                 ranch = Ranch.objects.get(pk=ranch_id)
             except Ranch.DoesNotExist:
                 raise PermissionDenied()
-            captured_context = OfflineCaptureContext(
-                captured_at=declared, estimated_server_time=estimated,
-                clock_uncertainty=discrepancy, access_revision=auth.access_revision)
-            access = evaluate_access(request.user, Scope(ScopeKind.RANCH, ranch_id), permission,
-                session=request.acting_session, offline_capture=captured_context, now=now)
-            if not access.allowed:
-                raise PermissionDenied("La captura no estaba autorizada en el instante declarado.")
-            temporal_review = temporal_review or access.requires_review
-            if access.access_revision != auth.access_revision:
-                temporal_review = True
+            if not restricted:
+                captured_context = OfflineCaptureContext(
+                    captured_at=declared, estimated_server_time=estimated,
+                    clock_uncertainty=discrepancy, access_revision=auth.access_revision)
+                access = evaluate_access(request.user, Scope(ScopeKind.RANCH, ranch_id), permission,
+                    session=request.acting_session, offline_capture=captured_context, now=now)
+                if not access.allowed:
+                    raise PermissionDenied("La captura no estaba autorizada en el instante declarado.")
+                temporal_review = temporal_review or access.requires_review
+                if access.access_revision != auth.access_revision:
+                    temporal_review = True
+            else:
+                access = None
+                # Access was removed after the offline grant. Do not re-open the
+                # ranch policy; the historical grant and server-referenced time
+                # are the only authority for this narrow delivery.
+                temporal_review = temporal_review or not boot_id or context.get("time_confidence") != "CONTRASTABLE"
             # No domain dispatcher is registered yet: never claim that a business
             # fact was applied when only its durable envelope was stored.
             validation_error = _validate_atomic_payload(kind, data["payload"])
@@ -243,17 +294,23 @@ class OperationsView(APIView):
             if evidence and not validation_error:
                 status_code = "EVIDENCE_PENDING"
                 review_data["missing_evidence"] = evidence
+            if restricted and not validation_error:
+                # Restricted delivery acknowledges quarantine only; evidence
+                # metadata and ranch-specific payload stay inaccessible.
+                status_code = "UNDER_REVIEW"
             review_reasons = []
             if discrepancy > timedelta(minutes=5):
                 review_reasons.append("clock_discrepancy")
             if not boot_id or context.get("time_confidence") != "CONTRASTABLE":
                 review_reasons.append("time_continuity_uncertain")
-            if access.requires_review:
+            if access is not None and access.requires_review:
                 review_reasons.append("access_cutoff_uncertain")
-            if access.access_revision != auth.access_revision:
+            if access is not None and access.access_revision != auth.access_revision:
                 review_reasons.append("access_revision_changed")
             if now > auth.expires_at or auth.revoked_at is not None:
                 review_reasons.append("authorization_cutoff")
+            if restricted:
+                review_reasons.extend(("restricted_channel", "purge_local_copy_after_durable_receipt"))
             if evidence:
                 review_reasons.append("evidence_pending")
             if validation_error:
@@ -294,8 +351,11 @@ class OperationsView(APIView):
                     raise Conflict()
                 return Response({"success": True, "data": existing.response_data,
                     "meta": {"receipt": existing.response_data}})
+        http_status = 400 if op.status == "REJECTED" else 202 if op.status in ("UNDER_REVIEW", "EVIDENCE_PENDING") else 201
+        if restricted:
+            return _restricted_response(op.response_data, http_status=http_status)
         return Response({"success": True, "data": op.response_data, "meta": {"receipt": op.response_data}},
-                        status=400 if op.status == "REJECTED" else 202 if op.status in ("UNDER_REVIEW", "EVIDENCE_PENDING") else 201)
+                        status=http_status)
 
 
 def _pending_evidence(data):
@@ -344,10 +404,15 @@ class OperationReceiptView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request, operation_id):
+        if getattr(request, "global_account_suspension", False) or request.user.status == "SUSPENDED" or not request.user.is_active:
+            raise GlobalSuspensionRequiresSupport()
         op = Operacion.objects.filter(author=request.user, operation_id=operation_id,
-            offline_authorization__isnull=False).first()
+            offline_authorization__isnull=False).select_related("offline_authorization").first()
         if op is None:
             raise Http404
+        restricted, _, _ = _restricted_access_context(request.user, op.offline_authorization, op.ranch_id)
+        if restricted:
+            return _restricted_response(op.response_data, http_status=200)
         return Response({"success": True, "data": op.response_data, "meta": {"receipt": op.response_data}})
 
 
@@ -356,6 +421,10 @@ class OperationsBatchView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def post(self, request):
+        if getattr(request, "global_account_suspension", False) or (
+            request.user.status == "SUSPENDED" or not request.user.is_active
+        ):
+            raise GlobalSuspensionRequiresSupport()
         incoming = OperationsBatchInput(data=request.data)
         incoming.is_valid(raise_exception=True)
         results = []
