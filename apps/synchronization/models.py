@@ -13,6 +13,7 @@ class AutorizacionOffline(BaseRegistro):
     device_id = models.UUIDField()
     scopes = models.JSONField(default=list)
     effective_permissions = models.JSONField(default=dict)
+    context_snapshot = models.JSONField(default=dict)
     access_revision = models.PositiveIntegerField(default=1)
     server_reference_at = models.DateTimeField()
     issued_at = models.DateTimeField()
@@ -47,8 +48,6 @@ class Operacion(BaseRegistro):
     resource_version = models.PositiveIntegerField(null=True, blank=True)
     safe_error = models.JSONField(null=True, blank=True)
     response_data = models.JSONField(null=True, blank=True)
-    # Evidence is delivered by the separate file flow (ADR-006); keep only its
-    # identifiers/metadata here so receiving a capture never depends on S3.
     pending_evidence = models.JSONField(default=list, blank=True)
     offline_authorization = models.ForeignKey(AutorizacionOffline, null=True, blank=True, on_delete=models.PROTECT, related_name="operations")
     declared_client_at = models.DateTimeField(null=True, blank=True)

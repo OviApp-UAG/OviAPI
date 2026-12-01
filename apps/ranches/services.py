@@ -83,7 +83,7 @@ def metadata(actor):
     return {'created_by': actor, 'created_by_type': 'USER', 'updated_by': actor}
 
 
-def operation_replay(actor, kind, values, target=None):
+def operation_replay(actor, kind, values, target=None, *, ranch_id=None):
     operation_id = values['operation_id']
     _advisory_lock('business-operation', f'{actor.pk}:{operation_id}')
     fingerprint = fingerprint_payload({
@@ -93,6 +93,12 @@ def operation_replay(actor, kind, values, target=None):
     previous = Operacion.objects.filter(author=actor, operation_id=operation_id).first()
     if previous is None:
         return fingerprint, None
+    if ranch_id is not None and str(previous.ranch_id) != str(ranch_id):
+        raise IdempotencyConflict()
+    from apps.synchronization.idempotency import pending_online_replay
+    pending = pending_online_replay(previous, kind, target, values)
+    if pending is not None:
+        return fingerprint, pending
     if previous.kind != kind or previous.normalized_fingerprint != fingerprint or previous.response_data is None:
         raise IdempotencyConflict()
     return fingerprint, previous.response_data
@@ -111,7 +117,7 @@ def confirm_operation(actor, ranch, kind, values, fingerprint, resource, body):
                 **metadata(actor), author=actor, ranch=ranch, kind=kind,
                 operation_id=values['operation_id'], normalized_fingerprint=fingerprint,
                 received_at=timezone.now(), status='CONFIRMED', base_version=values.get('base_version'),
-                resource_id=resource.pk, resource_version=resource.version, response_data=body,
+                resource_id=resource.pk, resource_version=getattr(resource, 'version', 1), response_data=body,
             )
     except IntegrityError as exc:
         if getattr(getattr(exc.__cause__, 'diag', None), 'constraint_name', None) != 'uniq_operation_author_operation_id':

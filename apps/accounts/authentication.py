@@ -87,6 +87,9 @@ class OviJWTAuthentication(BaseAuthentication):
         if user is None:
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
         globally_suspended = user.status == "SUSPENDED" or not user.is_active
+        if globally_suspended and restricted_sync_route:
+            from apps.core.exceptions import GlobalSuspensionRequiresSupport
+            raise GlobalSuspensionRequiresSupport()
         if globally_suspended and not (restricted_sync_route and user.status == "SUSPENDED"):
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
         session = SesionDispositivo.objects.select_related("user").filter(
