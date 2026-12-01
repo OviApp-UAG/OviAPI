@@ -4,9 +4,8 @@ Las pruebas usan la vista real `POST /api/v1/ranches/{id}/births/`, sesiones rea
 PostgreSQL; solo la última de `PartoAtomicoTests` llama directamente al servicio. Los datos son
 sintéticos.
 
-Sobre `meta.receipt` en los errores: hoy un rechazo no deja operación guardada ni acuse. Las
-aserciones que comprueban esa ausencia fijan el comportamiento actual, declarado como límite
-frente a ADR-005 en el README; no son un requisito.
+Los rechazos de negocio interpretables conservan operación y auditoría sin guardar medio
+parto. Los rechazos del serializer, autorización y fallos inesperados no consumen identidad.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -58,6 +57,17 @@ def sembrar_catalogos():
 
 def conteos():
     return {tabla.__name__: tabla.objects.count() for tabla in TABLAS}
+
+
+def assert_business_rollback(test, before, response, *, durable):
+    after = conteos()
+    for table, count in before.items():
+        increment = 1 if durable and table in ('Operacion', 'Auditoria') else 0
+        test.assertEqual(after[table], count + increment, table)
+    if durable:
+        test.assertIn('receipt', response.json()['meta'])
+    else:
+        test.assertNotIn('receipt', response.json()['meta'])
 
 
 class BaseParto:
@@ -237,10 +247,11 @@ class PartoAtomicoTests(BaseParto, TestCase):
         antes = conteos()
         for nombre, (segunda, extra) in casos.items():
             with self.subTest(caso=nombre):
+                antes = conteos()
                 respuesta = self.enviar(self.cuerpo([ficha('QA-CRIA-001'), segunda], **extra))
                 self.assertEqual(respuesta.status_code, 400, respuesta.content)
                 self.assertEqual(respuesta.json()['error']['details'][0]['field'], 'crias[1].faltantes')
-                self.assertEqual(conteos(), antes)
+                assert_business_rollback(self, antes, respuesta, durable=True)
 
     def test_peso_faltante_declarado_se_devuelve_con_su_estado_y_responsable(self):
         sin_peso = ficha('QA-CRIA-001', faltantes=[{
@@ -592,11 +603,12 @@ class PartoAtomicoTests(BaseParto, TestCase):
         antes = conteos()
         for nombre, (segunda, estado, codigo) in casos.items():
             with self.subTest(defecto=nombre):
+                antes = conteos()
                 respuesta = self.enviar(self.cuerpo([ficha('QA-CRIA-001'), segunda], reservation_id=reserva['id']))
                 self.assertEqual(respuesta.status_code, estado, respuesta.content)
                 self.assertEqual(respuesta.json()['error']['code'], codigo)
-                self.assertNotIn('receipt', respuesta.json()['meta'])
-                self.assertEqual(conteos(), antes)
+                assert_business_rollback(self, antes, respuesta,
+                    durable=nombre not in ('peso cero', 'padre interno inexistente'))
                 self.assertEqual(BirthReservation.objects.get(pk=reserva['id']).status, 'ACTIVE')
         self.assertEqual(self.enviar(self.cuerpo([ficha('QA-CRIA-001'), casos['peso cero'][0]])).json()['error']['details'][0]['field'],
                          'crias[1].peso_nacimiento_kg')
@@ -704,5 +716,5 @@ class PartoConcurrenteTests(BaseParto, TransactionTestCase):
         ])
         self.assertEqual(sorted(estado for estado, _ in respuestas), [201, 409], respuestas)
         self.assertEqual(next(c for e, c in respuestas if e == 409)['error']['code'], 'ANIMAL_FOLIO_CONFLICT')
-        self.assertEqual((Parto.objects.count(), CriaParto.objects.count(), Operacion.objects.count()), (1, 1, 1))
+        self.assertEqual((Parto.objects.count(), CriaParto.objects.count(), Operacion.objects.count()), (1, 1, 2))
         self.assertEqual(FolioEstancia.objects.filter(folio_normalizado='QA-CRIA-001').count(), 1)

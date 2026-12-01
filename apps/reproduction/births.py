@@ -1,5 +1,6 @@
 """Parto y crías por la ruta del producto: una transacción y un resultado durable (API-021)."""
 from django.db import transaction
+from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 from apps.accounts.access_policy import PermissionCode
 from apps.accounts.serializers import instant
@@ -42,17 +43,22 @@ def receipt_for(operation):
     El estado dice cómo está hoy esa entrega: en revisión, confirmada o confirmada con la
     evidencia del parto todavía pendiente (alguna de sus crías no tiene evidencia de parto).
     """
-    if operation.kind == 'BIRTH_REVIEW':
+    if operation.status in ('REJECTED', 'CONFLICT'):
+        status = operation.status
+    elif operation.kind == 'BIRTH_REVIEW':
         status = 'UNDER_REVIEW'
     else:
         children = CriaParto.objects.filter(birth_id=operation.resource_id)
-        complete = children.exists() and not children.exclude(animal__evidence__purpose='BIRTH').exists()
+        complete = children.exists() and not children.exclude(
+            animal__evidence__purpose='BIRTH', animal__evidence__status='AVAILABLE').exists()
         status = 'CONFIRMED' if complete else 'EVIDENCE_PENDING'
     return {
         'operation_id': str(operation.operation_id), 'status': status,
         'received_at': instant(operation.received_at),
         'resource_id': str(operation.resource_id) if operation.resource_id else None,
         'resource_version': operation.resource_version,
+        **({'error': {key: value for key, value in operation.safe_error.items() if key != 'http_status'}}
+           if operation.safe_error else {}),
     }
 
 
@@ -81,6 +87,8 @@ def _replay(actor, previous, ranch, fingerprint):
     if (previous.kind not in BIRTH_KINDS or previous.ranch_id != ranch.pk
             or previous.normalized_fingerprint != fingerprint or previous.response_data is None):
         raise IdempotencyConflict()
+    if previous.status in ('REJECTED', 'CONFLICT'):
+        raise DurableBirthError(previous)
     return _visible(actor, ranch.pk, previous.response_data), BIRTH_KINDS[previous.kind], receipt_for(previous)
 
 
@@ -124,7 +132,7 @@ def birth_data(actor, ranch, birth, values):
 
 
 @transaction.atomic
-def submit(actor, ranch_id, values, device_id, request_id):
+def _submit(actor, ranch_id, values, device_id, request_id):
     """Devuelve `(data, estado HTTP, acuse)`. Todo lo que escribe se confirma o se revierte junto."""
     _advisory_lock('birth-submit', f'{actor.pk}:{values["operation_id"]}')
     ranch = lock_ranch(ranch_id)
@@ -136,11 +144,27 @@ def submit(actor, ranch_id, values, device_id, request_id):
     fingerprint = fingerprint_payload(normalized)
     previous = Operacion.objects.filter(author=actor, operation_id=values['operation_id']).first()
     if previous is not None:
+        # API-028 shares the operation registry with the online route. A historical
+        # delivery already received for review must never execute the birth twice.
+        if getattr(previous, 'offline_authorization_id', None):
+            from apps.synchronization.idempotency import pending_online_replay, delivery_status
+            pending = pending_online_replay(previous, 'BIRTH_CREATE', values['madre_id'], values)
+            if pending is not None:
+                if previous.status in ('REJECTED', 'CONFLICT'):
+                    raise DurableBirthError(previous)
+                return pending, delivery_status(previous), dict(pending)
         return _replay(actor, previous, ranch, fingerprint)
     _advisory_lock('parentage-graph', 'global')
     stay = actor_stay(actor, ranch_id, values['madre_id'], PermissionCode.BIRTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='BIRTHS')
     if stay.animal.sex != 'FEMALE' or values['fecha_efectiva'] > ranch_today(ranch):
         raise ValidationError({'madre_id': 'La madre o la fecha no corresponde al parto.'})
+    if (stay.animal.registry_status in ('ANNULLED', 'UNDER_REVIEW')
+            or (stay.animal.birth_date and stay.animal.birth_date > values['fecha_efectiva'])
+            or CriaParto.objects.filter(animal=stay.animal, birth_condition='STILLBORN').exists()
+            or stay.animal.facts.filter(kind='DEATH', annulled=False,
+                effective_date__lte=values['fecha_efectiva']).exists()):
+        from apps.core.exceptions import StateConflict
+        raise StateConflict()
     responsible = require_responsible(ranch_id, values['responsable_id'])
     files = evidence_for(ranch_id, values.get('evidence_ids', []), ['BIRTH'])
     today = ranch_today(ranch)
@@ -210,3 +234,81 @@ def submit(actor, ranch_id, values, device_id, request_id):
     op.response_data = body
     op.save(update_fields=['response_data', 'updated_at'])
     return _visible(actor, ranch.pk, body), 201, receipt_for(op)
+
+
+class DurableBirthError(APIException):
+    """A known rejected outcome, committed separately from the rolled-back birth."""
+
+    def __init__(self, operation):
+        self.operation = operation
+        from apps.core.exceptions import ERRORS
+        self.status_code = operation.safe_error.get('http_status', ERRORS[operation.safe_error['code']][0])
+        self.default_code = operation.safe_error['code']
+        super().__init__(detail=operation.safe_error['message'], code=self.default_code)
+
+
+def submit(actor, ranch_id, values, device_id, request_id):
+    """Keep known failures durable; unexpected failures still roll back all writes.
+
+    The inner savepoint contains the whole birth. Only after its rollback can an
+    authorized, interpretable request consume its identity with a safe rejection.
+    """
+    rejected = None
+    with transaction.atomic():
+        _advisory_lock('business-operation', f'{actor.pk}:{values["operation_id"]}')
+        ranch = lock_ranch(ranch_id)
+        require_access(actor, ranch_id, PermissionCode.BIRTH_CAPTURE, section='BIRTHS')
+        try:
+            return _submit(actor, ranch_id, values, device_id, request_id)
+        except DurableBirthError:
+            raise
+        except APIException as exc:
+            if exc.status_code not in (400, 409) or isinstance(exc, IdempotencyConflict):
+                raise
+            from apps.core.exceptions import api_exception_handler
+            response = api_exception_handler(exc, {'request': None})
+            if response is None or 'error' not in response.data:
+                raise
+            safe = {**response.data['error'], 'http_status': response.status_code}
+            fingerprint = fingerprint_payload(json_data({k: v for k, v in values.items() if k != 'operation_id'}))
+            # Never replace a previously consumed identity, including an operation
+            # from another module. Such a collision is an idempotency conflict.
+            if Operacion.objects.filter(author=actor, operation_id=values['operation_id']).exists():
+                raise IdempotencyConflict() from exc
+            rejected = Operacion.objects.create(
+                **metadata(actor), author=actor, ranch=ranch, device_id=device_id,
+                operation_id=values['operation_id'], kind='BIRTH_CREATE',
+                normalized_fingerprint=fingerprint, received_at=timezone.now(),
+                status='CONFLICT' if exc.status_code == 409 else 'REJECTED',
+                safe_error=safe, response_data={'error': response.data['error']},
+            )
+            # The rejected capture has no business resource, but its receipt is
+            # itself a durable record and is audited in the same transaction.
+            from apps.auditing.services import ContextoAuditoria, ambito_rancho
+            ContextoAuditoria(ambito=ambito_rancho(ranch), actor=actor, accion='CREATE',
+                operacion=rejected, request_id=request_id).registrar(rejected,
+                    despues={'kind': rejected.kind, 'status': rejected.status, 'error_code': safe['code']},
+                    version_despues=rejected.version)
+    # Raise outside this transaction: the HTTP error must not undo its receipt.
+    raise DurableBirthError(rejected)
+
+
+def birth_payload(ranch, values, responsible, *, evidence_pending, resolve_person, validate_catalogs=True):
+    """Compatibility builder for identities written before API-021 (API-028)."""
+    offspring = []
+    for child in values['crias']:
+        if validate_catalogs:
+            from apps.animals.registration import check_catalogs
+            check_catalogs(child)
+        missing = [{**item, 'responsable_id': resolve_person(item['responsable_id']).pk}
+                   for item in child.get('faltantes', [])]
+        offspring.append({'client_ref': str(child['client_ref']), 'folio': child['folio'],
+            'sex': child['sexo'], 'breed_code': child['raza_codigo'], 'color_code': child['color_codigo'],
+            'birth_condition': child['condicion_nacimiento'], 'birth_weight': child.get('peso_nacimiento_kg'),
+            'father': child['padre'], 'faltantes': missing})
+    return {'effective_date': values['fecha_efectiva'], 'effective_time': values.get('hora_efectiva'),
+        'pregnancy_id': values.get('gestacion_id'), 'responsible': responsible, 'custodian': ranch.official_owner,
+        'offspring': offspring, 'evidence_pending': evidence_pending,
+        'extra_count_confirmed': values.get('cantidad_extra_confirmada', False),
+        'reason': values.get('motivo') or values.get('motivo_sin_gestacion') or values.get('motivo_historico') or '',
+        'request_fields': json_data({k: v for k, v in values.items() if k != 'operation_id'})}
