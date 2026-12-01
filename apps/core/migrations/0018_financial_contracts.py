@@ -9,7 +9,7 @@ def normalize_counterparties(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
-    dependencies = [("core", "0017_financial_proposal_constraint")]
+    dependencies = [("core", "0017_financialentry_productive_fact_annulled_and_more")]
     operations = [
         migrations.RunSQL(
             "UPDATE core_financialentry SET contraparte = to_json(contraparte)::text "
@@ -21,4 +21,14 @@ class Migration(migrations.Migration):
             field=models.JSONField(null=True, blank=True),
         ),
         migrations.RunPython(normalize_counterparties, migrations.RunPython.noop),
+        migrations.RunSQL(
+            """CREATE FUNCTION core_financial_closure_immutable() RETURNS trigger AS $$
+            BEGIN RAISE EXCEPTION 'Un cierre emitido es inmutable'; END;
+            $$ LANGUAGE plpgsql;
+            CREATE TRIGGER core_financial_closure_immutable
+            BEFORE UPDATE OR DELETE ON core_financialperiodclosure
+            FOR EACH ROW EXECUTE FUNCTION core_financial_closure_immutable();""",
+            "DROP TRIGGER IF EXISTS core_financial_closure_immutable ON core_financialperiodclosure; "
+            "DROP FUNCTION IF EXISTS core_financial_closure_immutable();",
+        ),
     ]

@@ -8,18 +8,29 @@ from apps.core.base_models import BaseRegistro
 
 
 class FinancialPeriod(models.Model):
+    DRAFT = 'DRAFT'
     OPEN = 'OPEN'
+    PREPARED = 'PREPARED'
     CLOSED = 'CLOSED'
-    STATUS_CHOICES = ((OPEN, 'Abierto'), (CLOSED, 'Cerrado'))
+    STATUS_CHOICES = ((DRAFT, 'Borrador'), (OPEN, 'Abierto'), (PREPARED, 'Preparado'), (CLOSED, 'Cerrado'))
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     ranch = models.ForeignKey('core.Ranch', on_delete=models.PROTECT, related_name='financial_periods')
     periodo = models.CharField(max_length=7)
-    status = models.CharField(max_length=8, choices=STATUS_CHOICES, default=OPEN)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=OPEN)
     version = models.PositiveIntegerField(default=1)
+    prepared_at = models.DateTimeField(null=True, blank=True)
+    prepared_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+                                    related_name='prepared_financial_periods')
+    preparation_reason = models.CharField(max_length=1000, blank=True, default='')
     closed_at = models.DateTimeField(null=True, blank=True)
     closed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
                                   related_name='closed_financial_periods')
+    closure_reason = models.CharField(max_length=1000, blank=True, default='')
+    reopened_at = models.DateTimeField(null=True, blank=True)
+    reopened_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+                                    related_name='reopened_financial_periods')
+    reopening_reason = models.CharField(max_length=1000, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -30,6 +41,24 @@ class FinancialPeriod(models.Model):
             models.CheckConstraint(condition=Q(version__gte=1), name='fin_period_version_positive'),
         ]
         ordering = ('-periodo',)
+
+
+class FinancialPeriodClosure(models.Model):
+    """Immutable snapshot emitted for each closure revision."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    period = models.ForeignKey(FinancialPeriod, on_delete=models.PROTECT, related_name='closures')
+    version = models.PositiveIntegerField()
+    summary = models.JSONField()
+    reason = models.CharField(max_length=1000)
+    closed_at = models.DateTimeField()
+    closed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+                                  related_name='financial_period_closures')
+
+    class Meta:
+        app_label = 'core'
+        constraints = [models.UniqueConstraint(fields=('period', 'version'), name='uniq_fin_closure_period_version')]
+        ordering = ('period_id', 'version')
 
 
 class FinancialEntry(BaseRegistro):
@@ -54,7 +83,11 @@ class FinancialEntry(BaseRegistro):
     animal_id = models.UUIDField(null=True, blank=True)
     lote_id = models.UUIDField(null=True, blank=True)
     movement_id = models.UUIDField(null=True, blank=True)
+    productive_fact_id = models.UUIDField(null=True, blank=True)
+    productive_fact_annulled = models.BooleanField(default=False)
     comprobante_id = models.UUIDField(null=True, blank=True)
+    adjusts_entry = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT,
+                                      related_name='adjustments')
     is_proposal = models.BooleanField(default=False)
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='financial_entries')
 

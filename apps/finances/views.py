@@ -3,10 +3,13 @@ from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
 from django.db.models import Q, Sum
-from rest_framework.exceptions import NotFound, ValidationError
+from django.utils import timezone
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 
-from apps.accounts.access_policy import PermissionCode
+from apps.accounts.access_policy import PermissionCode, ProfileCode
+from apps.accounts.session_adapters import acting_session_for_sensitive_policy, reauthentication_freshness
+from apps.accounts.sensitive_action_policy import ActingSessionState, Freshness
 from apps.core.domain import require_access
 from apps.core.pagination import StrictPageNumberPagination
 from apps.core.responses import request_id_for
@@ -15,8 +18,10 @@ from apps.animals.models import EstanciaAnimal
 from apps.nutrition.models import FormulaVersion
 from .commands import financial_response
 from .models import FinancialEntry, FinancialPayment, FinancialPeriod
-from .serializers import EntryCreate, PaymentCreate, validate_month
-from .services import create_entry, create_payment, period_data
+from .serializers import (EntryCreate, FinancialAdjustmentCreate, MotiveCommand, PaymentCreate, PeriodCreate,
+                          validate_month)
+from .services import (close_period, create_adjustment, create_entry, create_payment, create_period,
+                       period_data, prepare_period, reopen_period)
 
 
 def _date_filter(value):
@@ -35,6 +40,30 @@ def _entry_data(entry):
 class FinanceView(RanchAPIView):
     def check_access(self, request, ranch_id, permission):
         require_access(request.user, ranch_id, permission)
+
+    def check_close_authority(self, request, ranch_id):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_CLOSE)
+        from apps.ranches.models import Vinculo
+        now = timezone.now()
+        owner_link = Vinculo.objects.filter(
+            user=request.user, ranch_id=ranch_id, scope_type='RANCH', profile=ProfileCode.OWNER.value,
+            status='ACTIVE', valid_from__lte=now,
+        ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now)).exists()
+        if not owner_link:
+            raise PermissionDenied()
+        acting = acting_session_for_sensitive_policy(request)
+        if (acting is None or acting.state is not ActingSessionState.ACTIVE
+                or reauthentication_freshness(request) is not Freshness.CURRENT):
+            raise PermissionDenied()
+
+    def check_correction_authority(self, request, ranch_id):
+        try:
+            self.check_access(request, ranch_id, PermissionCode.FINANCE_CLOSE)
+            return
+        except PermissionDenied:
+            pass
+        self.check_access(request, ranch_id, PermissionCode.CORRECTION_RESOLVE)
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_CAPTURE)
 
 
 class FinancialEntryListView(FinanceView):
@@ -232,6 +261,15 @@ class FinancialPaymentView(FinanceView):
         return financial_response(data, request, status=201 if created else 200)
 
 
+class FinancialAdjustmentView(FinanceView):
+    def post(self, request, ranch_id, entry_id):
+        self.check_correction_authority(request, ranch_id)
+        serializer = FinancialAdjustmentCreate(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data, created = create_adjustment(ranch_id, entry_id, request.user, serializer.validated_data, request_id_for(request))
+        return financial_response(data, request, status=201 if created else 200)
+
+
 class FinancialPeriodListView(FinanceView):
     filters = {'periodo': validate_month}
     ordering = {'periodo': 'periodo', 'created_at': 'created_at', 'id': 'id'}
@@ -248,6 +286,43 @@ class FinancialPeriodListView(FinanceView):
         paginator = StrictPageNumberPagination()
         page = paginator.paginate_queryset(rows.order_by('-periodo', 'id'), request, view=self)
         return paginator.get_paginated_response([period_data(period) for period in page])
+
+    def post(self, request, ranch_id):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_CAPTURE)
+        serializer = PeriodCreate(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        period, created = create_period(ranch_id, request.user, serializer.validated_data, request_id_for(request))
+        return financial_response(period, request, status=201 if created else 200)
+
+
+class FinancialPeriodPrepareView(FinanceView):
+    def post(self, request, ranch_id, period_id):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_CAPTURE)
+        serializer = MotiveCommand(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result, _ = prepare_period(ranch_id, period_id, request.user, serializer.validated_data,
+                                request_id_for(request), request=request)
+        return financial_response(result, request)
+
+
+class FinancialPeriodCloseView(FinanceView):
+    def post(self, request, ranch_id, period_id):
+        self.check_close_authority(request, ranch_id)
+        serializer = MotiveCommand(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result, _ = close_period(ranch_id, period_id, request.user, serializer.validated_data,
+                              request_id_for(request), request=request)
+        return financial_response(result, request)
+
+
+class FinancialPeriodReopenView(FinanceView):
+    def post(self, request, ranch_id, period_id):
+        self.check_close_authority(request, ranch_id)
+        serializer = MotiveCommand(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result, _ = reopen_period(ranch_id, period_id, request.user, serializer.validated_data,
+                               request_id_for(request), request=request)
+        return financial_response(result, request)
 
 
 def _choice(value, choices):
