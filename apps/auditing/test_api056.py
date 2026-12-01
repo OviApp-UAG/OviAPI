@@ -110,24 +110,18 @@ class API056HistoryAndRetentionTests(TestCase):
         foreign_history = self.get_as(self.owner, f"/api/v1/ranches/{self.ranch.pk}/animals/{self.other_animal.pk}/history/")
         self.assertEqual(foreign_history.status_code, 404)
 
-    def test_revoked_link_gets_only_events_recorded_before_cutoff(self):
-        cutoff = timezone.now()
+    def test_revoked_worker_cannot_read_history_even_for_prior_events(self):
         self.worker_link.status = "REVOKED"
-        self.worker_link.valid_until = cutoff
+        self.worker_link.valid_until = timezone.now()
         self.worker_link.save(update_fields=["status", "valid_until"])
-        before = self.event
-        after = self.audit(self.owner, self.animal, {"observations": "after"}, {"observations": "after2"}, date_effective=(cutoff + timedelta(days=2)).date())
         response = self.get_as(self.worker, f"/api/v1/ranches/{self.ranch.pk}/animals/{self.animal.pk}/history/")
-        self.assertEqual(response.status_code, 200, response.content)
-        returned_ids = {item["id"] for item in response.json()["data"]}
-        self.assertIn(str(before.pk), returned_ids)
-        self.assertNotIn(str(after.pk), returned_ids)
+        self.assertEqual(response.status_code, 404, response.content)
 
     def test_ended_affiliation_exposes_only_shared_frozen_history(self):
         association = Association.objects.create(name="API056 Asociación")
         ended_at = timezone.now() + timedelta(days=1)
-        Afiliacion.objects.create(
-            ranch=self.ranch, association=association, status="ENDED", shared_sections=["HEALTH"],
+        affiliation = Afiliacion.objects.create(
+            ranch=self.ranch, association=association, status="ENDED", shared_sections=["IDENTIFICATION", "HEALTH"],
             terms_version="1", requested_by=self.owner, requested_at=ended_at - timedelta(days=30),
             active_from=ended_at - timedelta(days=20), ended_at=ended_at,
         )
@@ -140,6 +134,12 @@ class API056HistoryAndRetentionTests(TestCase):
                             date_effective=(ended_at - timedelta(days=2)).date())
         after = self.audit(self.owner, self.animal, {"observations": "new"}, {"observations": "new-hidden"},
                            date_effective=(ended_at + timedelta(days=2)).date())
+        from apps.associations.models import ArchivoAfiliacion
+        from apps.auditing.history import freeze_business_history
+        ArchivoAfiliacion.objects.create(afiliacion=affiliation, ranch=self.ranch, association=association,
+            snapshot_at=ended_at, sections=['IDENTIFICATION', 'HEALTH'],
+            content={'history': freeze_business_history(self.ranch.pk, ended_at, ['IDENTIFICATION', 'HEALTH'])},
+            created_by=self.owner, updated_by=self.owner)
         response = self.get_as(
             self.outsider,
             f"/api/v1/ranches/{self.ranch.pk}/animals/{self.animal.pk}/history/",
@@ -162,14 +162,8 @@ class API056HistoryAndRetentionTests(TestCase):
         security = RegistroSeguridadSesion.objects.create(
             user=self.owner, session=session, event="LOGIN_FAILURE", origin_fingerprint="f" * 64, created_at=old,
         )
-        pending = EvidenceFile.objects.create(
-            ranch=self.ranch, uploader=self.owner, purpose="ANIMAL", status="PENDING", content_type="image/jpeg",
-            size_bytes=10, sha256="a" * 64, object_key="qa/api056/pending.jpg",
-        )
-        confirmed = EvidenceFile.objects.create(
-            ranch=self.ranch, uploader=self.owner, purpose="ANIMAL", status="CONFIRMED", content_type="image/jpeg",
-            size_bytes=10, sha256="b" * 64, object_key="qa/api056/linked.jpg",
-        )
+        pending = self.evidence_fixture('pending', available=False)
+        confirmed = self.evidence_fixture('linked', available=True)
         self.animal.evidence.add(confirmed)
         reservation = BirthReservation.objects.create(
             mother=self.animal, ranch=self.ranch, holder=self.owner, device_id=uuid4(),
@@ -181,25 +175,34 @@ class API056HistoryAndRetentionTests(TestCase):
         EvidenceFile.objects.filter(pk=pending.pk).update(created_at=old)
         result = apply_retention(now=timezone.now())
         self.assertGreaterEqual(result["SECURITY"], 3)
-        self.assertGreaterEqual(result["EVIDENCE"], 1)
+        legacy = pending.status == "PENDING"
+        self.assertEqual(result["EVIDENCE"], 1 if legacy else 0)
         self.assertGreaterEqual(result["TEMPORARY"], 1)
         self.assertEqual(result["BUSINESS"], 0)
         self.assertTrue(Auditoria.objects.filter(pk=business_event.pk).exists())
         self.assertFalse(DesafioVerificacion.objects.filter(pk=challenge.pk).exists())
         self.assertFalse(RegistroSeguridadSesion.objects.filter(pk=security.pk).exists())
-        self.assertFalse(EvidenceFile.objects.filter(pk=pending.pk).exists())
+        self.assertEqual(EvidenceFile.objects.filter(pk=pending.pk).exists(), not legacy)
         self.assertTrue(EvidenceFile.objects.filter(pk=confirmed.pk).exists())
         self.assertFalse(BirthReservation.objects.filter(pk=reservation.pk).exists())
         self.assertFalse(TemporaryArtifact.objects.filter(pk=artifact.pk).exists())
-        tombstone = RetentionSuppression.objects.get(model_label="core.EvidenceFile", object_id=str(pending.pk))
-
-        # A restore resurrects the record at the same identity; the post-cutoff tombstone removes it.
-        restored = EvidenceFile.objects.create(
-            id=pending.pk, ranch=self.ranch, uploader=self.owner, purpose="ANIMAL", status="PENDING",
-            content_type="image/jpeg", size_bytes=10, sha256="a" * 64, object_key="qa/api056/pending.jpg",
-        )
+        tombstone = RetentionSuppression.objects.get(model_label="accounts.DesafioVerificacion", object_id=str(challenge.pk))
+        DesafioVerificacion.objects.create(id=challenge.pk, user=self.owner, channel="PHONE",
+            destination_hash="d" * 64, code_hash="c" * 64, created_at=old-timedelta(minutes=10),
+            expires_at=old, origin_hash="o" * 64)
         reapplied = reapply_suppressions(backup_cutoff=tombstone.suppressed_at - timedelta(seconds=1))
-        self.assertGreaterEqual(reapplied["EVIDENCE"], 1)
-        self.assertFalse(EvidenceFile.objects.filter(pk=restored.pk).exists())
-        self.assertEqual(reapply_suppressions(backup_cutoff=tombstone.suppressed_at - timedelta(seconds=1))["EVIDENCE"], 0)
+        self.assertGreaterEqual(reapplied["SECURITY"], 1)
+        self.assertFalse(DesafioVerificacion.objects.filter(pk=challenge.pk).exists())
+        self.assertEqual(reapply_suppressions(backup_cutoff=tombstone.suppressed_at-timedelta(seconds=1))["SECURITY"], 0)
 
+    def evidence_fixture(self, key, available):
+        values = dict(ranch=self.ranch, uploader=self.owner, purpose="ANIMAL", content_type="image/jpeg",
+                      size_bytes=10, object_key=f"qa/api056/{key}.jpg")
+        names = {field.name for field in EvidenceFile._meta.fields}
+        if 'input_sha256' in names:
+            values.update(status='AVAILABLE' if available else 'UPLOADING', input_size_bytes=10,
+                          input_sha256='a'*64, stored_sha256='a'*64 if available else '',
+                          confirmed_at=timezone.now() if available else None, object_version='qa-1' if available else '')
+        else:
+            values.update(status='CONFIRMED' if available else 'PENDING', sha256='a'*64)
+        return EvidenceFile.objects.create(**values)

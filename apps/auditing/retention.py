@@ -10,6 +10,7 @@ from datetime import timedelta
 
 from django.apps import apps
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from django.core.files.storage import default_storage
 
@@ -40,8 +41,9 @@ RETENTION_POLICIES = (
     RetentionPolicy("business.audit", BUSINESS, "core.Auditoria", "recorded_at", timedelta(0), never_delete=True),
     RetentionPolicy("security.challenges", SECURITY, "accounts.DesafioVerificacion", "expires_at", timedelta(0)),
     RetentionPolicy("security.refresh_tokens", SECURITY, "accounts.TokenRenovacion", "expires_at", timedelta(days=180)),
-    RetentionPolicy("security.sessions", SECURITY, "accounts.SesionDispositivo", "absolute_expires_at", timedelta(days=180), ("REVOKED", "EXPIRED")),
     RetentionPolicy("security.events", SECURITY, "accounts.RegistroSeguridadSesion", "created_at", timedelta(days=180)),
+    RetentionPolicy("security.sessions", SECURITY, "accounts.SesionDispositivo", "absolute_expires_at", timedelta(days=180), ("REVOKED", "EXPIRED")),
+    # Legacy pending rows only; API-020's UPLOADING bytes use its 24-hour maintenance.
     RetentionPolicy("evidence.pending", EVIDENCE, "core.EvidenceFile", "created_at", timedelta(days=7), ("PENDING",)),
     RetentionPolicy("temporary.birth_reservations", TEMPORARY, "core.BirthReservation", "expires_at", timedelta(0), ("EXPIRED", "RELEASED")),
     RetentionPolicy("temporary.artifacts", TEMPORARY, "core.TemporaryArtifact", "expires_at", timedelta(0)),
@@ -57,37 +59,38 @@ def _expired_queryset(policy, now):
     if policy.category == EVIDENCE:
         # An evidence object can only be purged while pending and unlinked.
         for relation in model._meta.related_objects:
-            if relation.many_to_many and relation.through._meta.auto_created:
-                reverse = relation.field.related_query_name()
-                rows = rows.filter(**{f"{reverse}__isnull": True})
+            if relation.many_to_many or relation.one_to_many or relation.one_to_one:
+                rows = rows.filter(**{f"{relation.name}__isnull": True})
     return model, rows.distinct()
 
 
 @transaction.atomic
 def apply_retention(*, now=None):
-    """Apply registered non-business policies and write a tombstone before each purge."""
+    """Purge expired records and commit each deletion with its tombstone."""
     now = now or timezone.now()
     summary = {category: 0 for category in (BUSINESS, SECURITY, EVIDENCE, TEMPORARY)}
-    # Explicitly report BUSINESS as retained. There is deliberately no purge policy for it.
     for policy in RETENTION_POLICIES:
         if policy.never_delete:
             continue
         model, rows = _expired_queryset(policy, now)
-        ids = list(rows.values_list("pk", flat=True))
-        if not ids:
-            continue
-        for object_id in ids:
-            if policy.model_label == "core.TemporaryArtifact":
-                artifact = model.objects.get(pk=object_id)
-                default_storage.delete(artifact.object_key)
-            RetentionSuppression.objects.get_or_create(
-                model_label=policy.model_label,
-                object_id=str(object_id),
-                category=policy.category,
-                defaults={"policy_key": policy.key},
-            )
-        deleted, _ = model.objects.filter(pk__in=ids).delete()
-        summary[policy.category] += deleted
+        for object_id in list(rows.values_list('pk', flat=True)):
+            try:
+                with transaction.atomic():
+                    record = model.objects.select_for_update().filter(pk=object_id).first()
+                    _, current = _expired_queryset(policy, now)
+                    if record is None or not current.filter(pk=object_id).exists():
+                        continue
+                    if policy.model_label == 'core.TemporaryArtifact':
+                        default_storage.delete(record.object_key)
+                    RetentionSuppression.objects.get_or_create(
+                        model_label=policy.model_label, object_id=str(object_id), category=policy.category,
+                        defaults={'policy_key': policy.key})
+                    deleted, _ = record.delete()
+                    summary[policy.category] += deleted
+            except ProtectedError:
+                # Keep the surrogate required by business history; the savepoint
+                # also removes its tentative tombstone, so no deletion is claimed.
+                continue
     return summary
 
 

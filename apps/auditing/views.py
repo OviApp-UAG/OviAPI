@@ -14,37 +14,7 @@ from apps.core.models import Auditoria, Ranch, EstanciaAnimal, Vinculo
 from apps.animals.projections import detail_visibility
 
 
-SECTION_PERMISSIONS = {
-    "HEALTH": PermissionCode.HEALTH_READ,
-    "REPRODUCTION": PermissionCode.REPRODUCTION_READ,
-    "FINANCE": PermissionCode.FINANCE_READ,
-    "NUTRITION": PermissionCode.NUTRITION_READ,
-    "FILIATION": PermissionCode.ANIMAL_READ,
-    "IDENTIFICATION": PermissionCode.ANIMAL_READ,
-}
-
-RESOURCE_PERMISSIONS = {
-    "ANIMAL": (PermissionCode.ANIMAL_READ, "IDENTIFICATION"),
-    "ANIMALFACT": (PermissionCode.ANIMAL_READ, "INVENTORY"),
-    "FOLIOESTANCIA": (PermissionCode.ANIMAL_READ, "IDENTIFICATION"),
-    "PARTO": (PermissionCode.REPRODUCTION_READ, "REPRODUCTION"),
-    "GESTACION": (PermissionCode.REPRODUCTION_READ, "REPRODUCTION"),
-    "REPRODUCTIVEASSESSMENT": (PermissionCode.REPRODUCTION_READ, "REPRODUCTION"),
-    "PARENTAGE": (PermissionCode.ANIMAL_READ, "FILIATION"),
-    "HEALTHAPPLICATION": (PermissionCode.HEALTH_READ, "HEALTH"),
-    "WITHDRAWALALERT": (PermissionCode.HEALTH_READ, "HEALTH"),
-    "FINANCIALENTRY": (PermissionCode.FINANCE_READ, "FINANCE"),
-    "FORMULAVERSION": (PermissionCode.NUTRITION_READ, "NUTRITION"),
-}
-
-FIELD_SECTIONS = {
-    "HEALTH": "HEALTH", "TREATMENT": "HEALTH", "WITHDRAWAL": "HEALTH", "SANIDAD": "HEALTH",
-    "HEALTHRESULT": "HEALTH", "CLINICAL": "HEALTH",
-    "REPRODUCTIVEASSESSMENT": "REPRODUCTION", "PREGNANCY": "REPRODUCTION", "GESTATION": "REPRODUCTION",
-    "BIRTH": "REPRODUCTION", "PARENTAGE": "REPRODUCTION", "FILIATION": "REPRODUCTION",
-    "FINANCE": "FINANCE", "FINANCIALENTRY": "FINANCE", "PAYMENT": "FINANCE",
-    "NUTRITION": "NUTRITION", "FORMULA": "NUTRITION",
-}
+from .history import RESOURCE_PERMISSIONS, SECTION_PERMISSIONS, project_event, animal_resources
 
 
 def _parse_query(request, allowed):
@@ -80,120 +50,105 @@ def _event_date(event):
 
 
 def _visible_sections(actor, ranch_id, event):
-    visible = {"IDENTIFICATION", "INVENTORY", "BIRTHS", "FILIATION", "PROCEDURES"}
+    visible = set()
     for section, permission in SECTION_PERMISSIONS.items():
-        if section in ("IDENTIFICATION", "FILIATION"):
-            continue
         try:
             require_access(actor, ranch_id, permission, section=section)
             visible.add(section)
         except Exception as exc:
-            if getattr(exc, "status_code", None) not in (403, 404):
+            if getattr(exc, 'status_code', None) not in (403, 404):
                 raise
-    # Association members may read only the frozen shared sections and only before exit.
-    decision = evaluate_access(
-        actor, Scope(ScopeKind.RANCH, ranch_id), PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-        event_effective_at=_event_date(event), section="IDENTIFICATION",
-    )
-    if decision.allowed:
-        for section in ("HEALTH", "REPRODUCTION", "FINANCE", "NUTRITION", "FILIATION"):
-            archived = evaluate_access(
-                actor, Scope(ScopeKind.RANCH, ranch_id), PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-                event_effective_at=_event_date(event), section=section,
-            )
-            if archived.allowed:
-                visible.add(section)
-    historical_link = Vinculo.objects.filter(
-        user=actor, ranch_id=ranch_id, scope_type="RANCH", status="REVOKED",
-        valid_until__gte=_event_date(event),
-    ).order_by("-valid_until").first()
-    if historical_link:
-        profile = PROFILE_CATALOG.get(historical_link.profile_version, {}).get(historical_link.profile)
-        effective = set(historical_link.permissions or [])
-        if profile:
-            for section, permission in SECTION_PERMISSIONS.items():
-                if permission in profile.max_permissions and permission.value in effective:
-                    visible.add(section)
     return visible
 
 
-def _field_section(event, field):
-    key = re.sub(r"[^A-Z0-9]", "", unicodedata.normalize("NFKD", f"{event.resource_type}_{field}").encode("ascii", "ignore").decode().upper())
-    for token, section in FIELD_SECTIONS.items():
-        if token in key:
-            return section
-    return None
-
-
 def _project_event(actor, ranch_id, event):
-    visible = _visible_sections(actor, ranch_id, event)
-    changes = []
-    for change in event.changes:
-        field = change.get("field", "")
-        section = _field_section(event, field)
-        if section and section not in visible:
-            continue
-        if change.get("redacted") == "SENSITIVE":
-            continue
-        changes.append(change)
-    actor_public_id = str(event.actor.public_id) if event.actor_id and getattr(event.actor, "public_id", None) else None
-    return {
-        "id": str(event.pk), "resource_type": event.resource_type, "resource_id": str(event.resource_id),
-        "action": event.action, "actor_type": event.actor_type, "actor_id": actor_public_id,
-        "fecha_efectiva": event.effective_time.isoformat() if event.effective_time else (event.effective_date.isoformat() if event.effective_date else None),
-        "fecha_registro": event.recorded_at.isoformat(), "motivo": event.reason, "changes": changes,
-    }
+    return project_event(event, _visible_sections(actor, ranch_id, event))
 
 
 def _current_or_frozen_read(actor, ranch_id, animal_id=None):
     try:
         if animal_id:
-            actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section="IDENTIFICATION")
+            actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='IDENTIFICATION')
         else:
-            require_access(actor, ranch_id, PermissionCode.RANCH_READ)
-        return "current"
+            for section, permission in SECTION_PERMISSIONS.items():
+                try:
+                    require_access(actor, ranch_id, permission, section=section)
+                    break
+                except Exception as denied:
+                    if getattr(denied, 'status_code', None) not in (403, 404):
+                        raise
+            else:
+                raise NotFound()
+        return 'current'
     except Exception as exc:
-        if getattr(exc, "status_code", None) not in (403, 404):
+        if getattr(exc, 'status_code', None) not in (403, 404):
             raise
-    # A revoked ranch link grants a frozen window only for fields its recorded
-    # profile and explicit grant allowed at the event time.
-    link = Vinculo.objects.filter(user=actor, ranch_id=ranch_id, scope_type="RANCH", status="REVOKED").order_by("-valid_until").first()
-    if link and PermissionCode.ANIMAL_READ.value in (link.permissions or []):
-        return "revoked"
-    archive_grant = PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE.value
-    if Vinculo.objects.filter(
-        user=actor, scope_type="ASSOCIATION", status="ACTIVE", valid_from__lte=timezone.now(),
-        permissions__contains=[archive_grant], association__afiliaciones__ranch_id=ranch_id,
-        association__afiliaciones__status="ENDED",
-    ).exists():
-        return "association_archive"
-    raise NotFound()
+    # A revoked worker/vet never gains online history access. Only a current
+    # institutional permission can read the materialized affiliation archive.
+    from django.apps import apps
+    try:
+        Archive = apps.get_model('core', 'ArchivoAfiliacion')
+    except LookupError:
+        raise NotFound()
+    archives = Archive.objects.filter(afiliacion__ranch_id=ranch_id).select_related('afiliacion')
+    history, authorized = [], False
+    for archive in archives:
+        affiliation = archive.afiliacion
+        decision = evaluate_access(actor, Scope(ScopeKind.RANCH, ranch_id),
+            PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
+            event_effective_at=archive.snapshot_at, section='IDENTIFICATION')
+        if not decision.allowed:
+            continue
+        # The grant must belong to this archive's association, not another one.
+        now = timezone.now()
+        links = Vinculo.objects.filter(user=actor, association_id=affiliation.association_id,
+            scope_type='ASSOCIATION', status='ACTIVE', valid_from__lte=now).filter(
+                __import__('django.db.models', fromlist=['Q']).Q(valid_until__isnull=True)
+                | __import__('django.db.models', fromlist=['Q']).Q(valid_until__gt=now))
+        if not links.filter(permissions__contains=[PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE.value]).exists():
+            continue
+        authorized = True
+        for event in archive.content.get('history', []):
+            section = RESOURCE_PERMISSIONS.get(event.get('resource_type', '').upper(), (None, None))[1]
+            if section not in archive.sections:
+                continue
+            if animal_id and event.get('resource_id') != str(animal_id):
+                continue
+            history.append(event)
+    if not authorized:
+        raise NotFound()
+    return history
 
 
 def _event_in_actor_window(actor, ranch_id, event, access_mode):
-    at = _event_date(event)
-    resource_permission = RESOURCE_PERMISSIONS.get(event.resource_type.upper())
-    if resource_permission is None:
+    permission, section = RESOURCE_PERMISSIONS.get(event.resource_type.upper(), (None, None))
+    if permission is None:
         return False
-    permission, section = resource_permission
-    if access_mode == "current":
-        try:
-            require_access(actor, ranch_id, permission, section=section)
-            return True
-        except Exception as exc:
-            return False if getattr(exc, "status_code", None) in (403, 404) else (_raise(exc))
-    link = Vinculo.objects.filter(user=actor, ranch_id=ranch_id, scope_type="RANCH", status="REVOKED", valid_until__gte=at).order_by("-valid_until").first()
-    if link:
-        profile = PROFILE_CATALOG.get(link.profile_version, {}).get(link.profile)
-        return bool(profile and permission in profile.max_permissions and permission.value in (link.permissions or []))
-    # Association archive access uses the policy's historical affiliation window
-    # and its shared-section list.
-    return evaluate_access(actor, Scope(ScopeKind.RANCH, ranch_id), PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-                           event_effective_at=at, section=section).allowed
+    try:
+        require_access(actor, ranch_id, permission, section=section)
+        return True
+    except Exception as exc:
+        if getattr(exc, 'status_code', None) not in (403, 404):
+            raise
+        return False
 
 
-def _raise(exc):
-    raise exc
+def _filter_archive(rows, params):
+    result = []
+    for row in rows:
+        if params.get('resource_type') and row['resource_type'] != params['resource_type']:
+            continue
+        if params.get('resource_id') and row['resource_id'] != params['resource_id']:
+            continue
+        if params.get('tipo') and params['tipo'].upper() != row['action'] and params['tipo'] != row['resource_type']:
+            continue
+        recorded = date.fromisoformat(row['fecha_registro'][:10])
+        if params.get('fecha_desde') and recorded < params['fecha_desde']:
+            continue
+        if params.get('fecha_hasta') and recorded > params['fecha_hasta']:
+            continue
+        result.append(row)
+    return result
 
 
 class AnimalHistoryView(DomainAPIView):
@@ -203,10 +158,12 @@ class AnimalHistoryView(DomainAPIView):
     def get(self, request, ranch_id, animal_id):
         params = _parse_query(request, {"tipo", "fecha_desde", "fecha_hasta"})
         access_mode = _current_or_frozen_read(request.user, ranch_id, animal_id)
+        if isinstance(access_mode, list):
+            return self.list_page(_filter_archive(access_mode, params))
         stay = EstanciaAnimal.objects.filter(ranch_id=ranch_id, animal_id=animal_id).exclude(status="ANNULLED").first()
         if stay is None:
             raise NotFound()
-        rows = Auditoria.objects.filter(scope=f"ranch:{ranch_id}", resource_id=animal_id)
+        rows = Auditoria.objects.filter(scope=f"ranch:{ranch_id}").filter(animal_resources(ranch_id, animal_id))
         if params.get("tipo"):
             rows = rows.filter(action=params["tipo"].upper()) | rows.filter(resource_type=params["tipo"])
         if params.get("fecha_desde"):
@@ -226,6 +183,8 @@ class RanchAuditEventsView(DomainAPIView):
         params = _parse_query(request, {"resource_type", "resource_id", "fecha_desde", "fecha_hasta"})
         # RANCH_READ is the bounded business permission; audit is not a separate grant.
         access_mode = _current_or_frozen_read(request.user, ranch_id)
+        if isinstance(access_mode, list):
+            return self.list_page(_filter_archive(access_mode, params))
         if not Ranch.objects.filter(pk=ranch_id).exists():
             raise NotFound()
         rows = Auditoria.objects.filter(scope=f"ranch:{ranch_id}")
