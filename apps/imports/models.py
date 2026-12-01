@@ -34,6 +34,9 @@ class ImportSimulation(BaseRegistro):
     template_version = models.CharField(max_length=20, default="1.0")
     file_sha256 = models.CharField(max_length=64)
     file_name = models.CharField(max_length=255)
+    original_content = models.BinaryField(null=True)
+    file_expires_at = models.DateTimeField(null=True)
+    issued_context = models.JSONField(default=dict)
     source_origin = models.CharField(max_length=120)
     status = models.CharField(max_length=24, choices=STATUS_CHOICES, default="SIMULATED")
     summary_counts = models.JSONField(default=dict)
@@ -80,6 +83,7 @@ class ImportAppliedIdentity(models.Model):
     unit_key = models.CharField(max_length=64)
     result_resource_id = models.UUIDField(null=True, blank=True)
     applied_at = models.DateTimeField(auto_now_add=True)
+    content_fingerprint = models.CharField(max_length=64, default="")
 
     class Meta:
         app_label = "core"

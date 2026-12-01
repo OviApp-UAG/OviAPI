@@ -113,6 +113,10 @@ def read_workbook(upload, ranch):
                 if cell.data_type == "f" or (isinstance(value, str) and value.startswith(("=", "+", "-", "@"))):
                     _unsafe(f"No se admiten fórmulas (hoja {sheet_name}, fila {row_num}).")
             payload = _row_payload(sheet_name, raw, expected)
+            text_identifiers = {"id_oviapp", "id_externo", "folio", "arete", "siniiga", "chip"}
+            for field, value in payload.items():
+                if (field in text_identifiers or field.endswith("_ref") or field.endswith("_id_o_ref")) and not isinstance(value, str):
+                    _invalid("file", "invalid_format", f"{sheet_name}!{row_num}: {field} debe ser texto para conservar ceros.")
             if sheet_name == "Metadatos":
                 if len(raw) >= 2 and not _empty(raw[0]):
                     metadata[str(raw[0]).strip()] = str(raw[1]).strip() if len(raw) > 1 and raw[1] is not None else ""
@@ -131,6 +135,8 @@ def read_workbook(upload, ranch):
     if not expected_meta <= origin.context.keys():
         _invalid("file", "invalid_value", "El contexto de emisión está incompleto.")
     for key, value in origin.context.items():
+        if key.startswith("_"):
+            continue
         if metadata.get(key) != str(value):
             _invalid("file", "invalid_value", f"Metadatos no coincide con el contexto emitido ({key}).")
     return digest, metadata, contents

@@ -94,7 +94,7 @@ class ImportAPITests(TestCase):
         self.assertEqual(Parto.objects.count(), 0)
         animal = next(unit for unit in payload["units"] if unit["unit_type"] == "ANIMAL_ROW")
         confirmed = self.client.post(f"{self.url}{payload['id']}/confirm/",
-            {"unit_ids": [animal["id"], birth["id"]], "simulation_version": 1}, format="json")
+            {"operation_id": str(uuid4()), "unit_ids": [animal["id"], birth["id"]], "simulation_version": 1, "base_version": 1}, format="json")
         self.assertEqual(confirmed.status_code, 200, confirmed.content)
         statuses = {item["unit_id"]: item["status"] for item in confirmed.json()["data"]["units"]}
         self.assertEqual(statuses[animal["id"]], "APPLIED")
@@ -112,14 +112,14 @@ class ImportAPITests(TestCase):
         weight = next(unit for unit in simulation["units"] if unit["unit_type"] == "WEIGHT_ROW")
         confirm_url = f"{self.url}{simulation['id']}/confirm/"
         selected = [animal["id"], weight["id"]]
-        wrong_version = self.client.post(confirm_url, {"unit_ids": selected, "simulation_version": 2}, format="json")
+        wrong_version = self.client.post(confirm_url, {"operation_id": str(uuid4()), "unit_ids": selected, "simulation_version": 2, "base_version": 2}, format="json")
         self.assertEqual(wrong_version.status_code, 409)
-        confirmed = self.client.post(confirm_url, {"unit_ids": selected, "simulation_version": 1}, format="json")
+        confirmed = self.client.post(confirm_url, {"operation_id": str(uuid4()), "unit_ids": selected, "simulation_version": 1, "base_version": 1}, format="json")
         self.assertEqual(confirmed.status_code, 200, confirmed.content)
         self.assertTrue(all(item["status"] == "APPLIED" for item in confirmed.json()["data"]["units"]))
         self.assertEqual(Animal.objects.filter(estancias__ranch=self.ranch).count(), 1)
         self.assertEqual(Medicion.objects.count(), 1)
-        retry = self.client.post(confirm_url, {"unit_ids": selected, "simulation_version": 2}, format="json")
+        retry = self.client.post(confirm_url, {"operation_id": str(uuid4()), "unit_ids": selected, "simulation_version": 2, "base_version": 2}, format="json")
         self.assertEqual(retry.status_code, 200, retry.content)
         self.assertEqual(Animal.objects.filter(estancias__ranch=self.ranch).count(), 1)
         self.assertEqual(Medicion.objects.count(), 1)
@@ -127,7 +127,7 @@ class ImportAPITests(TestCase):
         repeated_simulation = repeated.json()["data"]
         repeated_units = {unit["unit_type"]: unit["id"] for unit in repeated_simulation["units"]}
         skipped = self.client.post(f"{self.url}{repeated_simulation['id']}/confirm/",
-            {"unit_ids": [repeated_units["ANIMAL_ROW"], repeated_units["WEIGHT_ROW"]], "simulation_version": 1}, format="json")
+            {"operation_id": str(uuid4()), "unit_ids": [repeated_units["ANIMAL_ROW"], repeated_units["WEIGHT_ROW"]], "simulation_version": 1, "base_version": 1}, format="json")
         self.assertTrue(all(unit["status"] == "SKIPPED_DUPLICATE" for unit in skipped.json()["data"]["units"]), skipped.content)
         self.assertEqual(Animal.objects.filter(estancias__ranch=self.ranch).count(), 1)
         self.assertEqual(Medicion.objects.count(), 1)
