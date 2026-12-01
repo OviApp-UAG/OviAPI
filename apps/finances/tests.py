@@ -10,6 +10,7 @@ from rest_framework.test import APIClient
 from apps.accounts.test_helpers import authenticate_client
 from apps.auditing.models import Auditoria
 from apps.animals.models import Animal, EstanciaAnimal
+from apps.nutrition.models import FormulaComponent, FormulaVersion, IngredientVersion
 from apps.ranches.models import Ranch, Vinculo
 from .models import FinancialEntry, FinancialPayment, FinancialPeriod
 
@@ -26,7 +27,7 @@ class FinancialAPITests(TestCase):
         cls.other_owner = user_model.objects.create_user(nombre='Otro dueño QA', phone='+12025550103', phone_verified=True)
         cls.ranch = cls.make_ranch(cls.owner, 'Rancho A')
         cls.other_ranch = cls.make_ranch(cls.other_owner, 'Rancho B')
-        cls.link(cls.owner, cls.ranch, ['finance.view', 'finance.capture'])
+        cls.link(cls.owner, cls.ranch, ['finance.view', 'finance.capture', 'nutrition.read'])
         cls.link(cls.worker, cls.ranch, ['health.read', 'health.capture'])
         cls.link(cls.other_owner, cls.other_ranch, ['finance.view', 'finance.capture'])
 
@@ -173,3 +174,85 @@ class FinancialAPITests(TestCase):
         actions = set(Auditoria.objects.filter(scope=f'ranch:{self.ranch.pk}').values_list('action', flat=True))
         self.assertIn('CREATE', actions)
         self.assertIn('PAYMENT', actions)
+
+    def test_direct_allocation_exact_sum_rejects_cent_difference_and_is_readable(self):
+        animals = [str(self.make_animal().pk) for _ in range(2)]
+        reparto = {'criterio': 'DIRECT', 'miembros': [
+            {'animal_id': animals[0], 'importe_mxn': 40.00},
+            {'animal_id': animals[1], 'importe_mxn': 60.00},
+        ]}
+        payload = self.payload(tipo='EXPENSE', categoria_codigo='FEED', importe_mxn=100.00, reparto=reparto)
+        entry = self.post_entry(payload)
+        replay = self.client.post(self.url, payload, format='json')
+        self.assertEqual(replay.status_code, 200, replay.content)
+        self.assertEqual({row['animal_id']: row['importe_mxn'] for row in entry['reparto']['miembros']},
+                         {animals[0]: '40.00', animals[1]: '60.00'})
+        detail_response = self.client.get(self.url + f"{entry['id']}/").json()
+        detail = detail_response.get('data', detail_response)
+        self.assertEqual(detail['reparto'], entry['reparto'])
+        invalid = {**reparto, 'miembros': [{**reparto['miembros'][0], 'importe_mxn': 39.99}, reparto['miembros'][1]]}
+        response = self.client.post(self.url, self.payload(tipo='EXPENSE', categoria_codigo='FEED', importe_mxn=100.00, reparto=invalid), format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()['error']['code'], 'VALIDATION_ERROR')
+
+    def test_animal_day_allocation_assigns_residual_cent_deterministically(self):
+        animal_ids = sorted(str(self.make_animal().pk) for _ in range(3))
+        reparto = {'criterio': 'ANIMAL_DAY', 'miembros': [
+            {'animal_id': animal_id, 'animal_dias': 30} for animal_id in reversed(animal_ids)
+        ]}
+        entry = self.post_entry(self.payload(tipo='EXPENSE', categoria_codigo='FEED', importe_mxn=100.00, reparto=reparto))
+        assigned = {row['animal_id']: row['importe_mxn'] for row in entry['reparto']['miembros']}
+        self.assertEqual(assigned, {animal_ids[0]: '33.34', animal_ids[1]: '33.33', animal_ids[2]: '33.33'})
+        self.assertEqual(sum((Decimal(value) for value in assigned.values()), Decimal('0')), Decimal('100.00'))
+
+    def test_cash_report_separates_observed_payments_and_pending_commitments(self):
+        self.post_entry(self.payload(importe_mxn=10700.00, estado_pago='PAID', fecha_pago='2026-04-12'))
+        for category, amount in [('FEED', 3000.00), ('MEDICINE_HEALTH', 500.00),
+                                 ('TRANSPORT', 200.00), ('LABOR', 1000.00),
+                                 ('INVESTMENT_EQUIPMENT', 700.00)]:
+            self.post_entry(self.payload(tipo='EXPENSE', categoria_codigo=category, importe_mxn=amount,
+                                         estado_pago='PAID', fecha_pago='2026-04-15'))
+        self.post_entry(self.payload(importe_mxn=300.00, estado_pago='PENDING'))
+        self.post_entry(self.payload(tipo='EXPENSE', categoria_codigo='FEED', importe_mxn=900.00, estado_pago='PENDING'))
+        response = self.client.get(BASE.format(self.ranch.pk) + 'reports/cash/?fecha_desde=2026-04-01&fecha_hasta=2026-04-30')
+        self.assertEqual(response.status_code, 200, response.content)
+        report = response.json().get('data', response.json())
+        self.assertEqual(report['cobros_confirmados_mxn'], '10700.00')
+        self.assertEqual(report['pagos_operativos_confirmados_mxn'], '4700.00')
+        self.assertEqual(report['pagos_inversion_confirmados_mxn'], '700.00')
+        self.assertEqual(report['saldo_caja_mxn'], '5300.00')
+        self.assertEqual(report['compromisos_por_cobrar_mxn'], '300.00')
+        self.assertEqual(report['compromisos_por_pagar_mxn'], '900.00')
+        self.assertEqual(report['result_type'], 'CASH_FLOW_ONLY')
+        self.assertIs(report['is_net_profit'], False)
+        reversed_dates = self.client.get(BASE.format(self.ranch.pk) + 'reports/cash/?fecha_desde=2026-05-01&fecha_hasta=2026-04-30')
+        self.assertEqual(reversed_dates.status_code, 400)
+
+    def test_feed_budget_uses_formula_cost_without_creating_financial_entry(self):
+        ingredients = [IngredientVersion.objects.create(ranch=self.ranch, name=f'Ingrediente {index}',
+            purchase_unit='kg', kg_per_unit='1.000000', price=price, source='Dato QA sintético',
+            source_date='2026-04-01') for index, price in enumerate(('9.000000', '10.000000'), start=1)]
+        formula = FormulaVersion.objects.create(ranch=self.ranch, name='Formula QA', daily_kg='1.000000', base='TCO')
+        for ingredient in ingredients:
+            FormulaComponent.objects.create(formula=formula, ingredient=ingredient, fraction='0.500000')
+        animal_ids = []
+        for _ in range(8):
+            animal = Animal.objects.create(sex='FEMALE', breed_code='PELIBUEY', breed_catalog_version='1.0',
+                                           color_code='BLANCO', color_catalog_version='1.0', registered_at=timezone.now())
+            EstanciaAnimal.objects.create(animal=animal, ranch=self.ranch, entry_date='2026-04-01',
+                entry_reason='PURCHASE', custodian=self.owner)
+            animal_ids.append(str(animal.pk))
+        before_entries = FinancialEntry.objects.count()
+        query = (BASE.format(self.ranch.pk) + f"reports/feed-budget/?formula_id={formula.identity}&formula_version=1"
+                 f"&animal_ids={','.join(animal_ids)}&fecha_desde=2026-04-01&fecha_hasta=2026-04-10")
+        response = self.client.get(query)
+        self.assertEqual(response.status_code, 200, response.content)
+        report = response.json().get('data', response.json())
+        self.assertEqual(report['presupuesto_estimado_mxn'], '760.00')
+        self.assertEqual(report['dias_periodo'], 10)
+        self.assertIs(report['is_observed_consumption'], False)
+        self.assertIs(report['creates_financial_entry'], False)
+        self.assertEqual(FinancialEntry.objects.count(), before_entries)
+        reversed_query = query.replace('fecha_desde=2026-04-01&fecha_hasta=2026-04-10',
+                                       'fecha_desde=2026-04-11&fecha_hasta=2026-04-10')
+        self.assertEqual(self.client.get(reversed_query).status_code, 400)

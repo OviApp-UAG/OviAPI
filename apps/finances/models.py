@@ -101,3 +101,30 @@ class FinancialPayment(models.Model):
             models.CheckConstraint(condition=Q(importe_mxn__gt=0), name='fin_payment_amount_positive'),
         ]
         ordering = ('fecha_pago', 'created_at', 'id')
+
+
+class FinancialCostAllocation(models.Model):
+    """A versioned, non-duplicating allocation of an entry across animals."""
+
+    DIRECT = 'DIRECT'
+    ANIMAL_DAY = 'ANIMAL_DAY'
+    CRITERION_CHOICES = ((DIRECT, 'Directo'), (ANIMAL_DAY, 'Animal-día'))
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    entry = models.ForeignKey(FinancialEntry, on_delete=models.PROTECT, related_name='cost_allocations')
+    criterio = models.CharField(max_length=12, choices=CRITERION_CHOICES)
+    criterio_version = models.PositiveIntegerField(default=1)
+    animal_id = models.UUIDField()
+    animal_dias = models.PositiveIntegerField(null=True, blank=True)
+    importe_mxn = models.DecimalField(max_digits=14, decimal_places=2)
+
+    class Meta:
+        app_label = 'core'
+        ordering = ('animal_id',)
+        constraints = [
+            models.UniqueConstraint(fields=('entry', 'animal_id'), name='uniq_fin_alloc_entry_animal'),
+            models.CheckConstraint(condition=Q(criterio_version__gte=1), name='fin_alloc_criterion_version_positive'),
+            models.CheckConstraint(condition=Q(importe_mxn__gte=0), name='fin_alloc_amount_nonnegative'),
+            models.CheckConstraint(condition=Q(animal_dias__isnull=True) | Q(animal_dias__gte=0),
+                                   name='fin_alloc_days_nonnegative'),
+        ]
