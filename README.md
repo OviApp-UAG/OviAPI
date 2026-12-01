@@ -1202,16 +1202,9 @@ ya tratan la baja como terminada.
   también por ORM las bajas con plazo vencido. Las escrituras de rancho de API-011 aún no llaman a
   `materializar_vencimientos_del_rancho` ni registran `before`/versiones al editar el rancho (ver
   «Instantánea materializada tarde»).
-- **Una baja vencida y aún no registrada sigue contando como vigente fuera de estas rutas.** Solo
-  `apps/associations` calcula el estado efectivo con `withdrawal_due_at`. La política de API-009
-  (`apps/accounts/access_policy.py`), los ranchos de API-011 (`apps/ranches/services.py`) y los
-  animales y partos de API-012 (`apps/animals/parentage.py`, `apps/animals/views.py`,
-  `apps/animals/registration.py`, `apps/reproduction/births.py`) leen `status` en
-  `ACTIVE`/`WITHDRAWAL_PENDING` sin mirar el plazo. Entre el vencimiento y su registro, quien
-  tiene acceso institucional lo conserva, `GET ranches/` muestra `WITHDRAWAL_PENDING` mientras
-  `GET R/affiliations/` muestra `ENDED`, y los partos nuevos siguen yendo a revisión
-  institucional. Por eso **el comando `vencer_bajas_afiliacion` tiene que estar programado**
-  (ver «Comando de vencimiento»); el ajuste de esos módulos queda por acordar con sus autores.
+- **Baja efectiva en módulos compartidos.** La política común, listados de ranchos,
+  altas y partos respetan `withdrawal_due_at` aunque el comando aún no haya materializado
+  el archivo. El comando sigue siendo necesario para registrar la salida y su expediente.
 - **Códigos de perfil**: la autorización usa el catálogo de API-009, cuyos códigos
   (`EVALUATOR_TECH`, `PRIVATE_VET`, `ASSOCIATION_VET`) difieren de los de DOC-002 §1.6.2
   (`EVALUATOR`, `PRIVATE_VETERINARIAN`, `ASSOCIATION_VETERINARIAN`). Hay que alinear el contrato o
@@ -1219,9 +1212,9 @@ ya tratan la baja como terminada.
 - **Expediente congelado por asociación**: `S/archives/` evalúa `affiliation.read_frozen_archive`
   en el ámbito de la asociación y la vista limita el archivo a esa asociación. No usa la variante
   por rancho, fecha del hecho y sección de API-009, pensada para consultar hechos sueltos.
-- **Sin acreditación profesional en estas rutas**: API-009 ya verifica acreditaciones, pero por
-  rancho; para las rutas de la asociación no hay lector, así que la política deniega a técnicos y
-  veterinarios institucionales.
+- **Ámbito profesional.** Las rutas institucionales exigen acreditación verificable en
+  los ranchos asignados; técnicos sin asignación no ven expedientes ni resuelven solicitudes.
+  La persistencia de asignaciones y el catálogo 1.1 dependen de API-014.
 - **Con API-006** (ya en `testing`) sin credenciales se responde el 401 del contrato. Las pruebas
   de afiliación siguen autenticando con `force_authenticate`, no con la sesión JWT real.
 - **`Operacion.device_id` nulo: desviación de MODELO_DE_DATOS** (tabla de `Operacion`, donde
@@ -1244,19 +1237,11 @@ ya tratan la baja como terminada.
 - **Calendario de días inhábiles por definir**: la lista configurable está vacía por omisión.
 - **Plazo de conservación del archivo** pendiente de DOC-007 (REGLAS 7.1): no se borra nada ni hay
   vencimiento del archivo.
-- **Regla de nacimientos: hay dos y no coinciden.** `services.regla_edicion_nacimiento` (esta
-  entrega) decide por la fecha de registro del parto frente a `active_from` y respeta el plazo de
-  la baja, pero ninguna ruta la llama todavía. API-012 ya aplica la suya: `apps/animals/parentage.py`
-  y `apps/animals/views.py` protegen la filiación cuando `active_from` es anterior o igual a la
-  fecha de nacimiento (fecha del hecho, sin mirar el plazo), y `apps/reproduction/births.py` manda
-  a revisión institucional los partos de un rancho afiliado. Un parto ocurrido antes de la
-  afiliación y registrado durante ella se puede editar directamente según API-012 y exige
-  corrección institucional según esta regla. Falta decidir una sola (API-025/026).
-- **Trámites de API-012 que no se cierran al salir.** Al terminar la afiliación solo se cierran
-  los trámites de esta entrega (altas pendientes con esa asociación). Las solicitudes de cambio de
-  filiación pendientes (`ParentageChangeRequest`) y los partos en revisión institucional
-  (`BirthReview`) quedan como estaban, aunque REGLAS 2.4 pide cerrar o remitir expresamente los
-  trámites pendientes. Cerrarlos toca modelos de API-012 y queda por acordar.
+- **Regla de nacimientos unificada.** La filiación consulta `requiere_correccion_animal`:
+  registro central del parto/animal frente a la vigencia efectiva de la afiliación.
+- **Trámites productivos al salir.** Filiaciones pendientes se remiten (`REFERRED`) y
+  partos institucionales conservan captura y estado En revisión con motivo
+  `AFFILIATION_ENDED_OWNER_REVIEW`; la decisión del dueño pertenece a la ruta de API-027.
 - **Identidad del expediente derivada**: el `id` del expediente congelado tiene forma de UUID v4
   pero se deriva de la afiliación con SHA-256 (`services.identidad_del_archivo`), no se genera al
   azar como pide ADR-008 para los identificadores nuevos. Es lo que permite que `S/archives/`
@@ -1420,3 +1405,6 @@ Estado actual: el `Dockerfile` especifica dos workers sin activar explícitament
 Antes de compartir un entorno, genera una clave con python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())", guárdala en DJANGO_SECRET_KEY y configura las credenciales y los hosts de ese entorno. .env queda excluido de Git; nunca lo publiques.
 
 Las reglas de producto están en el [SRS de OviDocs](https://github.com/OviApp-UAG/OviDocs/blob/main/requerimientos/REQUERIMIENTOS.md). Trabaja en una rama por cambio y abre un PR hacia testing conforme al flujo del equipo.
+
+Correcciones de revisión API-013: se escribieron regresiones de corte efectivo,
+registro central y remisión sin pérdida de capturas. No se ejecutaron pruebas en esta revisión.

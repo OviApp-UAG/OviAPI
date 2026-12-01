@@ -83,7 +83,7 @@ def _exigir_sesion(usuario):
 
 
 def _evaluar(usuario, ambito, permiso, ahora, **contexto):
-    return evaluate_access(usuario, ambito, permiso, now=ahora, **contexto)
+    return evaluate_access(usuario, ambito, permiso, now=ahora, accreditation_reader=LectorInstitucional(), **contexto)
 
 
 def _exigir(usuario, ambito, permiso, ahora, **contexto):
@@ -200,6 +200,9 @@ def autorizar_historial_rancho(usuario, rancho_id, ahora=None):
             ranch_id=rancho_id, association_id__in=revisadas, status__in=ESTADOS_EN_CURSO,
         ).filter(Q(withdrawal_due_at__isnull=True) | Q(withdrawal_due_at__gt=ahora))
         asociaciones = sorted(set(en_curso.values_list('association_id', flat=True)))
+        asociaciones = [value for value in asociaciones
+                        if ranchos_asignados(usuario, value, ahora) is None
+                        or rancho_id in ranchos_asignados(usuario, value, ahora)]
         if asociaciones:
             return _rancho(rancho_id), asociaciones
     if vinculado_al_rancho:
@@ -245,5 +248,39 @@ def autorizar_resolver(usuario, solicitud, ahora=None):
         usuario, _ambito_asociacion(solicitud.association_id), PERMISO_REVISION, ahora,
         requester_id=solicitud.requested_by_id,
     )
+    assigned = ranchos_asignados(usuario, solicitud.association_id, ahora)
+    if assigned is not None and solicitud.ranch_id not in assigned:
+        raise NoEncontrado()
     if es_dueno(usuario, solicitud.ranch_id, ahora):
         raise PermisoDenegado()
+
+
+def ranchos_asignados(usuario, asociacion_id, ahora=None):
+    """None corresponde al administrador; profesionales reciben solo ámbitos acreditados."""
+    from apps.accounts.credentials import DatabaseAccreditationReader
+    links = vinculos_vigentes(usuario, ahora).filter(scope_type='ASSOCIATION', association_id=asociacion_id)
+    if links.filter(profile=ProfileCode.ASSOCIATION_ADMIN.value).exists():
+        return None
+    allowed = set()
+    for link in links:
+        assignments = getattr(link, 'delegated_ranches', None)
+        if assignments is None:
+            continue
+        for ranch_id in assignments.values_list('pk', flat=True):
+            if not DatabaseAccreditationReader().is_verified(usuario, Scope(ScopeKind.RANCH, ranch_id)):
+                continue
+            if link.profile == ProfileCode.ASSOCIATION_VET.value and not vinculos_vigentes(usuario, ahora).filter(
+                    ranch_id=ranch_id, scope_type='RANCH', profile=ProfileCode.ASSOCIATION_VET.value).exists():
+                continue
+            allowed.add(ranch_id)
+    return allowed
+
+
+class LectorInstitucional:
+    def is_verified(self, actor, scope):
+        from apps.accounts.credentials import DatabaseAccreditationReader
+        if scope.kind is ScopeKind.RANCH:
+            return DatabaseAccreditationReader().is_verified(actor, scope)
+        if scope.kind is ScopeKind.ASSOCIATION:
+            return bool(ranchos_asignados(actor, scope.id))
+        return False

@@ -22,9 +22,8 @@ como terminada en toda lectura de las rutas de afiliación (estado efectivo calc
 escribir) y toda acción institucional sobre ella primero la termina de forma atómica e
 idempotente (``vencer_si_corresponde``). El comando ``vencer_bajas_afiliacion`` hace lo mismo
 para todas. En ambos casos ``ended_at`` es la fecha límite exacta, no el instante en que se
-materializa. Fuera de este módulo (política de API-009, ranchos de API-011, animales y partos de
-API-012) se lee ``status`` sin mirar el plazo: hasta que el término se registre, esas lecturas
-siguen viendo WITHDRAWAL_PENDING. Por eso el comando debe estar programado.
+materializa. La política común, ranchos, altas y partos calculan también el corte efectivo;
+el comando materializa el expediente y la auditoría sin prolongar el acceso institucional.
 """
 
 import hashlib
@@ -777,6 +776,7 @@ def _terminar(afiliacion, solicitud_baja, *, ended_at, actor, regla, motivo, ope
     ).exclude(pk=solicitud_baja.pk).select_related('afiliacion').order_by('id')
     for pendiente in abiertas:
         _cancelar_por_sistema(pendiente, pendiente.afiliacion, REGLA_CIERRE_SALIDA, ended_at)
+    _remitir_tramites_productivos(afiliacion, ended_at)
     archivo = ArchivoAfiliacion.objects.create(
         id=identidad_del_archivo(afiliacion.pk),
         afiliacion=afiliacion, ranch_id=afiliacion.ranch_id, association_id=afiliacion.association_id,
@@ -1045,6 +1045,7 @@ def construir_instantanea(afiliacion, en):
     decide con esos mismos valores en ``en``. Los trámites (``PROCEDURES``) son los de esta
     afiliación con su estado al cerrarla, que el propio término fija.
     """
+    from apps.auditing.history import freeze_business_history
     secciones = list(afiliacion.shared_sections)
     rancho = Ranch.objects.get(pk=afiliacion.ranch_id)
     dia = en.astimezone(ZONA_INSTITUCIONAL).date()
@@ -1065,6 +1066,7 @@ def construir_instantanea(afiliacion, en):
             'resolved_at': instante(s.resolved_at),
         } for s in Solicitud.objects.filter(afiliacion=afiliacion).order_by('requested_at', 'id')]}
     return {
+        'history': freeze_business_history(afiliacion.ranch_id, en, secciones),
         'schema_version': ESQUEMA_ARCHIVO,
         'as_of': instante(en),
         'ranch_id': str(rancho.pk),
@@ -1118,3 +1120,37 @@ def regla_edicion_nacimiento(*, rancho_id, registrado_en, en=None):
 def regla_edicion_parto(parto, en=None):
     """Atajo de ``regla_edicion_nacimiento`` para un ``Parto`` guardado (API-025/026)."""
     return regla_edicion_nacimiento(rancho_id=parto.ranch_id, registrado_en=parto.created_at, en=en)
+
+
+def requiere_correccion_animal(rancho_id, animal):
+    """La protección sigue el registro central del nacimiento, nunca una fecha editable."""
+    from apps.reproduction.models import CriaParto
+    birth = CriaParto.objects.filter(animal=animal).exclude(birth__status='ANNULLED').select_related('birth').first()
+    registered = birth.birth.created_at if birth is not None else animal.registered_at
+    return regla_edicion_nacimiento(rancho_id=rancho_id, registrado_en=registered).requiere_correccion_institucional
+
+
+def _remitir_tramites_productivos(afiliacion, ended_at):
+    """La salida conserva las capturas y remite su revisión al dueño, con rastro."""
+    from apps.animals.domain_models import ParentageChangeRequest
+    from apps.reproduction.reservation_models import BirthReview
+    candidates = (
+        (ParentageChangeRequest.objects.filter(ranch_id=afiliacion.ranch_id, status='PENDING'),
+         {'status': 'REFERRED'}),
+        (BirthReview.objects.filter(ranch_id=afiliacion.ranch_id, status='UNDER_REVIEW',
+                                   reason='INSTITUTIONAL_REVIEW'),
+         {'reason': 'AFFILIATION_ENDED_OWNER_REVIEW'}),
+    )
+    for queryset, changes in candidates:
+        queryset = queryset.filter(created_at__gte=afiliacion.active_from, created_at__lte=ended_at)
+        for record in queryset.select_for_update().order_by('id'):
+            before = {field: getattr(record, field) for field in changes}
+            version = record.version
+            for field, value in changes.items():
+                setattr(record, field, value)
+            _guardar(record, list(changes), None)
+            registrar_auditoria(
+                ambito=ambito_rancho(afiliacion.ranch_id), recurso=record, accion='UPDATE',
+                regla_sistema=REGLA_CIERRE_SALIDA, version_antes=version,
+                version_despues=record.version, antes=before, despues=changes,
+            )

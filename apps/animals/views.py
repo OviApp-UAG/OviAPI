@@ -64,9 +64,8 @@ class CompletionView(DomainAPIView):
                 'role', 'kind', 'parent_id', 'external_parent_id', 'certainty', 'reason'))
             from apps.associations.models import Afiliacion
             from django.db.models import Q
-            protected = animal.birth_date is not None and Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).filter(
-                Q(active_from__isnull=True) | Q(active_from__date__lte=animal.birth_date),
-            ).exists()
+            from apps.associations.services import requiere_correccion_animal
+            protected = requiere_correccion_animal(ranch.pk, animal)
             if protected:
                 row = ParentageChangeRequest.objects.create(**metadata(request.user), ranch=ranch, animal=animal,
                     resource_version=animal.version, proposed=json_data(values['values']), reason=values['motivo'])

@@ -36,10 +36,9 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False):
         raise RuntimeError('La filiación se escribe dentro de una transacción.')
     _advisory_lock('parentage-graph', 'global')
     child = Animal.objects.select_for_update().get(pk=animal.pk)
-    if not initial and child.birth_date is not None:
-        protected = Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).filter(
-            Q(active_from__isnull=True) | Q(active_from__date__lte=child.birth_date),
-        ).exists()
+    if not initial:
+        from apps.associations.services import requiere_correccion_animal
+        protected = requiere_correccion_animal(ranch.pk, child)
         if protected:
             raise StateConflict()
     rows = Parentage.objects.filter(active=True)

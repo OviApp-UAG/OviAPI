@@ -194,6 +194,9 @@ class RanchosAsociacionView(VistaAfiliacion):
         consulta = A.anotar_estado_afiliacion(
             Afiliacion.objects.filter(association=asociacion).filter(A.q_viva(ahora)).select_related('ranch'), ahora,
         )
+        assigned = P.ranchos_asignados(request.user, association_id, ahora)
+        if assigned is not None:
+            consulta = consulta.filter(ranch_id__in=assigned)
         nombre = self.parametro('nombre')
         if nombre:
             consulta = consulta.filter(ranch__name__icontains=nombre)
@@ -219,6 +222,9 @@ class SolicitudesAsociacionView(VistaAfiliacion):
             Solicitud.objects.filter(association=asociacion).select_related('afiliacion', 'requested_by', 'resolved_by'),
             ahora,
         )
+        assigned = P.ranchos_asignados(request.user, association_id, ahora)
+        if assigned is not None:
+            consulta = consulta.filter(ranch_id__in=assigned)
         estado = self.parametro('status')
         if estado:
             consulta = consulta.filter(estado_efectivo=estado)

@@ -1,3 +1,5 @@
+from apps.associations.services import q_viva
+from django.utils import timezone
 from django.db import transaction
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
@@ -32,7 +34,7 @@ def submit(actor, ranch_id, values, device_id, request_id):
             raise IdempotencyConflict()
         return previous.response_data, 202
     today = ranch_today(ranch)
-    affiliated = Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).exists()
+    affiliated = Afiliacion.objects.filter(ranch=ranch).filter(q_viva(timezone.now())).exists()
     reason = None
     if Parto.objects.filter(mother=stay.animal, ranch=ranch, effective_date=values['fecha_efectiva']).exclude(status='ANNULLED').exists() and previous is None:
         reason = 'POSSIBLE_DUPLICATE'

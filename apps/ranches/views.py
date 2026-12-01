@@ -72,7 +72,7 @@ class RanchCollectionView(RanchAPIView):
         permitted_ids = filter_authorized_ranch_ids(request.user, PermissionCode.RANCH_READ)
         queryset = Ranch.objects.filter(pk__in=permitted_ids).prefetch_related(Prefetch(
             'afiliaciones',
-            queryset=Afiliacion.objects.filter(status__in=ranches.CURRENT_AFFILIATIONS),
+            queryset=Afiliacion.objects.filter(ranches.q_current_affiliation(timezone.now())),
             to_attr='current_affiliations',
         ))
         name = request.query_params.get('nombre')

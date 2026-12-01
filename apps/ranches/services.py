@@ -134,7 +134,7 @@ def base_data(record):
 def ranch_data(ranch, *, private=False):
     current = getattr(ranch, 'current_affiliations', None)
     affiliation = (
-        ranch.afiliaciones.filter(status__in=CURRENT_AFFILIATIONS).first()
+        ranch.afiliaciones.filter(q_current_affiliation(timezone.now())).first()
         if current is None else next(iter(current), None)
     )
     result = {
@@ -381,7 +381,7 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
             user=actor, scope_type='ASSOCIATION', profile='ASSOCIATION_VET', status='ACTIVE',
             valid_from__lte=now,
             association_id__in=Afiliacion.objects.filter(
-                ranch=ranch, status__in=CURRENT_AFFILIATIONS).values('association_id'),
+                ranch=ranch).filter(q_current_affiliation(now)).values('association_id'),
         ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now)).exists():
             raise PermissionDenied()
         if Vinculo.objects.filter(ranch=ranch, user=actor, status='ACTIVE').exists():
@@ -453,3 +453,8 @@ def revoke_member(actor, ranch_id, member_id, values, request_id, *, authorizati
         record_operation=record, request_id=request_id,
     )
     return member_data(revoked)
+
+
+def q_current_affiliation(now):
+    from apps.associations.services import q_viva
+    return q_viva(now)

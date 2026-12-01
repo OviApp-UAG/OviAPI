@@ -1,3 +1,4 @@
+from apps.associations.services import q_viva
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 from django.utils import timezone
@@ -54,7 +55,7 @@ def register_purchase(actor, ranch, values):
     declared = {item['field']: item for item in values.get('faltantes', [])}
     if not missing <= declared.keys():
         raise ValidationError({'faltantes': 'Explica explícitamente los datos desconocidos: ' + ', '.join(sorted(missing - declared.keys()))})
-    if values['motivo_ingreso'] == 'REGULARIZATION' and Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).exists():
+    if values['motivo_ingreso'] == 'REGULARIZATION' and Afiliacion.objects.filter(ranch=ranch).filter(q_viva(timezone.now())).exists():
         raise StateConflict()
     animal = Animal.objects.create(**metadata(actor), sex='UNKNOWN' if values['sexo'] == 'UNDETERMINED' else values['sexo'],
         breed_code=values['raza_codigo'], color_code=values['color_codigo'], registered_at=timezone.now(),
