@@ -41,6 +41,16 @@ class Offer(BaseRegistro):
     association = models.ForeignKey(
         'core.Association', on_delete=models.PROTECT, null=True, blank=True, related_name='offers',
     )
+    # La afiliación y el vínculo exactos que sostenían la publicación. Si cualquiera de los dos
+    # se retira, la oferta deja de estar disponible y no revive con una afiliación o una
+    # concesión posteriores: hay que volver a confirmarla.
+    affiliation = models.ForeignKey(
+        'core.Afiliacion', on_delete=models.PROTECT, null=True, blank=True, related_name='offers',
+    )
+    publisher_link = models.ForeignKey(
+        'core.Vinculo', on_delete=models.PROTECT, null=True, blank=True, related_name='published_offers',
+    )
+    publisher_access_revision = models.PositiveIntegerField(null=True, blank=True)
     # Campos del animal que el dueño eligió mostrar y su valor fijado al publicar. Lo que
     # cambie después en la ficha (incluso con otro dueño) no modifica la oferta.
     public_fields = models.JSONField(default=list)
@@ -83,6 +93,8 @@ class Offer(BaseRegistro):
             models.CheckConstraint(
                 condition=~Q(status__in=LISTED_STATUSES) | Q(
                     published_at__isnull=False, published_by__isnull=False, association__isnull=False,
+                    affiliation__isnull=False, publisher_link__isnull=False,
+                    publisher_access_revision__isnull=False,
                     contact_consent_by__isnull=False, contact_consent_at__isnull=False,
                     public_snapshot__isnull=False,
                 ),

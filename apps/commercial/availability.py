@@ -6,10 +6,13 @@ Dos piezas:
   por el permiso del dueño que la confirmó y por la afiliación que es su audiencia. La
   lectura de la audiencia solo devuelve ofertas que cumplen las tres (ADR-008: un GET no
   cambia estados).
-- ``on_animal_unavailable``, ``on_permission_withdrawn`` y ``on_audience_ended`` cierran las
-  ofertas en la misma transacción del hecho que las invalida, aunque ningún cliente pulse
-  cerrar. Las llama el servicio que registra ese hecho, con sus bloqueos ya tomados
-  (rancho y animal antes que la oferta).
+- ``on_animal_unavailable`` y ``on_exit`` cierran las ofertas en la misma transacción del
+  hecho que las invalida, aunque ningún cliente pulse cerrar. Las llama
+  ``apps.health.services`` al registrar muerte, salida o cierre de extravío, con el rancho ya
+  bloqueado.
+- ``on_permission_withdrawn`` y ``on_audience_ended`` hacen lo mismo para el retiro de un
+  vínculo y el fin de una afiliación. Todavía no las llama ninguna ruta (README, «API-054»,
+  «Límites»); mientras tanto la lectura ya no muestra esas ofertas.
 """
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
@@ -27,8 +30,12 @@ CONSULT_PERMISSION = PermissionCode.MOVEMENT_READ
 PREPARE_PERMISSION = PermissionCode.MOVEMENT_DRAFT
 PUBLISH_PERMISSION = PermissionCode.MOVEMENT_CONFIRM
 
+#: Una publicación ya confirmada sigue visible hasta que la baja se hace efectiva, pero pedir
+#: la baja detiene nuevas comparticiones (REGLAS §2.4): publicar exige afiliación ``ACTIVE``.
 CURRENT_AFFILIATIONS = ('ACTIVE', 'WITHDRAWAL_PENDING')
-#: Estados del inventario que todavía permiten ofrecer un animal ya publicado.
+PUBLISHABLE_AFFILIATION = 'ACTIVE'
+#: Estados del inventario con los que una oferta ya publicada sigue visible. Publicar y
+#: reservar exigen ``ACTIVE``.
 AVAILABLE_INVENTORY = ('ACTIVE', 'TRANSFER_PENDING')
 
 CLOSURE_REASONS = {
@@ -61,12 +68,15 @@ def with_availability(queryset, now=None):
     stillborn = CriaParto.objects.filter(
         animal=OuterRef('animal_id'), birth_condition='STILLBORN',
     ).exclude(birth__status='ANNULLED')
+    # El mismo vínculo y la misma afiliación con que se publicó, sin cambios desde entonces.
     publisher = active_links(now).filter(
-        user=OuterRef('published_by_id'), ranch=OuterRef('ranch_id'), scope_type='RANCH',
-        profile='OWNER', permissions__contains=[PUBLISH_PERMISSION.value],
+        pk=OuterRef('publisher_link_id'), user=OuterRef('published_by_id'), ranch=OuterRef('ranch_id'),
+        scope_type='RANCH', profile='OWNER', permissions__contains=[PUBLISH_PERMISSION.value],
+        access_revision=OuterRef('publisher_access_revision'),
     )
     audience = Afiliacion.objects.filter(
-        ranch=OuterRef('ranch_id'), association=OuterRef('association_id'), status__in=CURRENT_AFFILIATIONS,
+        pk=OuterRef('affiliation_id'), ranch=OuterRef('ranch_id'), association=OuterRef('association_id'),
+        status__in=CURRENT_AFFILIATIONS,
     )
     return queryset.annotate(
         animal_left=Exists(facts.filter(kind__in=('DEATH', 'EXIT'))),
@@ -124,11 +134,12 @@ def _close(offers, kind, actor, *, movement=None):
 
 
 def on_animal_unavailable(stay, kind, actor, *, movement=None):
-    """Muerte, sacrificio, salida o venta confirmada: cierra toda oferta abierta de la estancia.
+    """Muerte, sacrificio, salida, venta confirmada o extravío cerrado de la estancia.
 
-    Incluye borradores y pausadas: una estancia terminada no puede volver a publicarse.
+    Cierra publicadas, reservadas y pausadas. Un borrador no tiene transición a ``CLOSED``
+    (diagrama «Oferta de un animal»): se queda como borrador que ya no puede publicarse.
     """
-    return _close(Offer.objects.filter(stay=stay), kind, actor, movement=movement)
+    return _close(Offer.objects.filter(stay=stay).exclude(status='DRAFT'), kind, actor, movement=movement)
 
 
 def on_exit(stay, exit_reason, actor, movement):

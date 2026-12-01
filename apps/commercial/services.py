@@ -2,8 +2,10 @@
 
 Cada escritura autoriza otra vez con el rancho bloqueado y guarda el cambio, el acuse y la
 auditoría en una sola transacción (ADR-004, ADR-005). Ninguna lectura escribe (ADR-008).
-El orden de bloqueos es el del resto del dominio: rancho y vínculos, animal, oferta.
+Toda escritura bloquea primero el rancho y sus vínculos, igual que los servicios que
+registran muerte o salida; después toma la oferta y el animal que necesite.
 """
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
@@ -56,17 +58,13 @@ def authorize(actor, ranch_id, mode):
 def audience_associations(actor):
     """Asociaciones de las que la cuenta es miembro autorizado (REGLAS §12 y §2.3).
 
-    Lo es quien pertenece a la asociación con un vínculo institucional vigente y quien
-    consulta movimientos en un rancho con afiliación vigente a ella.
+    La consulta de ofertas es de «miembros con permiso de movimiento o comercial»: quien
+    consulta movimientos en un rancho con afiliación vigente a la asociación. Un vínculo
+    institucional no trae ese permiso en el catálogo 1.0 y por sí solo no es audiencia.
     """
-    institutional = set(availability.active_links().filter(
-        user=actor, scope_type='ASSOCIATION',
+    return set(Afiliacion.objects.filter(
+        ranch_id__in=managed_ranches(actor), status__in=availability.CURRENT_AFFILIATIONS,
     ).values_list('association_id', flat=True))
-    ranches = managed_ranches(actor)
-    affiliated = set(Afiliacion.objects.filter(
-        ranch_id__in=ranches, status__in=availability.CURRENT_AFFILIATIONS,
-    ).values_list('association_id', flat=True))
-    return institutional | affiliated
 
 
 def managed_ranches(actor):
@@ -209,14 +207,16 @@ def list_filters(queryset, managed, params):
         queryset = queryset.filter(status=params['status'])
     if 'municipio' in params:
         queryset = queryset.filter(municipality__iexact=params['municipio'].strip())
-    own = Q(ranch_id__in=managed)
+    # Lo publicado se busca en lo que se fijó al publicar. La ficha solo se mira en borradores
+    # propios de una estancia abierta: tras una salida no revela cambios del nuevo dueño.
+    draft = Q(ranch_id__in=managed, status='DRAFT', stay__status='OPEN')
     if 'raza_codigo' in params:
         value = params['raza_codigo']
-        queryset = queryset.filter((own & Q(animal__breed_code=value)) | Q(public_snapshot__raza_codigo=value))
+        queryset = queryset.filter((draft & Q(animal__breed_code=value)) | Q(public_snapshot__raza_codigo=value))
     if 'sexo' in params:
         value = params['sexo']
         stored = 'UNKNOWN' if value == 'UNDETERMINED' else value
-        queryset = queryset.filter((own & Q(animal__sex=stored)) | Q(public_snapshot__sexo=value))
+        queryset = queryset.filter((draft & Q(animal__sex=stored)) | Q(public_snapshot__sexo=value))
     return queryset
 
 
@@ -246,11 +246,18 @@ def receipt_for(actor, operation_id):
     }
 
 
+def _without_contact_value(data):
+    """El acuse durable no guarda el medio de contacto, igual que la auditoría."""
+    contact = {key: value for key, value in data['contacto_autorizado'].items() if key != 'valor'}
+    return {**data, 'contacto_autorizado': contact}
+
+
 def write(actor, ranch_id, mode, values, kind, target, request_id, change):
     """Autoriza bajo bloqueos y confirma oferta, acuse y auditoría juntos.
 
     ``change(ranch)`` devuelve la oferta y su auditoría (``None`` si no hubo cambio efectivo).
-    Un reintento con la misma identidad devuelve el resultado guardado sin volver a aplicar.
+    Un reintento con la misma identidad vuelve a autorizar y devuelve el resultado guardado
+    sin aplicar nada otra vez; ese resultado no repite el valor del contacto.
     """
     with transaction.atomic():
         authorize(actor, ranch_id, mode)
@@ -260,7 +267,8 @@ def write(actor, ranch_id, mode, values, kind, target, request_id, change):
         if replay is None:
             offer, audit = change(ranch)
             replay = manager_data(load(offer.pk))
-            operation = confirm_operation(actor, ranch, kind, values, fingerprint, offer, replay)
+            operation = confirm_operation(actor, ranch, kind, values, fingerprint, offer,
+                                          _without_contact_value(replay))
             if audit is not None:
                 before = audit.get('before')
                 ContextoAuditoria(
@@ -321,6 +329,23 @@ def _apply_fields(offer, values):
         offer.contact_channel, offer.contact_value = contact['canal'], contact['valor']
 
 
+def _comparable(channel, value):
+    return value if channel == 'PHONE' else value.lower()
+
+
+def _own_contact(actor, channel):
+    """Contacto de la cuenta que su titular puede autorizar; ``None`` si no tiene uno.
+
+    Con la verificación de contactos activa solo cuenta el verificado: un número sin
+    verificar puede ser de otra persona. La demostración sin verificación
+    (``CONTACT_VERIFICATION_REQUIRED=false``) no tiene contactos verificados que exigir.
+    """
+    value, verified = (actor.phone, actor.phone_verified) if channel == 'PHONE' else (actor.email, actor.email_verified)
+    if not value or (settings.CONTACT_VERIFICATION_REQUIRED and not verified):
+        return None
+    return _comparable(channel, value)
+
+
 def create_draft(actor, ranch, values):
     if not EstanciaAnimal.objects.filter(ranch=ranch, animal_id=values['animal_id']).exclude(status='ANNULLED').exists():
         raise NotFound()  # Un animal ajeno responde igual que uno inexistente.
@@ -375,19 +400,25 @@ def publish(actor, ranch, offer_id, values):
     audience = values['audiencia_confirmada']
     if audience['visibilidad'] != offer.visibility:
         raise ValidationError({'audiencia_confirmada': 'La audiencia confirmada no es la de la oferta.'})
-    affiliation = Afiliacion.objects.filter(ranch=ranch, status__in=availability.CURRENT_AFFILIATIONS).first()
+    affiliation = Afiliacion.objects.filter(ranch=ranch, status=availability.PUBLISHABLE_AFFILIATION).first()
     if affiliation is None:
-        # Sin afiliación vigente no existe la audiencia de asociación; no se publica a nadie más.
+        # Sin afiliación activa no existe la audiencia de asociación, y una baja pedida detiene
+        # nuevas comparticiones (REGLAS §2.4). No se publica a nadie más.
         raise StateConflict()
     if affiliation.association_id != audience['association_id']:
         raise ValidationError({'audiencia_confirmada': 'La asociación confirmada no es la del rancho.'})
-    own = actor.phone if offer.contact_channel == 'PHONE' else (actor.email or '').lower()
-    if not own or own != (offer.contact_value if offer.contact_channel == 'PHONE' else offer.contact_value.lower()):
-        raise ValidationError({'contacto_autorizado': 'Solo puedes autorizar un medio de contacto de tu propia cuenta.'})
+    if _own_contact(actor, offer.contact_channel) != _comparable(offer.contact_channel, offer.contact_value):
+        raise ValidationError({'contacto_autorizado': 'Solo puedes autorizar un medio de contacto verificado de tu propia cuenta.'})
+    link = availability.active_links().filter(
+        user=actor, ranch=ranch, scope_type='RANCH', profile='OWNER',
+    ).first()
+    if link is None:
+        raise PermissionDenied()
     before, now = _audit_data(offer), timezone.now()
     offer.public_fields = values['campos_publicos_confirmados']
     offer.public_snapshot = _snapshot(stay, offer.public_fields)
-    offer.status, offer.association = 'PUBLISHED', affiliation.association
+    offer.status, offer.association, offer.affiliation = 'PUBLISHED', affiliation.association, affiliation
+    offer.publisher_link, offer.publisher_access_revision = link, link.access_revision
     offer.published_at, offer.published_by = now, actor
     offer.contact_consent_by, offer.contact_consent_at = actor, now
     offer.pause_reason = ''
@@ -416,7 +447,10 @@ def reserve(actor, ranch, offer_id, values):
     if offer.status != 'PUBLISHED':
         raise StateConflict()
     stay = _open_stay(ranch, offer.animal_id)
-    if stay is None or stay.pk != offer.stay_id or _inventory(stay) not in availability.AVAILABLE_INVENTORY:
+    if stay is None or stay.pk != offer.stay_id or _inventory(stay) != 'ACTIVE':
+        raise StateConflict()
+    if availability.unavailable_reasons(load(offer.pk)):
+        # Sin el permiso o la audiencia que la sostenían no hay oferta disponible que reservar.
         raise StateConflict()
     before = _audit_data(offer)
     # Solo cambia la oferta: ni estancia, ni custodio, ni asiento o cobro.

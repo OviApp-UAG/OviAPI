@@ -140,6 +140,10 @@ def resolve_missing(actor, ranch, animal_id, report_id, values):
         kind='RECOVERED' if values['decision'] == 'RECOVERED' else 'MISSING_CLOSED', resolves=report,
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
         effective_date=values['fecha_efectiva'], responsible=require_responsible(ranch.pk, values['responsable_id']), reason=values['motivo'])
+    if row.kind == 'MISSING_CLOSED':
+        # RF-21: un extravío cerrado es una salida confirmada (REGLAS §7.3); la oferta se cierra.
+        from apps.commercial.availability import on_animal_unavailable
+        on_animal_unavailable(stay, 'EXIT', actor)
     return row, {'id': str(row.pk), 'version': row.version, 'decision': values['decision'], 'fecha_efectiva': row.effective_date, 'report_id': str(report.pk)}
 
 

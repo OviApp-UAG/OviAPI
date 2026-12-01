@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, connection, connections, transaction
-from django.test import SimpleTestCase, TestCase, TransactionTestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import resolve
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -20,6 +20,7 @@ from rest_framework.test import APIClient
 from apps.accounts.test_helpers import authenticate_client
 from apps.animals.domain_models import AnimalFact
 from apps.animals.models import Animal, EstanciaAnimal
+from apps.animals.movement_models import TransferProposal, TransferProposalMember
 from apps.animals.projections import state_input
 from apps.associations.models import Afiliacion, Association
 from apps.auditing.models import Auditoria
@@ -195,7 +196,10 @@ class OfferLifecycleTests(OfferBase, TestCase):
         self.assertEqual((receipt['operation_id'], receipt['status'], receipt['resource_id'], receipt['resource_version']),
                          (data['operation_id'], 'CONFIRMED', body['data']['id'], 1))
         again = self.client.post(self.offers, data, format='json')
-        self.assertEqual((again.status_code, again.json()['data'], again.json()['meta']['receipt']), (201, body['data'], receipt))
+        # El reintento devuelve el resultado guardado; el acuse durable no conserva el teléfono.
+        stored = {**body['data'], 'contacto_autorizado': {'canal': 'PHONE', 'consentimiento': False}}
+        self.assertEqual((again.status_code, again.json()['data'], again.json()['meta']['receipt']), (201, stored, receipt))
+        self.assertNotIn(self.owner.phone, str(list(Operacion.objects.values_list('response_data', flat=True))))
         changed = self.client.post(self.offers, {**data, 'municipio': 'Tala'}, format='json')
         self.assertEqual((changed.status_code, changed.json()['error']['code']), (409, 'IDEMPOTENCY_CONFLICT'))
         self.assertEqual(Offer.objects.count(), 1)
@@ -288,15 +292,15 @@ class OfferLifecycleTests(OfferBase, TestCase):
             self.assertNotIn(private, text)
         # La ficha del animal sigue cerrada para quien solo es audiencia.
         self.assertEqual(buyer.get(f'{self.root}/animals/{self.animal.pk}/').status_code, 404)
-        # Miembro institucional de la asociación: audiencia. Rancho de otra asociación o sin afiliar: no.
+        # No son audiencia: un vínculo institucional sin consulta de movimientos (catálogo 1.0),
+        # un rancho sin afiliar ni un rancho de otra asociación.
         admin = seed_user('Administración QA')
         Vinculo.objects.create(user=admin, association=self.association, scope_type='ASSOCIATION', profile='ASSOCIATION_ADMIN',
             status='ACTIVE', permissions=['affiliation.read_shared'], valid_from=timezone.now() - timedelta(days=1))
-        self.assertEqual([row['id'] for row in self.listed(client_for(admin))], [offer['id']])
         independent, _ = seed_owner()
         elsewhere, other_ranch = seed_owner()
         affiliate(other_ranch, Association.objects.create(name='Otra asociación QA'), elsewhere)
-        for user in (independent, elsewhere):
+        for user in (admin, independent, elsewhere):
             client = client_for(user)
             self.assertEqual(self.listed(client), [])
             self.assertEqual(client.get(f'/api/v1/offers/{offer["id"]}/').status_code, 404)
@@ -314,8 +318,11 @@ class OfferLifecycleTests(OfferBase, TestCase):
                              (f'?association_id={uuid4()}', False)]:
             with self.subTest(query=query):
                 self.assertEqual([row['id'] for row in self.listed(buyer, query)], [offer['id']] if found else [])
-        # El rancho publicador sí filtra por la raza de su propio animal.
-        self.assertEqual(len(self.listed(self.client, '?raza_codigo=PELIBUEY')), 1)
+        # El rancho publicador busca lo publicado igual que la audiencia, y sus borradores por la ficha.
+        self.assertEqual(self.listed(self.client, '?raza_codigo=PELIBUEY'), [])
+        second, _ = seed_animal(self.owner, self.ranch, folio='QA-2')
+        draft = self.draft(animal_id=str(second.pk))
+        self.assertEqual([row['id'] for row in self.listed(self.client, '?raza_codigo=PELIBUEY')], [draft['id']])
         for query in ('?precio=1', '?status=SOLD', '?sexo=', '?association_id=1', '?sexo=FEMALE&sexo=MALE'):
             with self.subTest(query=query):
                 self.assertEqual(buyer.get('/api/v1/offers/' + query).status_code, 400)
@@ -395,6 +402,34 @@ class OfferLifecycleTests(OfferBase, TestCase):
         closed = self.step(offer, 'close', {'motivo_cierre': 'Venta confirmada al comprador', 'movement_id': str(sale.pk)})['data']
         self.assertEqual((closed['cierre']['tipo'], closed['cierre']['movement_id']), ('SALE', str(sale.pk)))
 
+    def test_only_a_verified_own_contact_is_published(self):
+        # El teléfono de la cuenta está sin verificar: puede ser de otra persona y no se publica.
+        get_user_model().objects.filter(pk=self.owner.pk).update(
+            email='dueno.qa@example.com', email_verified=True, phone_verified=False)
+        offer = self.draft()
+        self.assertIn('contacto_autorizado', str(self.step(offer, 'publish', self.confirmation(), 400)['error']))
+        self.assertEqual(Offer.objects.get().status, 'DRAFT')
+        offer = self.send('patch', f'{self.offers}{offer["id"]}/', {'base_version': 1,
+            'contacto_autorizado': {'canal': 'EMAIL', 'valor': 'dueno.qa@example.com', 'consentimiento': True}}, 200)['data']
+        published = self.step(offer, 'publish', self.confirmation())['data']
+        self.assertEqual(published['contacto_autorizado'], {'canal': 'EMAIL', 'valor': 'dueno.qa@example.com', 'consentimiento': True})
+
+    @override_settings(CONTACT_VERIFICATION_REQUIRED=False)
+    def test_demo_without_contact_verification_accepts_the_account_contact(self):
+        get_user_model().objects.filter(pk=self.owner.pk).update(phone_verified=False)
+        self.assertEqual(self.published()['status'], 'PUBLISHED')
+
+    def test_retry_after_losing_access_gets_no_stored_result(self):
+        worker, client = self.worker()
+        data = {'operation_id': str(uuid4()), **self.draft_data()}
+        self.assertEqual(client.post(self.offers, data, format='json').status_code, 201)
+        Vinculo.objects.filter(user=worker).update(permissions=['ranch.read'])
+        self.assertEqual(client.post(self.offers, data, format='json').status_code, 403)
+        Vinculo.objects.filter(user=worker).update(status='REVOKED', valid_until=timezone.now())
+        denied = client.post(self.offers, data, format='json')
+        self.assertEqual(denied.status_code, 404)
+        self.assertNotIn('data', denied.json())
+
     def test_reads_never_write(self):
         offer = self.published()
         _, buyer = self.buyer()
@@ -471,16 +506,69 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
         self.assertEqual(self.closed(), ('CLOSED', 'SLAUGHTER', None))
         self.assert_withdrawn()
 
-    def test_donation_closes_as_exit_and_drafts_close_too(self):
+    def test_donation_closes_as_exit_and_a_draft_is_never_closed(self):
         second, _ = seed_animal(self.owner, self.ranch, folio='QA-2')
         draft = self.draft(animal_id=str(second.pk))
         self.exit('DONATION')
         self.assertEqual(self.closed(), ('CLOSED', 'EXIT', None))
-        self.assertEqual(Offer.objects.get(pk=draft['id']).status, 'DRAFT')  # Otro animal no se toca.
         self.animal = second
         self.exit('DONATION')
+        # El diagrama no tiene DRAFT → CLOSED: el borrador queda, pero ya no puede publicarse.
         row = Offer.objects.get(pk=draft['id'])
-        self.assertEqual((row.status, row.closure_kind), ('CLOSED', 'EXIT'))
+        self.assertEqual((row.status, row.closure_kind), ('DRAFT', ''))
+        self.assertEqual(self.step(draft, 'publish', self.confirmation(), 409)['error']['code'], 'STATE_CONFLICT')
+
+    def test_paused_offer_also_closes_when_the_animal_dies(self):
+        self.step(self.offer, 'pause', {'motivo': 'Se revisa el precio con el dueño'})
+        self.kill()
+        self.assertEqual(self.closed(), ('CLOSED', 'DEATH', None))
+
+    def test_closed_missing_report_closes_the_offer(self):
+        report = self.send('post', f'{self.root}/animals/{self.animal.pk}/missing-reports/',
+            {'fecha_efectiva': self.today, 'responsable_id': str(self.owner.public_id), 'motivo': 'No apareció en el conteo'}, 201)['data']
+        self.assertEqual(self.closed(), ('PUBLISHED', '', None))
+        self.send('post', f'{self.root}/animals/{self.animal.pk}/missing-reports/{report["id"]}/resolve/',
+            {'base_version': 1, 'decision': 'CLOSED', 'fecha_efectiva': self.today,
+             'responsable_id': str(self.owner.public_id), 'motivo': 'Se da por perdido tras la búsqueda'}, 200)
+        self.assertEqual(self.closed(), ('CLOSED', 'EXIT', None))
+        self.assert_withdrawn()
+
+    def test_pending_transfer_keeps_the_offer_but_blocks_a_new_reservation(self):
+        _, destination = seed_owner()
+        proposal = TransferProposal.objects.create(origin=self.ranch, destination=destination, status='PENDING_ACCEPTANCE',
+            proposed_at=timezone.now() - timedelta(hours=1), expires_at=timezone.now() + timedelta(days=7))
+        TransferProposalMember.objects.create(proposal=proposal, animal=self.animal, origin_stay=self.stay, origin_resource_version=1)
+        self.assertEqual(len(self.listed(self.buyer_client)), 1)
+        mine = self.client.get(f'/api/v1/offers/{self.offer["id"]}/').json()['data']
+        self.assertEqual(self.step(mine, 'reserve', {}, 409)['error']['code'], 'STATE_CONFLICT')
+
+    def test_requested_withdrawal_stops_new_publications_but_keeps_the_confirmed_one(self):
+        Afiliacion.objects.filter(pk=self.affiliation.pk).update(status='WITHDRAWAL_PENDING')
+        self.assertEqual(len(self.listed(self.buyer_client)), 1)
+        mine = self.client.get(f'/api/v1/offers/{self.offer["id"]}/').json()['data']
+        paused = self.step(mine, 'pause', {'motivo': 'Se pidió la baja de la asociación'})['data']
+        # Pedir la baja detiene nuevas comparticiones opcionales (REGLAS §2.4).
+        self.assertEqual(self.step(paused, 'publish', self.confirmation(), 409)['error']['code'], 'STATE_CONFLICT')
+        self.assertEqual(Offer.objects.get().status, 'PAUSED')
+
+    def test_a_withdrawn_offer_does_not_come_back_by_itself(self):
+        link = Vinculo.objects.get(user=self.owner, ranch=self.ranch)
+        Vinculo.objects.filter(pk=link.pk).update(permissions=['ranch.read', 'movement.read'], access_revision=link.access_revision + 1)
+        self.assert_withdrawn()
+        # Devolver el permiso no vuelve a publicar lo que se retiró.
+        Vinculo.objects.filter(pk=link.pk).update(permissions=link.permissions, access_revision=link.access_revision + 2)
+        self.assert_withdrawn()
+        # Terminar la afiliación y afiliarse otra vez tampoco.
+        Afiliacion.objects.filter(pk=self.affiliation.pk).update(status='ENDED', ended_at=timezone.now())
+        affiliate(self.ranch, self.association, self.owner)
+        self.assert_withdrawn()
+        mine = self.client.get(f'/api/v1/offers/{self.offer["id"]}/').json()['data']
+        self.assertEqual((mine['status'], mine['no_disponible_por']), ('PUBLISHED', ['PUBLISHER_PERMISSION', 'AUDIENCE']))
+        self.assertEqual(self.step(mine, 'reserve', {}, 409)['error']['code'], 'STATE_CONFLICT')
+        # Solo una nueva confirmación del dueño la restablece.
+        paused = self.step(mine, 'pause', {'motivo': 'Se vuelve a confirmar la publicación'})['data']
+        self.step(paused, 'publish', self.confirmation())
+        self.assertEqual(len(self.listed(self.buyer_client)), 1)
 
     def test_failed_exit_does_not_close_the_offer(self):
         self.animal.refresh_from_db()
@@ -574,6 +662,9 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
         # Tras la venta el historial queda en el rancho que publicó, con lo que él confirmó.
         mine = self.client.get(f'/api/v1/offers/{self.offer["id"]}/').json()['data']
         self.assertEqual((mine['animal']['raza_codigo'], mine['status']), ('PELIBUEY', 'CLOSED'))
+        # Sus filtros tampoco leen la ficha que ahora corrige otro dueño.
+        self.assertEqual(self.listed(self.client, '?raza_codigo=DORPER'), [])
+        self.assertEqual(len(self.listed(self.client, '?raza_codigo=PELIBUEY')), 1)
         new_owner, new_ranch = seed_owner()
         affiliate(new_ranch, self.association, new_owner)
         EstanciaAnimal.objects.create(animal=self.animal, ranch=new_ranch, custodian=new_owner,

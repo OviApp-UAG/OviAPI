@@ -887,8 +887,9 @@ Todas bajo `/api/v1/`. `R` es `ranches/{ranch_id}`.
 
 Las escrituras llevan `operation_id` y las transiciones y ediciones `base_version`.
 Responden con `meta.receipt` (ADR-005: `operation_id`, `status`, `received_at`,
-`resource_id`, `resource_version`). Un reintento idéntico devuelve el resultado
-guardado sin aplicar nada otra vez; la misma identidad con otro contenido es
+`resource_id`, `resource_version`). Un reintento idéntico vuelve a comprobar el
+permiso y devuelve el resultado guardado sin aplicar nada otra vez; ese
+resultado guardado no repite el valor del contacto. La misma identidad con otro contenido es
 `409 IDEMPOTENCY_CONFLICT`; una versión vieja es `409 VERSION_CONFLICT` y una
 transición que el estado no admite es `409 STATE_CONFLICT`. La autorización se
 repite con el rancho bloqueado, y el cambio, el acuse y la auditoría se guardan en
@@ -921,24 +922,31 @@ quien solo es audiencia.
   animal que el dueño confirma mostrar (puede ser vacía). Sus valores se fijan al
   publicar: un cambio posterior en la ficha, incluso de otro dueño, no modifica
   la oferta. Los filtros `raza_codigo` y `sexo` solo encuentran ofertas que
-  publicaron ese campo.
+  publicaron ese campo, también para el rancho publicador; la ficha solo se
+  consulta en sus borradores de una estancia abierta.
 - **Audiencia.** `audiencia_confirmada` es `{visibilidad, association_id}` y debe
-  coincidir con la afiliación vigente del rancho. Sin afiliación vigente no hay a
-  quién publicar: `409 STATE_CONFLICT`.
+  coincidir con la afiliación activa del rancho. Sin afiliación activa no hay a
+  quién publicar, y una baja pedida detiene nuevas comparticiones (REGLAS §2.4):
+  `409 STATE_CONFLICT`. Lo ya publicado sigue visible hasta que la baja se hace
+  efectiva.
 - **Consentimiento.** El contacto que se publica debe ser el teléfono o el correo
-  de la cuenta del dueño que confirma; ese acto es su consentimiento y queda
-  registrado. El consentimiento escrito en un borrador por otra persona no
-  publica el contacto de nadie. `descripcion` y `nota_reserva` rechazan teléfonos
-  y correos escritos a mano. La auditoría anota que el contacto cambió, sin
-  copiar su valor.
+  verificado de la cuenta del dueño que confirma; ese acto es su consentimiento y
+  queda registrado. Un contacto sin verificar puede ser de otra persona y no se
+  publica (con `CONTACT_VERIFICATION_REQUIRED=false`, la demostración sin
+  verificación, se acepta el contacto de la cuenta). El consentimiento escrito
+  en un borrador por otra persona no publica el contacto de nadie. `descripcion`
+  y `nota_reserva` rechazan teléfonos y correos escritos a mano. Ni la auditoría
+  ni el acuse durable copian el valor del contacto.
 - **Fotos.** `photo_ids` son archivos confirmados del mismo rancho con propósito
   `COMMERCIAL`; publicar exige al menos uno. Se devuelven identificadores, nunca
   una URL.
 
-Quién es audiencia de una oferta `ASSOCIATION`: las cuentas con un vínculo
-institucional vigente en esa asociación y los miembros con consulta de
-movimientos de un rancho con afiliación vigente a ella. El rancho publicador ve
-además su historial completo, `disponible` y `no_disponible_por`.
+Quién es audiencia de una oferta `ASSOCIATION`: los miembros con consulta de
+movimientos de un rancho con afiliación vigente a esa asociación (REGLAS §2.3:
+«miembros con permiso de movimiento o comercial»). Un vínculo institucional de
+la asociación no trae ese permiso en el catálogo 1.0 y por sí solo no es
+audiencia. El rancho publicador ve además su historial completo, `disponible` y
+`no_disponible_por`.
 
 ### Permisos
 
@@ -968,22 +976,33 @@ aunque ningún cliente pulse cerrar:
 | Venta externa (`R/external-exits/`) | `apps.health.services.external_exit` | `SALE`, enlazada al movimiento |
 | Sacrificio | `external_exit` | `SLAUGHTER` |
 | Donación u otra salida | `external_exit` | `EXIT` |
+| Extravío cerrado (`resolve/` con `CLOSED`) | `apps.health.services.resolve_missing` | `EXIT` |
 
-El cierre incluye borradores y pausadas de esa estancia, queda auditado con la
-persona que registró el hecho y, si falla, revierte el hecho. Un cierre manual
-con `movement_id` exige una salida por venta vigente de esa misma estancia: no
-se registra una venta inexistente.
+El cierre alcanza publicadas, reservadas y pausadas de esa estancia. Un borrador
+no tiene transición a `CLOSED`: se queda como borrador que ya no puede
+publicarse. El cierre lo aplica el servidor; su auditoría (`CLOSE`, con el tipo
+de cierre) nombra a la persona que registró el hecho y no lleva la operación de
+ese hecho, que se confirma después. Si el cierre falla, el hecho se revierte. Un
+cierre manual con `movement_id` exige una salida por venta vigente de esa misma
+estancia: no se registra una venta inexistente.
 
 Además, cada lectura comprueba sin escribir que la oferta sigue sostenida por
 tres cosas, y la audiencia solo ve las que cumplen todas:
 
 1. El animal: estancia abierta, ficha no anulada, sin muerte ni salida y sin
    extravío abierto.
-2. El permiso: quien confirmó la publicación sigue siendo dueño vigente del
-   rancho, con cuenta activa y permiso de publicar.
-3. La audiencia: el rancho conserva la afiliación con la asociación confirmada.
+2. El permiso: el mismo vínculo de dueño con que se confirmó la publicación
+   sigue vigente, con cuenta activa, permiso de publicar y sin cambios en sus
+   concesiones desde entonces (`access_revision`).
+3. La audiencia: la misma afiliación con que se publicó sigue vigente.
 
-Así el retiro de un permiso surte efecto en la siguiente petición. Para dejar el
+Publicar y reservar exigen además inventario `ACTIVE`: un animal con
+transferencia pendiente conserva su oferta visible, pero no admite una reserva
+nueva.
+
+Así el retiro de un permiso surte efecto en la siguiente petición y no se deshace
+solo: devolver el permiso o afiliarse otra vez no vuelve a mostrar la oferta; el
+dueño tiene que pausarla y confirmar de nuevo la publicación. Para dejar el
 cierre escrito existen `on_permission_withdrawn(ranch_id, user, actor)` y
 `on_audience_ended(ranch_id, association_id, actor)` en
 `apps/commercial/availability.py`, que cierran con tipo `PERMISSION_WITHDRAWN`.
@@ -1025,21 +1044,30 @@ cierre escrito existen `on_permission_withdrawn(ranch_id, user, actor)` y
 1. Tipo de `campos_publicos_confirmados` y `audiencia_confirmada`: el contrato
    solo los nombra. Se implementaron como lista de campos del animal y objeto
    `{visibilidad, association_id}` para que el dueño confirme algo concreto.
-2. Audiencia institucional: se incluyó a administradores, técnicos y
-   veterinarios de la asociación además de los ranchos afiliados. REGLAS §2.3
-   solo habla de «miembros con permiso de movimiento o comercial».
+2. Audiencia institucional: administradores, técnicos y veterinarios de la
+   asociación no ven las ofertas, porque REGLAS §2.3 limita la consulta a
+   «miembros con permiso de movimiento o comercial» y sus perfiles no lo traen.
+   Si el portal de la asociación debe mostrarlas hace falta un permiso en el
+   catálogo.
 3. `motivo_cierre` es texto de 10 a 1,000 caracteres; el tipo de cierre lo decide
    la presencia de `movement_id`.
-4. Extravío: no está entre las causas de cierre del contrato. La oferta se
-   oculta a la audiencia mientras el extravío siga abierto y vuelve si el animal
-   se recupera; no se cierra.
+4. Extravío: no está entre las causas de cierre del contrato. Mientras el
+   reporte siga abierto la oferta se oculta sin cerrarse y vuelve si el animal
+   se recupera; al cerrar el extravío se trata como salida confirmada
+   (REGLAS §7.3) y la oferta se cierra con tipo `EXIT`.
 5. Borrador: el diagrama no tiene `DRAFT → CLOSED`, así que un borrador no se
-   descarta a mano; solo lo cierra el servidor cuando el animal muere o sale.
+   descarta a mano ni lo cierra el servidor; si el animal muere o sale queda
+   como borrador no publicable.
 6. Pausa, reserva y cierre: el contrato pide «dueño/publicador habilitado»; el
    caso de uso CU-14 deja pausar y reservar al delegado comercial. Se siguió el
    contrato.
-7. Contacto: solo se admite el de la propia cuenta del dueño que publica. Falta
-   decidir si se permitirá un contacto de negocio no registrado en la cuenta.
+7. Contacto: solo se admite el verificado de la propia cuenta del dueño que
+   publica. Falta decidir si se permitirá un contacto de negocio no registrado
+   en la cuenta.
+8. Cambio de concesiones: cualquier cambio en los permisos del dueño que publicó
+   (aunque no toque el de publicar) retira sus ofertas hasta que las confirme de
+   nuevo. Es la lectura estricta de «retiro de permiso»; puede relajarse a solo
+   el permiso de publicar.
 
 ### Cómo se prueba
 
