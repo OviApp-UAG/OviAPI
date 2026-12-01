@@ -22,7 +22,7 @@ from apps.core.pagination import StrictPageNumberPagination
 from . import policy as P
 from . import serializers as S
 from . import services as A
-from .models import Afiliacion, Solicitud
+from .models import Afiliacion, Association, Solicitud
 
 ORDEN_PREDETERMINADO = '-created_at'
 
@@ -179,6 +179,20 @@ class BajaAfiliacionView(VistaAfiliacion):
         })
 
 
+class DirectorioAsociacionesView(VistaAfiliacion):
+    http_method_names = ['get', 'options']
+    query_param_validators = {'nombre': _validar_nombre, 'ordering': _validar_orden}
+
+    def get(self, request):
+        P.exigir_cuenta_activa(request.user)
+        consulta = Association.objects.filter(status='ACTIVE').only('id', 'name')
+        nombre = self.parametro('nombre')
+        if nombre:
+            consulta = consulta.filter(name__icontains=nombre)
+        return self.paginar(consulta.order_by('-created_at', 'id'),
+                            lambda asociacion: {'id': str(asociacion.pk), 'nombre': asociacion.name})
+
+
 class RanchosAsociacionView(VistaAfiliacion):
     """GET ``associations/{association_id}/ranches/``: expediente compartido vivo."""
 
@@ -298,12 +312,14 @@ class ArchivoAfiliacionView(VistaAfiliacion):
     http_method_names = ['get', 'options']
 
     def get(self, request, association_id, affiliation_id):
-        asociacion = P.autorizar_archivo(request.user, association_id)
-        afiliacion = Afiliacion.objects.filter(pk=affiliation_id, association=asociacion).first()
-        if afiliacion is None:
-            raise P.NoEncontrado()
         ahora = timezone.now()
-        datos = A.consultar_expediente(afiliacion, lambda archivo: S.datos_archivo(archivo, ahora), ahora)
+        asociacion = P.autorizar_archivo(request.user, association_id, ahora)
+        afiliacion = Afiliacion.objects.filter(pk=affiliation_id, association=asociacion).first()
+        if afiliacion is None or not P.en_ambito_delegado(request.user, association_id, afiliacion.ranch_id, ahora):
+            raise P.NoEncontrado()
+        if request.query_params:
+            raise ValidationError({'query': 'Esta consulta no admite filtros.'})
+        datos = A.consultar_expediente(afiliacion, lambda archivo: S.datos_archivo(archivo, ahora, actor=request.user), ahora)
         if datos is None:
             raise P.NoEncontrado()
         return Response(datos)
@@ -323,15 +339,12 @@ from apps.ranches.models import Vinculo
 from apps.ranches.services import PROFILE_PUBLIC, base_data
 from apps.ranches.views import RanchAPIView, options
 
-from .models import Association
-
-
 INSTITUTIONAL_PROFILES = (
     ProfileCode.ASSOCIATION_ADMIN.value,
     ProfileCode.EVALUATOR_TECH.value,
     ProfileCode.ASSOCIATION_VET.value,
 )
-PUBLIC_PROFILES = {PROFILE_PUBLIC.get(profile.value, profile.value): profile.value for profile in ProfileCode}
+PUBLIC_PROFILES = {PROFILE_PUBLIC.get(profile, profile): profile for profile in INSTITUTIONAL_PROFILES}
 
 
 def institutional_member_data(link, now):

@@ -21,7 +21,7 @@ def check_catalogs(values):
             raise ValidationError({field: 'El código no pertenece al catálogo central vigente.'})
 
 
-def register_purchase(actor, ranch, values):
+def register_purchase(actor, ranch, values, *, authority=None, resolve_responsible=require_responsible):
     _advisory_lock('parentage-graph', 'global')
     check_catalogs(values)
     if values['fecha_ingreso'] > ranch_today(ranch):
@@ -68,15 +68,15 @@ def register_purchase(actor, ranch, values):
         valid_from=datetime.combine(stay.entry_date, time.min, ZoneInfo(ranch.timezone)))
     for name, role in [('madre', 'MOTHER'), ('padre', 'FATHER')]:
         if name in values:
-            store_parentage(actor, ranch, animal, role, values[name], initial=True)
+            store_parentage(actor, ranch, animal, role, values[name], initial=True, authority=authority)
     for field in missing:
         item = declared[field]
         Faltante.objects.create(**metadata(actor), animal=animal, field=field, motivo=item['motivo'],
-            responsable=require_responsible(ranch.pk, item['responsable_id']))
+            responsable=resolve_responsible(ranch.pk, item['responsable_id']))
     if values.get('peso_actual_kg') is not None:
         if values['fecha_peso'] > ranch_today(ranch) or values['fecha_peso'] < stay.entry_date:
             raise ValidationError({'fecha_peso': 'La fecha del peso no corresponde a la estancia.'})
         Medicion.objects.create(**metadata(actor), animal=animal, stay=stay, type='WEIGHT', value=values['peso_actual_kg'],
             unit='kg', effective_date=values['fecha_peso'], responsible=actor)
     from .projections import animal_data, permitted_detail
-    return animal, permitted_detail(actor, ranch.pk, animal_data(stay, ranch_today(ranch)))
+    return animal, permitted_detail(authority or actor, ranch.pk, animal_data(stay, ranch_today(ranch)))

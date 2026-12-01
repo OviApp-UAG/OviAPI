@@ -81,8 +81,8 @@ class EvidenceLink(BaseRegistro):
 
     Un archivo puede respaldar varios registros con varios vínculos; cada vínculo apunta a un
     solo destino con llave foránea real, nunca a un texto modelo+UUID. ``unlinked_at``,
-    ``replaces_link`` y ``resolution_id`` son los campos de sustitución de §1.7.6: esta entrega
-    no publica todavía la operación que los llena (ver README, «API-020», «Límites»).
+    ``replaces_link`` y ``resolution_id`` conservan la sustitución de §1.7.6. Una sustitución
+    directa enlaza la nueva fila a la anterior sin borrar el archivo ni atribuir una resolución.
     """
 
     file = models.ForeignKey(EvidenceFile, on_delete=models.PROTECT, related_name='links')

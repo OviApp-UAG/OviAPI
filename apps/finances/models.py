@@ -137,7 +137,7 @@ class FinancialPayment(models.Model):
 
 
 class FinancialCostAllocation(models.Model):
-    """A versioned, non-duplicating allocation of an entry across animals."""
+    """Reparto versionado de un asiento entre animales o lotes."""
 
     DIRECT = 'DIRECT'
     ANIMAL_DAY = 'ANIMAL_DAY'
@@ -147,15 +147,20 @@ class FinancialCostAllocation(models.Model):
     entry = models.ForeignKey(FinancialEntry, on_delete=models.PROTECT, related_name='cost_allocations')
     criterio = models.CharField(max_length=12, choices=CRITERION_CHOICES)
     criterio_version = models.PositiveIntegerField(default=1)
-    animal_id = models.UUIDField()
+    animal_id = models.UUIDField(null=True, blank=True)
+    lote_id = models.UUIDField(null=True, blank=True)
     animal_dias = models.PositiveIntegerField(null=True, blank=True)
     importe_mxn = models.DecimalField(max_digits=14, decimal_places=2)
 
     class Meta:
         app_label = 'core'
-        ordering = ('animal_id',)
+        ordering = ('animal_id', 'lote_id')
         constraints = [
             models.UniqueConstraint(fields=('entry', 'animal_id'), name='uniq_fin_alloc_entry_animal'),
+            models.UniqueConstraint(fields=('entry', 'lote_id'), name='uniq_fin_alloc_entry_lot'),
+            models.CheckConstraint(condition=(Q(animal_id__isnull=False, lote_id__isnull=True)
+                                              | Q(animal_id__isnull=True, lote_id__isnull=False, criterio='DIRECT',
+                                                  animal_dias__isnull=True)), name='fin_alloc_one_target'),
             models.CheckConstraint(condition=Q(criterio_version__gte=1), name='fin_alloc_criterion_version_positive'),
             models.CheckConstraint(condition=Q(importe_mxn__gte=0), name='fin_alloc_amount_nonnegative'),
             models.CheckConstraint(condition=Q(animal_dias__isnull=True) | Q(animal_dias__gte=0),

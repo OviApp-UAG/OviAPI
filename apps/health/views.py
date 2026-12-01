@@ -5,7 +5,7 @@ from rest_framework.response import Response
 from rest_framework import serializers
 from apps.accounts.access_policy import PermissionCode
 from apps.accounts.credentials import ProfessionalAccreditation
-from apps.core.domain import DomainAPIView, actor_stay, write_operation, require_access, metadata, ranch_today, require_responsible, evidence_for
+from apps.core.domain import DomainAPIView, actor_stay, write_operation, require_access, metadata, ranch_today, require_responsible
 from apps.core.domain import effective_time
 from apps.core.responses import request_id_for
 from apps.animals.serializers import AssessmentInput
@@ -99,10 +99,11 @@ class ExternalExitView(DomainAPIView):
         values = self.input(inputs.ExternalExitInput)
         permission = PermissionCode.MORTALITY_CAPTURE if values['tipo'] in ('SLAUGHTER', 'SACRIFICIO') else PermissionCode.MOVEMENT_CONFIRM
         if 'importe_mxn' in values:
-            require_access(request.user, ranch_id, PermissionCode.FINANCE_CAPTURE)
+            require_access(request.user, ranch_id, PermissionCode.FINANCE_CAPTURE, section='FINANCE')
+        request_id = request_id_for(request)
         return Response(write_operation(request.user, ranch_id, permission, values,
-            'EXTERNAL_EXIT', str(ranch_id), request_id_for(request),
-            lambda ranch: services.external_exit(request.user, ranch, values)), status=201)
+            'EXTERNAL_EXIT', str(ranch_id), request_id,
+            lambda ranch: services.external_exit(request.user, ranch, values, request_id)), status=201)
 
 
 class HealthProductsView(DomainAPIView):
@@ -201,7 +202,10 @@ class AssessmentsView(DomainAPIView):
                 effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
                 result=values['resultado'], protocol=values['protocolo_ref'], observations=values['observaciones'],
                 next_review=values.get('proxima_revision'))
-            row.evidence.set(evidence_for(ranch_id, values.get('evidence_ids', []), ['REPRODUCTIVE_ASSESSMENT', 'CLINICAL']))
+            from apps.storage.services import evidence_by_animal
+            files = evidence_by_animal(ranch_id, values.get('evidence_ids', []),
+                                       ['REPRODUCTIVE_ASSESSMENT', 'CLINICAL'], [animal_id])
+            row.evidence.set(files.get(animal_id, []))
             from apps.animals.models import Medicion
             ids = values.get('mediciones', [])
             measurements = list(Medicion.objects.filter(pk__in=ids, animal_id=animal_id, stay__ranch_id=ranch_id))

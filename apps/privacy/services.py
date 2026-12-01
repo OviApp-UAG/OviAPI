@@ -9,6 +9,7 @@ from rest_framework.exceptions import NotAuthenticated, NotFound, PermissionDeni
 
 from apps.accounts.account_lifecycle import disassociate_account
 from apps.accounts.models import User
+from apps.accounts.services import _advisory_lock
 from apps.auditing.services import ambito_cuenta, registrar_auditoria, recurso_de
 from apps.core.exceptions import IdempotencyConflict, StateConflict, VersionConflict
 
@@ -46,13 +47,18 @@ def receipt(operation_id, status, received_at, resource_id, version):
 @transaction.atomic
 def create_request(*, requester, values, request_id=None, actor=None):
     actor = actor or requester
-    actor = User.objects.select_for_update().filter(pk=actor.pk).first()
+    _advisory_lock('privacy-operation', values['operation_id'])
+    subjects = User.objects.select_for_update().filter(pk__in={actor.pk, requester.pk}).order_by('pk')
+    locked = {user.pk: user for user in subjects}
+    requester, actor = locked[requester.pk], locked.get(actor.pk)
     if actor is None or not actor.allows_protected_access:
         raise NotAuthenticated()
     if actor.pk != requester.pk and (not can_govern(actor) or not values.get('verification_reference')):
         raise PermissionDenied()
     material = {key: (str(value) if hasattr(value, 'hex') else value) for key, value in values.items()}
     fingerprint = _digest(material)
+    if PrivacyRequest.objects.filter(resolution_operation_id=values['operation_id']).exists():
+        raise IdempotencyConflict()
     existing = PrivacyRequest.objects.select_for_update().filter(operation_id=values['operation_id']).first()
     if existing:
         if existing.request_fingerprint != fingerprint or existing.requester_id != requester.pk:
@@ -114,10 +120,14 @@ def visible_request(*, user, request_id):
 
 @transaction.atomic
 def resolve_request(*, row_id, actor, values, request_id=None):
-    row = PrivacyRequest.objects.select_for_update().select_related('requester').filter(pk=row_id).first()
-    if row is None:
+    _advisory_lock('privacy-operation', values['operation_id'])
+    target_id = PrivacyRequest.objects.filter(pk=row_id).values_list('requester_id', flat=True).first()
+    if target_id is None:
         raise NotFound()
-    actor = User.objects.select_for_update().filter(pk=actor.pk).first()
+    subjects = User.objects.select_for_update().filter(pk__in={actor.pk, target_id}).order_by('pk')
+    locked = {user.pk: user for user in subjects}
+    actor, target = locked.get(actor.pk), locked[target_id]
+    row = PrivacyRequest.objects.select_for_update().get(pk=row_id)
     if not can_govern(actor):
         raise PermissionDenied()
     material = {key: (str(value) if hasattr(value, 'hex') else value) for key, value in values.items()}
@@ -135,7 +145,7 @@ def resolve_request(*, row_id, actor, values, request_id=None):
         raise StateConflict()
     if row.version != values['base_version']:
         raise VersionConflict()
-    if row.legal_exception and (
+    if row.legal_exception and values['decision'] != 'REJECTED' and (
         values['exception_validated'] is not True or not row.legal_exception_ref.strip()
     ):
         raise StateConflict('La excepción legal requiere validación y referencia documental.')
@@ -157,7 +167,12 @@ def resolve_request(*, row_id, actor, values, request_id=None):
         raise ValidationError({'fields': 'Una aprobación parcial requiere alcance explícito.'})
     if approved and treatment == 'RECTIFY_ACCOUNT' and not values.get('changes'):
         raise ValidationError({'changes': 'Indica los campos y valores rectificados.'})
-    target = User.objects.select_for_update().get(pk=row.requester_id)
+    if approved and treatment == 'BLOCK_ACCOUNT' and values['decision'] == 'PARTIALLY_APPROVED':
+        raise ValidationError({'decision': 'El bloqueo de toda la cuenta requiere una aprobación completa.'})
+    if approved and treatment == 'ACCESS_ACCOUNT' and 'credentials' in values.get('fields', []):
+        raise ValidationError({'fields': 'Las credenciales de acceso no se entregan.'})
+    if approved and treatment == 'DISSOCIATE_ACCOUNT' and values['decision'] == 'APPROVED' and values.get('fields'):
+        raise ValidationError({'fields': 'Usa aprobación parcial para limitar los campos disociados.'})
     resolution_data = {'treatment': treatment, 'fields': values.get('fields', [])} if approved else {}
     if approved and treatment == 'ACCESS_ACCOUNT':
         resolution_data['account'] = {'id': str(target.public_id), 'nombre': target.nombre,
@@ -179,6 +194,8 @@ def resolve_request(*, row_id, actor, values, request_id=None):
         target.save()
         resolution_data['fields'] = sorted(changes)
     elif approved and treatment == 'BLOCK_ACCOUNT':
+        if target.status == 'CLOSED':
+            raise StateConflict()
         target.status, target.is_active = 'SUSPENDED', False
         target.suspended_at = timezone.now()
         target.version += 1
@@ -187,19 +204,7 @@ def resolve_request(*, row_id, actor, values, request_id=None):
     elif approved and treatment == 'DISSOCIATE_ACCOUNT' and values['decision'] == 'PARTIALLY_APPROVED':
         # Retain other data under the documented resolution rather than closing
         # an entire account after approving only one requested field.
-        fields = set(values['fields'])
-        for field in fields:
-            if field == 'credentials':
-                target.set_unusable_password()
-            elif field == 'nombre':
-                target.nombre = 'Usuario disociado'
-                target.first_name = target.last_name = ''
-            else:
-                setattr(target, field, None if field == 'phone' else '')
-                setattr(target, field + '_verified', False)
-                setattr(target, field + '_verified_at', None)
-        target.version += 1
-        target.save()
+        _remove_fields(target, values['fields'])
         revoke_subject_sessions(target)
     previous = row.version
     now = timezone.now()
@@ -218,21 +223,8 @@ def resolve_request(*, row_id, actor, values, request_id=None):
         'resolution_motivo', 'resolution_data', 'exception_validated', 'resolved_by', 'resolved_at',
     ])
     if approved and treatment == 'DISSOCIATE_ACCOUNT' and values['decision'] == 'APPROVED':
-        user = disassociate_account(
-            user_id=row.requester_id, actor=actor, reason=values['motivo'], request_id=request_id,
-        )
-        if user:
-            treatment_digest = _digest({
-                'request': str(row.id), 'target_user_id': str(user.public_id),
-                'treatment_kind': 'DISSOCIATION', 'applied_at': _instant(now),
-            })
-            PrivacyTreatmentRecord.objects.get_or_create(
-                privacy_request=row,
-                defaults={
-                    'target_user_id': user.public_id, 'treatment_kind': 'DISSOCIATION',
-                    'applied_at': now, 'digest_sha256': treatment_digest,
-                },
-            )
+        disassociate_account(user_id=target.pk, actor=actor, reason=values['motivo'], request_id=request_id)
+        _redact_access_copies(target, DISPOSITION_FIELDS)
     registrar_auditoria(
         ambito=ambito_cuenta(row.requester),
         recurso=recurso_de(row),
@@ -242,12 +234,62 @@ def resolve_request(*, row_id, actor, values, request_id=None):
         despues={'status': row.status, 'decision': row.decision, 'exception_validated': row.exception_validated},
     )
     if approved and treatment in ('DISSOCIATE_ACCOUNT', 'BLOCK_ACCOUNT'):
+        if treatment == 'DISSOCIATE_ACCOUNT' and values['decision'] == 'PARTIALLY_APPROVED':
+            _redact_access_copies(target, values['fields'])
         kind = 'DISSOCIATION' if treatment == 'DISSOCIATE_ACCOUNT' and values['decision'] == 'APPROVED' else treatment
         PrivacyTreatmentRecord.objects.get_or_create(privacy_request=row, defaults={
             'target_user_id': target.public_id, 'treatment_kind': kind, 'applied_at': now,
             'digest_sha256': _digest({'request': str(row.pk), 'kind': kind, 'scope': resolution_data}),
         })
+        row.refresh_from_db()
     return request_data(row), receipt(row.resolution_operation_id, 'CONFIRMED', now, row.id, row.version), True
+
+
+DISPOSITION_FIELDS = frozenset({'nombre', 'phone', 'email', 'credentials'})
+
+
+def _redact_access_copies(user, fields):
+    """Earlier access responses must not re-expose a subsequently suppressed contact."""
+    claims = PrivacyRequest.objects.filter(requester=user).exclude(contact_claim='')
+    if 'email' in fields:
+        claims.filter(contact_claim__contains='@').update(contact_claim='', contact_claim_verified=False)
+    if 'phone' in fields:
+        claims.exclude(contact_claim__contains='@').update(contact_claim='', contact_claim_verified=False)
+    rows = PrivacyRequest.objects.select_for_update().filter(requester=user, resolution_data__has_key='account')
+    for row in rows:
+        data = row.resolution_data
+        account = data['account']
+        redact = set(fields) | {field + '_verified' for field in fields if field in ('email', 'phone')}
+        if redact.intersection(account):
+            data['account'] = {key: value for key, value in account.items() if key not in redact}
+            row.save(update_fields=['resolution_data'])
+
+
+def _remove_fields(user, fields, *, state=None, at=None):
+    updates = {}
+    for field in fields:
+        if field == 'credentials':
+            if user.has_usable_password():
+                user.set_unusable_password()
+                updates['password'] = user.password
+        elif field == 'nombre':
+            updates.update(nombre='Usuario disociado', first_name='', last_name='')
+        elif field in ('phone', 'email'):
+            updates[field] = None if field == 'phone' else ''
+            updates[field + '_verified'] = False
+            updates[field + '_verified_at'] = None
+        else:
+            raise ValueError('Campo de disociación no admitido.')
+    if state == 'CLOSED':
+        updates.update(status='CLOSED', is_active=False, closed_at=user.closed_at or at)
+    elif state == 'SUSPENDED' and user.status != 'CLOSED':
+        updates.update(status='SUSPENDED', is_active=False, suspended_at=user.suspended_at or at)
+    changed = {key for key, val in updates.items() if key == 'password' or getattr(user, key) != val}
+    if changed:
+        for key in changed:
+            setattr(user, key, updates[key])
+        user.version += 1
+        user.save(update_fields=[*changed, 'version', 'updated_at'])
 
 
 def revoke_subject_sessions(user):
@@ -260,73 +302,73 @@ def revoke_subject_sessions(user):
     DesafioVerificacion.objects.filter(user=user, status='PENDING').update(status='SUPERSEDED')
 
 
-def reapply_privacy_treatments(*, at=None):
-    """Reapply approved account dispositions after restoring an older backup."""
+def privacy_dispositions(*, after=None):
+    records = PrivacyTreatmentRecord.objects.select_related('privacy_request').order_by('applied_at', 'id')
+    if after:
+        records = records.filter(applied_at__gt=after)
+    for record in records.iterator():
+        if record.recovery_data:
+            yield record.recovery_data
+            continue
+        row = record.privacy_request
+        if row is None or row.status != 'RESOLVED' or row.decision not in ('APPROVED', 'PARTIALLY_APPROVED'):
+            raise ValueError('No se puede acreditar la resolución de privacidad.')
+        yield {'id': str(record.pk), 'target': str(record.target_user_id), 'kind': record.treatment_kind,
+               'fields': row.resolution_data.get('fields', []), 'at': _instant(record.applied_at),
+               'request': str(row.id), 'version': row.version, 'operation': str(row.resolution_operation_id),
+               'fingerprint': row.resolution_fingerprint, 'decision': row.decision, 'digest': record.digest_sha256}
+
+
+def _restore_disposition(item, user, applied):
+    row = PrivacyRequest.objects.select_for_update().filter(pk=item['request']).first()
+    if row:
+        if user is None or row.requester_id != user.pk:
+            raise ValueError('La cuenta restaurada no coincide con el expediente.')
+        if row.status == 'RESOLVED':
+            if (str(row.resolution_operation_id) != item['operation'] or row.resolution_fingerprint != item['fingerprint']):
+                raise ValueError('La resolución restaurada no coincide con el registro protegido.')
+        else:
+            row.status, row.decision, row.resolved_at = 'RESOLVED', item['decision'], applied
+            row.version = item['version']
+            row.resolution_operation_id, row.resolution_fingerprint = item['operation'], item['fingerprint']
+            treatment = 'DISSOCIATE_ACCOUNT' if item['kind'] == 'DISSOCIATION' else item['kind']
+            row.resolution_data = {'treatment': treatment, 'fields': item['fields']}
+            row.save(update_fields=['status', 'decision', 'resolved_at', 'version', 'resolution_operation_id',
+                                    'resolution_fingerprint', 'resolution_data'])
+    record, _ = PrivacyTreatmentRecord.objects.get_or_create(pk=item['id'], defaults={
+        'privacy_request': row, 'recovery_data': item, 'target_user_id': item['target'],
+        'treatment_kind': item['kind'], 'applied_at': applied, 'digest_sha256': item['digest']})
+    if (str(record.target_user_id), record.digest_sha256) != (item['target'], item['digest']):
+        raise ValueError('La disposición en el respaldo contradice el registro protegido.')
+
+
+def reapply_privacy_treatments(*, at=None, dispositions=None):
+    """Replay only the approved scope; counters record repeated confirmations."""
+    from django.utils.dateparse import parse_datetime
     now = at or timezone.now()
     count = 0
-    records = PrivacyTreatmentRecord.objects.select_related('privacy_request').filter(
-        privacy_request__status='RESOLVED',
-        privacy_request__decision__in=('APPROVED', 'PARTIALLY_APPROVED'),
-        treatment_kind__in=('DISSOCIATION', 'DISSOCIATE_ACCOUNT', 'BLOCK_ACCOUNT'),
-    ).order_by('applied_at', 'id')
-    for record in records.iterator():
-        user = User.objects.filter(public_id=record.target_user_id).first()
-        if user is None:
-            continue
+    for item in privacy_dispositions() if dispositions is None else dispositions:
+        kind = item['kind']
+        if kind not in ('DISSOCIATION', 'DISSOCIATE_ACCOUNT', 'BLOCK_ACCOUNT'):
+            raise ValueError('Disposición de privacidad desconocida.')
+        fields = DISPOSITION_FIELDS if kind == 'DISSOCIATION' else set(item['fields'])
+        if not fields.issubset(DISPOSITION_FIELDS) or (kind == 'DISSOCIATE_ACCOUNT' and not fields):
+            raise ValueError('Alcance de privacidad desconocido.')
         with transaction.atomic():
-            user = User.objects.select_for_update().filter(pk=user.pk).first()
+            user = User.objects.select_for_update().filter(public_id=item['target']).first()
+            applied = parse_datetime(item['at'])
+            if dispositions is not None:
+                _restore_disposition(item, user, applied)
             if user is None:
                 continue
-            # A synthetic neutral actor is not permitted in audit. Reapplication only
-            # repairs restored PII and records its run counter; the original disposition
-            # remains the immutable authority for this action.
-            if record.treatment_kind != 'DISSOCIATION':
-                if record.treatment_kind == 'BLOCK_ACCOUNT':
-                    user.status, user.is_active = 'SUSPENDED', False
-                    user.suspended_at = user.suspended_at or record.applied_at
-                else:
-                    for field in record.privacy_request.resolution_data.get('fields', []):
-                        if field == 'credentials':
-                            user.set_unusable_password()
-                        elif field == 'nombre':
-                            user.nombre = 'Usuario disociado'
-                            user.first_name = user.last_name = ''
-                        elif field in ('phone', 'email'):
-                            setattr(user, field, None if field == 'phone' else '')
-                            setattr(user, field + '_verified', False)
-                            setattr(user, field + '_verified_at', None)
-                user.version += 1
-                user.save()
-                revoke_subject_sessions(user)
-                PrivacyTreatmentRecord.objects.filter(pk=record.pk).update(
-                    reapplied_count=models.F('reapplied_count') + 1, last_reapplied_at=now)
-                count += 1
-                continue
-            user.nombre = 'Usuario disociado'
-            user.first_name = ''
-            user.last_name = ''
-            user.email = ''
-            user.phone = None
-            user.phone_verified = False
-            user.phone_verified_at = None
-            user.email_verified = False
-            user.email_verified_at = None
-            user.set_unusable_password()
-            user.status = 'CLOSED'
-            user.is_active = False
-            user.closed_at = user.closed_at or record.applied_at
-            user.version += 1
-            user.save(update_fields=[
-                'nombre', 'first_name', 'last_name', 'email', 'phone', 'phone_verified', 'phone_verified_at', 'email_verified',
-                'email_verified_at', 'password', 'status', 'is_active', 'closed_at', 'version', 'updated_at',
-            ])
-            from apps.accounts.models import SesionDispositivo, TokenRenovacion
-            sessions = SesionDispositivo.objects.select_for_update().filter(user=user, status='ACTIVE')
-            ids = list(sessions.values_list('pk', flat=True))
-            sessions.update(status='REVOKED', revoked_at=now, revocation_reason='PRIVACY_REAPPLIED')
-            TokenRenovacion.objects.filter(session_id__in=ids, revoked_at__isnull=True).update(revoked_at=now)
-            PrivacyTreatmentRecord.objects.filter(pk=record.pk).update(
-                reapplied_count=models.F('reapplied_count') + 1, last_reapplied_at=now,
-            )
+            state = {'DISSOCIATION': 'CLOSED', 'BLOCK_ACCOUNT': 'SUSPENDED'}.get(kind)
+            if kind == 'BLOCK_ACCOUNT':
+                fields = set()
+            _remove_fields(user, fields, state=state, at=applied)
+            if fields:
+                _redact_access_copies(user, fields)
+            revoke_subject_sessions(user)
+            PrivacyTreatmentRecord.objects.filter(pk=item['id']).update(
+                reapplied_count=models.F('reapplied_count') + 1, last_reapplied_at=now)
             count += 1
     return count

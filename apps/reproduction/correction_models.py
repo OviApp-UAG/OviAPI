@@ -5,6 +5,30 @@ from django.db.models import Q, F
 from apps.core.base_models import BaseRegistro
 
 
+class BirthCorrectionRequest(BaseRegistro):
+    birth = models.ForeignKey('core.Parto', on_delete=models.PROTECT, related_name='correction_requests')
+    affiliation = models.ForeignKey('core.Afiliacion', on_delete=models.PROTECT, related_name='birth_corrections')
+    resource_version = models.PositiveIntegerField()
+    proposed_changes = models.JSONField()
+    evidence_ids = models.JSONField(default=list)
+    reason = models.CharField(max_length=1000)
+    no_evidence_reason = models.CharField(max_length=1000, blank=True)
+    previous_request = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT)
+    status = models.CharField(max_length=12, default='PENDING')
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+        related_name='birth_corrections_resolved')
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    decision_reason = models.CharField(max_length=1000, blank=True)
+
+    class Meta:
+        app_label = 'core'
+        indexes = [models.Index(fields=['affiliation', 'status', 'created_at'], name='birth_correct_worklist')]
+        constraints = [models.CheckConstraint(
+            condition=(Q(status='PENDING', resolved_at__isnull=True, resolved_by__isnull=True)
+                       | Q(status__in=('CANCELLED', 'APPROVED', 'REJECTED'), resolved_at__isnull=False)),
+            name='birth_correct_resolution_state')]
+
+
 class AnimalConsolidationRequest(BaseRegistro):
     ranch = models.ForeignKey('core.Ranch', on_delete=models.PROTECT)
     canonical = models.ForeignKey('core.Animal', on_delete=models.PROTECT, related_name='canonical_requests')

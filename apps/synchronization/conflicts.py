@@ -7,6 +7,7 @@ by assigning a status to an operation envelope.
 from copy import deepcopy
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
@@ -52,7 +53,7 @@ def prepare_capture(actor, data):
         resource_type='Animal', resource_id=data['resource_id'],
         after_version__gt=base, after_version__lte=current).order_by('after_version'))
     covered = {row.after_version for row in history}
-    if covered != set(range(base + 1, current + 1)):
+    if len(covered) != current - base:
         detail['reason'] = 'INCOMPLETE_VERSION_HISTORY'
         raise CaptureVersionConflict(detail)
     for row in history:
@@ -78,7 +79,7 @@ READ_PERMISSION = {
     'BIRTH_REVIEW': (P.BIRTH_READ, 'BIRTHS'),
     'TREATMENT_CREATE': (P.HEALTH_READ, 'HEALTH'),
     'TREATMENT_BATCH_CREATE': (P.HEALTH_READ, 'HEALTH'),
-    'FINANCIAL_ENTRY_CREATE': (P.FINANCE_READ, 'FINANCE'),
+    'FINANCIAL_ENTRY_CREATE': (P.FINANCE_VIEW, 'FINANCE'),
     'ANIMAL_ISOLATION': (P.ISOLATION_READ, 'INVENTORY'),
     'ANIMAL_REINTEGRATION': (P.ISOLATION_READ, 'INVENTORY'),
     'ANIMAL_PURCHASE': (P.ANIMAL_READ, 'INVENTORY'),
@@ -99,7 +100,7 @@ def may_read(request, operation):
 
 def conflict_data(operation):
     value = operation.response_data or {}
-    return {'operation_id': str(operation.operation_id), 'version': operation.version,
+    return {'conflict_id': str(operation.pk), 'operation_id': str(operation.operation_id), 'version': operation.version,
             'kind': operation.kind, 'ranch_id': str(operation.ranch_id),
             'resource_id': str(operation.resource_id) if operation.resource_id else None,
             'received_at': operation.received_at, 'conflict': value.get('conflict'),
@@ -133,14 +134,9 @@ def require_resolver(request, operation):
     elif operation.kind.startswith('FINANCIAL'):
         return require_ranch_access(request.user, operation.ranch_id, P.FINANCE_AUTHORIZE, owner=True)
     else:
-        from apps.core.models import Afiliacion
-        affiliated = Afiliacion.objects.filter(ranch_id=operation.ranch_id,
-            status__in=('ACTIVE', 'WITHDRAWAL_PENDING')).exists()
-        if not affiliated:
-            return require_ranch_access(request.user, operation.ranch_id, P.ANIMAL_EDIT_DIRECT, owner=True)
-        if request.user.pk == operation.author_id:
-            raise PermissionDenied()
-        permission, section = P.CORRECTION_RESOLVE, 'BIRTHS'
+        from apps.reproduction.duplicates import authorize
+        return authorize(request.user, operation.ranch_id, capturer_id=operation.author_id,
+                         section=READ_PERMISSION.get(operation.kind, (None, 'INVENTORY'))[1])
     decision = evaluate_access(request.user, Scope(ScopeKind.RANCH, operation.ranch_id),
         permission, section=section, session=request.acting_session,
         accreditation_reader=DatabaseAccreditationReader())
@@ -156,8 +152,14 @@ def resolve_conflict(request, original_id, values):
     from apps.ranches.services import metadata
     from .dispatch import apply_capture
 
-    operation = Operacion.objects.filter(operation_id=original_id).order_by('pk').first()
-    if operation is None or not may_read(request, operation):
+    candidates = Operacion.objects.filter(Q(pk=original_id) | Q(operation_id=original_id))
+    visible = [candidate for candidate in candidates if may_read(request, candidate)]
+    operation = next((candidate for candidate in visible if candidate.pk == original_id), None)
+    if operation is None and len(visible) == 1:
+        operation = visible[0]
+    if operation is None:
+        if len(visible) > 1:
+            raise StateConflict()
         raise NotFound()
     _advisory_lock('business-operation', f'{request.user.pk}:{values["operation_id"]}')
     ranch = lock_ranch(operation.ranch_id)
@@ -183,6 +185,7 @@ def resolve_conflict(request, original_id, values):
     resolution_operation = None
     if action == 'KEEP_CURRENT':
         operation.status = 'REJECTED'
+        operation.safe_error = {'code': 'VALIDATION_ERROR', 'http_status': 400, 'details': []}
     else:
         if review.get('kind') != 'CORRAL_ASSIGNMENT':
             raise ValidationError({'action': 'Este hecho protegido se resuelve mediante su trámite de dominio.'})
@@ -208,8 +211,8 @@ def resolve_conflict(request, original_id, values):
         operation.resource_id = resolution_operation.resource_id
         operation.resource_version = resolution_operation.resource_version
         operation.response_data = {'review_data': review, 'result': body}
+        operation.safe_error = None
     operation.version += 1
-    operation.safe_error = None
     result = {'operation_id': str(operation.operation_id), 'status': operation.status,
               'version': operation.version, 'resource_id': str(operation.resource_id) if operation.resource_id else None,
               'resource_version': operation.resource_version,
@@ -229,7 +232,9 @@ def resolve_conflict(request, original_id, values):
     resolution_response = dict(resolution_operation.response_data or {})
     resolution_response.update({'_resolution_fingerprint': fingerprint, 'resolution_result': result})
     resolution_operation.response_data = json_data(resolution_response)
-    resolution_operation.save(update_fields=('response_data', 'updated_at'))
+    if resolution_operation.author_id == operation.author_id:
+        resolution_operation.queue_links = {'supersedes_operation_id': str(operation.operation_id)}
+    resolution_operation.save(update_fields=('response_data', 'queue_links', 'updated_at'))
     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=operation, accion='RESOLVE', actor=request.user,
         operacion=resolution_operation, motivo=values['reason'], antes={'status': 'CONFLICT'},
         despues={'status': operation.status, 'action': action}, version_antes=before_version,

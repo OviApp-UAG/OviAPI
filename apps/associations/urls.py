@@ -7,6 +7,7 @@ from apps.core import converters  # noqa: F401 - registra el convertidor ``uuid4
 from . import views
 
 urlpatterns = [
+    path('associations/', views.DirectorioAsociacionesView.as_view(), name='association-directory'),
     path('ranches/<uuid4:ranch_id>/affiliations/', views.AfiliacionesRanchoView.as_view(),
          name='ranch-affiliations'),
     path('ranches/<uuid4:ranch_id>/affiliations/<uuid4:affiliation_id>/withdraw/',
@@ -27,11 +28,18 @@ urlpatterns = [
 from django.urls import path
 
 from .views import AssociationMembersView
-from .member_views import InstitutionalInvitationsView, InstitutionalAssignmentsView, InstitutionalRevokeView
+from apps.ranches.serializers import ReasonOperation
+from .member_views import (InstitutionalInvitationActionView, InstitutionalInvitationsView,
+                           InstitutionalAssignmentsView, InstitutionalRevokeView)
 
 
 urlpatterns += [
     path("associations/<uuid:association_id>/member-invitations/", InstitutionalInvitationsView.as_view(), name="institutional-invitations"),
+    path("associations/<uuid:association_id>/member-invitations/<uuid:invitation_id>/cancel/",
+         InstitutionalInvitationActionView.as_view(action='CANCEL', serializer=ReasonOperation),
+         name="institutional-invitation-cancel"),
+    path("associations/<uuid:association_id>/member-invitations/<uuid:invitation_id>/resend/",
+         InstitutionalInvitationActionView.as_view(action='RESEND'), name="institutional-invitation-resend"),
     path("associations/<uuid:association_id>/members/<uuid:member_id>/assignments/", InstitutionalAssignmentsView.as_view(), name="institutional-assignments"),
     path("associations/<uuid:association_id>/members/<uuid:member_id>/revoke/", InstitutionalRevokeView.as_view(), name="institutional-revoke"),
     path('associations/<uuid:association_id>/members/', AssociationMembersView.as_view(), name='association-members'),

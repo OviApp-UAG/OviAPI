@@ -81,7 +81,7 @@ class OviJWTAuthentication(BaseAuthentication):
         route = request.path_info
         restricted_sync_route = (
             route in {"/api/v1/sync/operations/", "/api/v1/sync/batches/"}
-            or re.fullmatch(r"/api/v1/sync/operations/[^/]+/", route) is not None
+            or re.fullmatch(r"/api/v1/sync/operations/[^/]+/(?:evidence/)?", route) is not None
         )
         user = User.objects.filter(public_id=user_id, status__in=("ACTIVE", "SUSPENDED")).first()
         if user is None:

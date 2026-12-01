@@ -329,7 +329,7 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         operacion = Operacion.objects.get(operation_id=captura['operation_id'])
         self.assertEqual((operacion.status, operacion.resource_id, operacion.resource_version),
                          ('REJECTED', revision.pk, 2))
-        self.assertEqual(operacion.safe_error, rechazo)
+        self.assertEqual(operacion.safe_error, {**rechazo, 'http_status': 400})
         # Repetir el envío devuelve ese mismo error.
         self.assertEqual(self.enviar(captura).json()['error'], rechazo)
         self.assertEqual(operacion.response_data, {
@@ -398,8 +398,8 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         self.assertEqual(repetida.status_code, 201, repetida.content)
         parto = repetida.json()['data']
         self.assertEqual((parto['id'], parto['version'], parto['status']), (str(admitido.pk), 1, 'CONFIRMED'))
-        self.assertEqual({c['client_ref'] for c in parto['crias']}, {c['client_ref'] for c in captura['crias']})
-        self.assertEqual({c['animal_id'] for c in parto['crias']},
+        self.assertEqual({c['client_ref'] for c in parto['client_refs']}, {c['client_ref'] for c in captura['crias']})
+        self.assertEqual({c['id'] for c in parto['crias']},
                          {str(pk) for pk in admitido.crias.values_list('animal_id', flat=True)})
         self.assertEqual(conteos(), intermedio)
 
@@ -649,7 +649,9 @@ class RevisionAfiliadaTests(BaseDuplicados, TestCase):
     def test_salida_pendiente_sigue_siendo_afiliado_y_afiliacion_terminada_ya_no(self):
         gestacion = self.gestacion()
         _, _, datos = self.dos_envios(gestacion_id=str(gestacion.pk))
-        Afiliacion.objects.update(status='WITHDRAWAL_PENDING')
+        now = timezone.now()
+        Afiliacion.objects.update(status='WITHDRAWAL_PENDING', withdrawal_requested_at=now,
+                                  withdrawal_due_at=now + timedelta(days=1))
         self.assertEqual(self.lista().status_code, 403)
         self.assertEqual(self.lista(self.cliente_admin).status_code, 200)
         Afiliacion.objects.update(status='ENDED', ended_at=timezone.now())

@@ -1,7 +1,11 @@
+from django.db import transaction
+from django.utils import timezone
 from rest_framework.response import Response
+from apps.core.pagination import StrictPageNumberPagination
 from apps.ranches.views import RanchAPIView
-from apps.ranches.serializers import ReasonOperation
+from apps.ranches.serializers import ReasonOperation, VersionedOperation
 from .member_inputs import MemberInvitationInput, AssignmentsInput
+from .member_models import InstitutionalInvitation
 from . import members
 
 
@@ -11,8 +15,26 @@ def mutation_response(result, status=200):
 
 
 class InstitutionalInvitationsView(RanchAPIView):
+    @transaction.atomic
+    def get(self, request, association_id):
+        members.require_admin(request.user, association_id, timezone.now())
+        invitations = InstitutionalInvitation.objects.filter(
+            association_id=association_id, invited_by=request.user).prefetch_related('ranches').order_by('-created_at', 'pk')
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(invitations, request, view=self)
+        return paginator.get_paginated_response([members.invitation_data(row) for row in page])
+
     def post(self, request, association_id):
         return mutation_response(members.invite(request.user, association_id, self.input(MemberInvitationInput)), 201)
+
+
+class InstitutionalInvitationActionView(RanchAPIView):
+    action = None
+    serializer = VersionedOperation
+
+    def post(self, request, association_id, invitation_id):
+        return mutation_response(members.edit_sent_invitation(
+            request.user, association_id, invitation_id, self.input(self.serializer), self.action))
 
 
 class InstitutionalAssignmentsView(RanchAPIView):

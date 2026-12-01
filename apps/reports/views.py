@@ -1,15 +1,25 @@
 """Endpoints versionados de exportación de datos autorizados (API-053)."""
+from datetime import timedelta
+
+from django.core import signing
 from django.http import HttpResponse
+from django.urls import reverse
+from django.utils import timezone
+from django.utils.http import parse_header_parameters
 from rest_framework import serializers
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 
-from apps.accounts.serializers import StrictSerializer, UUID4Field
+from apps.accounts.serializers import StrictSerializer, UUID4Field, instant
 from apps.core.domain import StrictDate
 from apps.core.responses import request_id_for
 from apps.ranches.views import RanchAPIView
 
 from .exports import create_export, get_export, get_part
+
+
+EXPORT_DOWNLOAD_SECONDS = 300
+EXPORT_DOWNLOAD_SALT = "oviapi.exports.download.v1"
 
 
 class ExportCreateInput(StrictSerializer):
@@ -51,16 +61,67 @@ class ExportDetailView(RanchAPIView):
 
 class ExportDownloadView(RanchAPIView):
     def post(self, request, ranch_id, export_id):
-        parsed = ExportPartInput(data=request.data)
-        parsed.is_valid(raise_exception=True)
-        part = get_part(request.user, ranch_id, export_id, parsed.validated_data["part_number"])
-        response = HttpResponse(bytes(part.content), content_type=part.content_type)
-        response["Content-Disposition"] = f'attachment; filename="{part.filename}"'
-        response["Content-Length"] = str(part.byte_size)
-        response["Digest"] = f"sha-256={part.sha256}"
+        number = self.input(ExportPartInput)["part_number"]
+        accepted = request.META.get("HTTP_ACCEPT", "")
+        wants_link = accepts_download_link(accepted)
+        part = get_part(request.user, ranch_id, export_id, number, include_content=not wants_link)
+        if not wants_link:
+            return export_file_response(part)
+
+        expires = timezone.now() + timedelta(seconds=EXPORT_DOWNLOAD_SECONDS)
+        scope = download_scope(request.user, ranch_id, export_id)
+        token = signing.dumps(
+            {**scope, "part": part.part_number, "expires": expires.timestamp()},
+            salt=EXPORT_DOWNLOAD_SALT,
+        )
+        response = Response({
+            "url": reverse("v1:export-part", kwargs={"ranch_id": ranch_id, "export_id": export_id, "token": token}),
+            "expires_at": instant(expires),
+            "part_number": part.part_number,
+        })
         response["Cache-Control"] = "private, no-store, max-age=0"
-        response["X-Content-Type-Options"] = "nosniff"
+        response["Referrer-Policy"] = "no-referrer"
         return response
+
+
+class ExportPartView(RanchAPIView):
+    def get(self, request, ranch_id, export_id, token):
+        try:
+            grant = signing.loads(token, salt=EXPORT_DOWNLOAD_SALT, max_age=EXPORT_DOWNLOAD_SECONDS)
+        except signing.BadSignature:
+            raise NotFound() from None
+        scope = download_scope(request.user, ranch_id, export_id)
+        if (any(grant.get(key) != value for key, value in scope.items())
+                or timezone.now().timestamp() >= grant["expires"]):
+            raise NotFound()
+        return export_file_response(get_part(request.user, ranch_id, export_id, grant["part"]))
+
+
+def accepts_download_link(accept):
+    for value in accept.split(','):
+        media, params = parse_header_parameters(value)
+        if media.lower() == 'application/json':
+            try:
+                if 0 < float(params.get('q', '1')) <= 1:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def download_scope(actor, ranch_id, export_id):
+    return {"account": str(actor.public_id), "ranch": str(ranch_id), "export": str(export_id)}
+
+
+def export_file_response(part):
+    response = HttpResponse(bytes(part.content), content_type=part.content_type)
+    response["Content-Disposition"] = f'attachment; filename="{part.filename}"'
+    response["Content-Length"] = str(part.byte_size)
+    response["Digest"] = f"sha-256={part.sha256}"
+    response["Cache-Control"] = "private, no-store, max-age=0"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 from datetime import date
@@ -72,7 +133,7 @@ from django.db import transaction
 from uuid import UUID
 
 
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import PermissionDenied
 
 
 from apps.accounts.access_policy import PermissionCode
@@ -88,6 +149,20 @@ from .catalog import BY_CODE, INDICATORS
 
 
 from .services import calculate, source_version, version_and_store
+
+INDICATOR_ACCESS = {
+    'PRENEZ_POR_CAMPANA': ((PermissionCode.REPRODUCTION_READ, 'REPRODUCTION'),),
+    'PARTO_GESTACION_CONFIRMADA': ((PermissionCode.REPRODUCTION_READ, 'REPRODUCTION'),
+                                   (PermissionCode.BIRTH_READ, 'BIRTHS')),
+    'PROLIFICIDAD': ((PermissionCode.BIRTH_READ, 'BIRTHS'),),
+    'MORTINATALIDAD': ((PermissionCode.BIRTH_READ, 'BIRTHS'),),
+    'MORTALIDAD_PREDESTETE': ((PermissionCode.BIRTH_READ, 'BIRTHS'),),
+    'TASA_DESTETE_COHORTE': ((PermissionCode.BIRTH_READ, 'BIRTHS'),),
+    'GANANCIA_DIARIA_PESO': ((PermissionCode.MEASUREMENT_READ, 'INVENTORY'),),
+    'SALDO_CAJA_PERIODO': ((PermissionCode.FINANCE_VIEW, 'FINANCE'),),
+    'COSTO_ALIMENTARIO_PREVISTO': ((PermissionCode.FINANCE_VIEW, 'FINANCE'),
+                                  (PermissionCode.NUTRITION_READ, 'NUTRITION')),
+}
 
 
 def _date(value, field):
@@ -133,26 +208,28 @@ class IndicatorsView(RanchAPIView):
             raise ValidationError({'fecha_corte': 'El corte no puede estar en el futuro.'})
         cohort = _uuid(request.query_params['cohorte_id'], 'cohorte_id') if 'cohorte_id' in request.query_params else None
 
-        if 'codigos' in request.query_params:
+        explicit = 'codigos' in request.query_params
+        if explicit:
             raw_codes = request.query_params['codigos'].split(',')
             if any(not code or code != code.strip() for code in raw_codes) or len(raw_codes) != len(set(raw_codes)):
                 raise ValidationError({'codigos': 'Indique códigos separados por coma, sin vacíos ni duplicados.'})
             unknown = [code for code in raw_codes if code not in BY_CODE]
             if unknown:
                 raise ValidationError({'codigos': {'unknown': unknown}})
-            codes = raw_codes
-            financial_explicit = any(BY_CODE[code].financial for code in codes)
-            if financial_explicit:
-                require_access(request.user, ranch_id, PermissionCode.FINANCE_READ, section='FINANCE')
         else:
-            has_finance = False
+            raw_codes = [item.code for item in INDICATORS]
+        # Permissions are evaluated after the ranch lock used by writers.
+        require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY')
+        codes = []
+        for code in raw_codes:
             try:
-                require_access(request.user, ranch_id, PermissionCode.FINANCE_READ, section='FINANCE')
-                has_finance = True
-            except Exception as exc:
-                if getattr(exc, 'status_code', None) not in (403, 404):
+                for permission, section in INDICATOR_ACCESS.get(code, ()):
+                    require_access(request.user, ranch_id, permission, section=section)
+            except (PermissionDenied, NotFound):
+                if explicit:
                     raise
-            codes = [item.code for item in INDICATORS if has_finance or not item.financial]
+            else:
+                codes.append(code)
 
         budget = None
         budget_keys = {'formula_id', 'formula_version', 'animal_ids'}
@@ -160,20 +237,18 @@ class IndicatorsView(RanchAPIView):
         if supplied:
             if supplied != budget_keys:
                 raise ValidationError({'query': 'El presupuesto requiere fórmula, versión y animales.'})
+            if 'COSTO_ALIMENTARIO_PREVISTO' not in codes:
+                raise ValidationError({'query': 'Los parámetros de presupuesto requieren el indicador alimentario autorizado.'})
             version = request.query_params['formula_version']
-            if not version.isascii() or not version.isdecimal() or int(version) < 1 or len(version) > 9:
+            if len(version) > 9 or not version.isascii() or not version.isdecimal() or int(version) < 1:
                 raise ValidationError({'formula_version': 'Se requiere una versión entera positiva.'})
             ids = [_uuid(value, 'animal_ids') for value in request.query_params['animal_ids'].split(',')]
             if not ids or len(set(ids)) != len(ids) or len(ids) > 5000:
                 raise ValidationError({'animal_ids': 'Selecciona de 1 a 5000 identidades sin repetir.'})
             budget = {'formula_id': _uuid(request.query_params['formula_id'], 'formula_id'),
                       'formula_version': int(version), 'animal_ids': ids}
-        # Recheck authorization after taking the same ranch lock used by writers.
-        require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY')
-        if any(BY_CODE[code].financial for code in codes):
-            require_access(request.user, ranch_id, PermissionCode.FINANCE_READ, section='FINANCE')
         results = calculate(ranch, start, end, cut, codes, cohort, budget)
-        source = source_version(ranch, cut, start, end)
+        source = source_version(ranch, cut, start, end, codes, budget)
         key = __import__('hashlib').sha256('|'.join([
             ','.join(codes), str(start or ''), str(end or ''), str(cut), str(cohort or ''), str(budget or ''),
         ]).encode()).hexdigest()

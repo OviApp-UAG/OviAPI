@@ -118,6 +118,9 @@ REGLAS_SISTEMA = frozenset({
     # La usó apps.accounts.services._confirm (API-005) al retirar un contacto; hoy ningún servicio
     # la emite. Se conserva por los eventos históricos, igual que sus acciones.
     'contacto_verificado_por_otra_cuenta',
+    'vencimiento_baja_afiliacion',
+    'afiliacion_aprobada_en_otra_asociacion',
+    'cierre_tramites_por_salida',
 })
 
 TIPOS_AMBITO = {'RANCH': 'ranch', 'ASSOCIATION': 'association', 'ACCOUNT': 'account'}

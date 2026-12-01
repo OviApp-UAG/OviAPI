@@ -30,17 +30,18 @@ class TreatmentBatchInput(TreatmentInput):
         return values
 
 
-def create_batch(actor, ranch, values):
-    responsible = require_responsible(ranch.pk, values['responsable_id'])
+def create_batch(actor, ranch, values, *, authority=None, resolve_responsible=require_responsible):
+    responsible = resolve_responsible(ranch.pk, values['responsable_id'])
     row = TreatmentBatch.objects.create(**metadata(actor), ranch=ranch,
         effective_date=values['fecha_efectiva'], responsible=responsible)
     results = []
     excluded = {item['animal_id']: item['motivo'] for item in values.get('excluded_animal_ids', [])}
     for animal_id in sorted(values['animal_ids'] + list(excluded), key=str):
-        stay = actor_stay(actor, ranch.pk, animal_id, P.HEALTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='HEALTH')
+        stay = actor_stay(authority or actor, ranch.pk, animal_id, P.HEALTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='HEALTH')
         application = None
         if animal_id not in excluded:
-            application, _ = create_treatment(actor, ranch, animal_id, values)
+            application, _ = create_treatment(actor, ranch, animal_id, values,
+                authority=authority, resolve_responsible=resolve_responsible)
         TreatmentBatchMember.objects.create(**metadata(actor), batch=row, animal=stay.animal, stay=stay,
             application=application, excluded_reason=excluded.get(animal_id, ''))
         results.append({'animal_id': str(animal_id), 'included': application is not None,

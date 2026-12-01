@@ -118,7 +118,7 @@ class OfflineSyncApiTests(APITestCase):
                         "fecha_efectiva", "status", "review_reasons"):
             self.assertIn(allowed, str(audit.changes))
         retry = self.client.post("/api/v1/sync/operations/", data, format="json")
-        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.status_code, 202)
         self.assertEqual(retry.data["data"], response.data["data"])
         self.assertEqual(Auditoria.objects.filter(actor=self.user, resource_id=Operacion.objects.get(operation_id=operation_id).pk).count(), 1)
         receipt = self.client.get(f"/api/v1/sync/operations/{operation_id}/")
@@ -194,7 +194,7 @@ class OfflineSyncApiTests(APITestCase):
             locked_query.return_value.filter.return_value.first.return_value = None
             replay = self.client.post("/api/v1/sync/operations/", data, format="json")
         create.assert_called_once()
-        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.status_code, 202)
         self.assertEqual(replay.data["data"], first.data["data"])
 
     def test_capture_before_vinculo_revocation_enters_review_and_requires_snapshot_permission(self):
@@ -248,12 +248,14 @@ class OfflineSyncApiTests(APITestCase):
         self.link.save(update_fields=['status', 'valid_until'])
         replay = self.client.post('/api/v1/sync/operations/', data, format='json')
         lookup = self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")
+        self.assertEqual(lookup.data['data'], replay.data['data'])
+        self.assertEqual(first.data['data']['status'], replay.data['data']['status'])
+        self.assertTrue(replay.data['data']['purge_local_copy'])
         for response in (first, replay, lookup):
-            self.assertEqual(response.data['data'], first.data['data'])
             self.assertNotIn('review_data', response.data['data'])
             self.assertNotIn(str(self.animal.pk), str(response.data))
             self.assertNotIn(str(self.ranch.pk), str(response.data))
-        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.status_code, 202)
         self.assertEqual(lookup.status_code, 200)
         saved = Operacion.objects.get(operation_id=data['operation_id'])
         self.assertEqual(saved.response_data['review_data']['payload'], data['payload'])
@@ -423,7 +425,7 @@ class OfflineSyncApiTests(APITestCase):
         first = self.client.post(path, {'operation_id': data['operation_id'], **data['payload']}, format='json')
         self.assertEqual(first.status_code, 201, first.data)
         sync = self.client.post('/api/v1/sync/operations/', data, format='json')
-        self.assertEqual(sync.status_code, 200, sync.data)
+        self.assertEqual(sync.status_code, 201, sync.data)
         self.assertEqual(sync.data['data']['status'], 'CONFIRMED')
         self.assertEqual(sync.data['data']['operation_id'], data['operation_id'])
         lookup = self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")
@@ -455,7 +457,7 @@ class OfflineSyncApiTests(APITestCase):
         data['authorization_id'] = str(replacement.pk)
         data['capture_context']['boot_context_id'] = str(uuid4())
         replay = self.client.post('/api/v1/sync/operations/', data, format='json')
-        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.status_code, first.status_code, replay.data)
         self.assertEqual(replay.data['data'], first.data['data'])
 
     def test_legacy_sync_envelope_replays_through_online_route(self):
@@ -498,8 +500,8 @@ class OfflineSyncApiTests(APITestCase):
             {'operation_id': data['operation_id'], **data['payload']}, format='json')
         self.assertEqual(response.status_code, 201, response.data)
         first = self.client.post('/api/v1/sync/operations/', data, format='json')
-        self.assertEqual(first.status_code, 200, first.data)
-        self.assertEqual(first.data['data']['status'], 'CONFIRMED')
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertEqual(first.data['data']['status'], 'EVIDENCE_PENDING')
         op = Operacion.objects.get(operation_id=data['operation_id'])
         legacy_payload = birth_payload(self.ranch, parsed_payload(data), self.user,
             evidence_pending=True, resolve_person=lambda value: self.user)
@@ -507,7 +509,7 @@ class OfflineSyncApiTests(APITestCase):
             'mother_id': str(self.animal.pk), 'ranch_id': str(self.ranch.pk)})
         op.save(update_fields=['normalized_fingerprint'])
         retry = self.client.post('/api/v1/sync/operations/', data, format='json')
-        self.assertEqual(retry.status_code, 200, retry.data)
+        self.assertEqual(retry.status_code, 201, retry.data)
         self.assertEqual(retry.data['data'], first.data['data'])
         self.assertEqual(Parto.objects.filter(mother=self.animal).count(), 1)
         data['payload']['crias'][0]['peso_nacimiento_kg'] = 4.0

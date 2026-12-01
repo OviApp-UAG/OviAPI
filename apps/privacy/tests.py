@@ -1,6 +1,8 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from django.test import TestCase
@@ -215,3 +217,48 @@ class PrivacyRequestAPITests(TestCase):
         row = PrivacyRequest.objects.get(pk=accepted.data['data']['id'])
         self.assertEqual(row.submitted_by_id, self.governor.pk)
         self.assertEqual(row.verification_reference, values['verification_reference'])
+
+    def test_partial_block_rejects_whole_account_side_effect(self):
+        created = self.client.post(API, self.payload(request_type='OPPOSITION'), format='json')
+        result = self.gov_client.post(API + f"{created.data['data']['id']}/resolve/", {
+            'operation_id': str(uuid4()), 'base_version': 1, 'decision': 'PARTIALLY_APPROVED',
+            'fields': ['email'], 'motivo': 'La resolución solo alcanza el correo.',
+        }, format='json')
+        self.assertEqual(result.status_code, 400)
+        self.owner.refresh_from_db()
+        self.assertTrue(self.owner.allows_protected_access)
+
+    def test_ledger_recovers_disposition_missing_from_older_database(self):
+        from apps.privacy.services import privacy_dispositions
+        from django.core import signing
+        from django.core.management.base import CommandError
+        from apps.auditing.management.commands.privacy_recovery import SALT
+        item = {
+            'id': str(uuid4()), 'target': str(self.owner.public_id), 'kind': 'DISSOCIATE_ACCOUNT',
+            'fields': ['email'], 'at': timezone.now().isoformat(), 'request': str(uuid4()), 'version': 2,
+            'operation': str(uuid4()), 'fingerprint': 'f' * 64, 'decision': 'PARTIALLY_APPROVED', 'digest': 'd' * 64,
+        }
+        now = timezone.now()
+        snapshot = {'schema': 1, 'covered': now.isoformat(), 'suppressions': [], 'privacy': [item]}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'recovery.signed'
+            signed = signing.dumps(snapshot, salt=SALT)
+            path.write_text(signed + 'x', encoding='ascii')
+            with self.assertRaises(CommandError):
+                call_command('privacy_recovery', 'reapply', str(path), '--required-through', now.isoformat())
+            path.write_text(signed, encoding='ascii')
+            with self.assertRaises(CommandError):
+                call_command('privacy_recovery', 'reapply', str(path), '--required-through',
+                             (now + timedelta(hours=1)).isoformat())
+            self.owner.refresh_from_db()
+            self.assertEqual(self.owner.email, 'holder@example.test')
+            call_command('privacy_recovery', 'reapply', str(path), '--required-through', now.isoformat(),
+                         stdout=StringIO())
+        self.owner.refresh_from_db()
+        self.assertEqual(self.owner.email, '')
+        self.assertTrue(self.owner.is_active)
+        version = self.owner.version
+        self.assertEqual(list(privacy_dispositions()), [item])
+        self.assertEqual(reapply_privacy_treatments(), 1)
+        self.owner.refresh_from_db()
+        self.assertEqual(self.owner.version, version)

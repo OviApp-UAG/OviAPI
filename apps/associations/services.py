@@ -220,8 +220,8 @@ def termino_efectivo(afiliacion, ahora=None):
 
 
 def q_viva(ahora, prefijo=''):
-    """Afiliación ACTIVE o WITHDRAWAL_PENDING cuyo plazo no ha vencido."""
-    return (
+    """Afiliación iniciada y sin una baja efectiva al instante consultado."""
+    return Q(**{f'{prefijo}active_from__lte': ahora}) & (
         Q(**{f'{prefijo}status': 'ACTIVE'})
         | Q(**{f'{prefijo}status': 'WITHDRAWAL_PENDING', f'{prefijo}withdrawal_due_at__gt': ahora})
     )
@@ -777,11 +777,12 @@ def _terminar(afiliacion, solicitud_baja, *, ended_at, actor, regla, motivo, ope
     for pendiente in abiertas:
         _cancelar_por_sistema(pendiente, pendiente.afiliacion, REGLA_CIERRE_SALIDA, ended_at)
     _remitir_tramites_productivos(afiliacion, ended_at)
+    contenido = construir_instantanea(afiliacion, ended_at)
     archivo = ArchivoAfiliacion.objects.create(
         id=identidad_del_archivo(afiliacion.pk),
         afiliacion=afiliacion, ranch_id=afiliacion.ranch_id, association_id=afiliacion.association_id,
-        snapshot_at=ended_at, sections=list(afiliacion.shared_sections),
-        content=construir_instantanea(afiliacion, ended_at), **_metadatos(actor, regla or ''),
+        snapshot_at=ended_at, sections=list(contenido['sections']),
+        content=contenido, **_metadatos(actor, regla or ''),
     )
     registrar_auditoria(
         ambito=ambito, recurso=archivo, accion='CREATE', actor=actor, regla_sistema=regla, operacion=operacion,
@@ -1012,10 +1013,14 @@ def _partos_al_corte(rancho, en):
     filas = []
     for parto in Parto.objects.filter(ranch=rancho, created_at__lte=en).order_by('id'):
         datos = valores_al_corte(parto, [atributo for _, atributo in CAMPOS_PARTO], en)
-        condiciones = [
-            valores_al_corte(cria, ('birth_condition',), en)
-            for cria in CriaParto.objects.filter(birth=parto, created_at__lte=en).order_by('id')
-        ]
+        condiciones = []
+        crias = CriaParto.objects.filter(birth=parto, created_at__lte=en).select_related('animal').order_by('id')
+        for cria in crias:
+            estado = valores_al_corte(cria.animal, ('registry_status',), en)
+            if estado is None:
+                condiciones.append(None)
+            elif estado['registry_status'] != 'ANNULLED':
+                condiciones.append(valores_al_corte(cria, ('birth_condition',), en))
         registro = {'id': str(parto.pk)}
         if datos is not None:
             registro.update({
@@ -1033,6 +1038,30 @@ def _partos_al_corte(rancho, en):
     return [registro for _, _, registro in sorted(filas, key=lambda f: (f[0], f[1]))]
 
 
+def _filiaciones_al_corte(rancho, en):
+    from apps.animals.domain_models import Parentage
+
+    campos = ('kind', 'certainty', 'parent_id', 'external_parent_id')
+    # Una sustitución posterior al corte no retira de este expediente el vínculo anterior.
+    relaciones = Parentage.objects.filter(ranch=rancho, created_at__lte=en).filter(
+        Q(active=True) | Q(retired_at__gt=en),
+    ).order_by('animal_id', 'role', 'id')
+    registros = []
+    for relacion in relaciones:
+        registro = {'id': str(relacion.pk), 'animal_id': str(relacion.animal_id), 'rol': relacion.role}
+        datos = valores_al_corte(relacion, campos, en)
+        if datos is None:
+            _marcar_no_disponible(registro, ['tipo', 'certeza', 'progenitor_id', 'referencia_externa_id'])
+        else:
+            registro.update({
+                'tipo': datos['kind'], 'certeza': datos['certainty'],
+                'progenitor_id': str(datos['parent_id']) if datos['parent_id'] else None,
+                'referencia_externa_id': str(datos['external_parent_id']) if datos['external_parent_id'] else None,
+            })
+        registros.append(registro)
+    return registros
+
+
 def construir_instantanea(afiliacion, en):
     """Expediente compartido tal como estaba en ``en`` (lo mínimo verificable que hoy existe).
 
@@ -1045,10 +1074,18 @@ def construir_instantanea(afiliacion, en):
     decide con esos mismos valores en ``en``. Los trámites (``PROCEDURES``) son los de esta
     afiliación con su estado al cerrarla, que el propio término fija.
     """
-    from apps.auditing.history import freeze_business_history
+    from apps.auditing.history import freeze_business_history, frozen_animal_index, local_date_at_cut
     secciones = list(afiliacion.shared_sections)
+    if afiliacion.withdrawal_requested_at:
+        # La baja retira la compartición futura. El evento inmutable permite conservar
+        # las secciones efectivamente compartidas antes, incluso en bajas ya iniciadas.
+        cambios = Auditoria.objects.filter(scope=f'ranch:{afiliacion.ranch_id}', resource_type='Afiliacion',
+            resource_id=afiliacion.pk, action='WITHDRAW').values_list('changes', flat=True).first() or []
+        previas = next((c.get('before') for c in cambios if c.get('field') == 'shared_sections'), None)
+        if isinstance(previas, list):
+            secciones.extend(s for s in SECCIONES_OPCIONALES if s in previas and s not in secciones)
     rancho = Ranch.objects.get(pk=afiliacion.ranch_id)
-    dia = en.astimezone(ZONA_INSTITUCIONAL).date()
+    dia = local_date_at_cut(rancho, en)
     contenido = {}
     for seccion in SECCIONES:
         if seccion not in secciones:
@@ -1060,13 +1097,28 @@ def construir_instantanea(afiliacion, en):
         contenido['INVENTORY'] = {'status': 'INCLUDED', 'records': _inventario_al_corte(rancho, en, dia)}
     if 'BIRTHS' in contenido:
         contenido['BIRTHS'] = {'status': 'INCLUDED', 'records': _partos_al_corte(rancho, en)}
+    if 'FILIATION' in contenido:
+        relaciones = _filiaciones_al_corte(rancho, en)
+        if relaciones:
+            contenido['FILIATION'] = {'status': 'INCLUDED', 'records': relaciones}
     if 'PROCEDURES' in contenido:
-        contenido['PROCEDURES'] = {'status': 'INCLUDED', 'records': [{
-            'id': str(s.pk), 'kind': s.kind, 'status': s.status, 'requested_at': instante(s.requested_at),
-            'resolved_at': instante(s.resolved_at),
-        } for s in Solicitud.objects.filter(afiliacion=afiliacion).order_by('requested_at', 'id')]}
+        from apps.reproduction.correction_models import BirthCorrectionRequest
+        procedures = list(Solicitud.objects.filter(afiliacion=afiliacion, requested_at__lte=en).values_list(
+            'requested_at', 'pk', 'kind', 'status', 'resolved_at'))
+        corrections = BirthCorrectionRequest.objects.filter(affiliation=afiliacion, created_at__lte=en
+            ).values_list('created_at', 'pk', 'status', 'resolved_at')
+        procedures.extend((opened, pk, 'BIRTH_CORRECTION', status, resolved)
+                          for opened, pk, status, resolved in corrections)
+        records = []
+        for opened, pk, kind, status, resolved in sorted(procedures, key=lambda row: (row[0], row[1])):
+            completed = resolved is not None and resolved <= en
+            records.append({'id': str(pk), 'kind': kind, 'status': status if completed else 'PENDING',
+                'requested_at': instante(opened), 'resolved_at': instante(resolved) if completed else None})
+        contenido['PROCEDURES'] = {'status': 'INCLUDED', 'records': records}
+    history = freeze_business_history(afiliacion.ranch_id, en, secciones, since=afiliacion.active_from,
+        optional_until=afiliacion.withdrawal_requested_at, ranch=rancho)
     return {
-        'history': freeze_business_history(afiliacion.ranch_id, en, secciones),
+        'history': history, 'animal_index': frozen_animal_index(afiliacion.ranch_id, history, en),
         'schema_version': ESQUEMA_ARCHIVO,
         'as_of': instante(en),
         'ranch_id': str(rancho.pk),
@@ -1131,15 +1183,22 @@ def requiere_correccion_animal(rancho_id, animal):
 
 
 def _remitir_tramites_productivos(afiliacion, ended_at):
-    """La salida conserva las capturas y remite su revisión al dueño, con rastro."""
+    """Cierra o remite los trámites del vínculo y conserva el contenido y la autoría."""
     from apps.animals.domain_models import ParentageChangeRequest
+    from apps.reproduction.correction_models import AnimalConsolidationRequest, BirthCorrectionRequest
     from apps.reproduction.reservation_models import BirthReview
     candidates = (
+        (BirthCorrectionRequest.objects.filter(affiliation=afiliacion, status='PENDING'),
+         {'status': 'CANCELLED', 'resolved_at': ended_at,
+          'decision_reason': EXPLICACIONES_SISTEMA[REGLA_CIERRE_SALIDA]}),
         (ParentageChangeRequest.objects.filter(ranch_id=afiliacion.ranch_id, status='PENDING'),
          {'status': 'REFERRED'}),
         (BirthReview.objects.filter(ranch_id=afiliacion.ranch_id, status='UNDER_REVIEW',
                                    reason='INSTITUTIONAL_REVIEW'),
          {'reason': 'AFFILIATION_ENDED_OWNER_REVIEW'}),
+        (AnimalConsolidationRequest.objects.filter(ranch_id=afiliacion.ranch_id, status='PENDING'),
+         {'status': 'CANCELLED', 'resolved_at': ended_at,
+          'decision_reason': EXPLICACIONES_SISTEMA[REGLA_CIERRE_SALIDA]}),
     )
     for queryset, changes in candidates:
         queryset = queryset.filter(created_at__gte=afiliacion.active_from, created_at__lte=ended_at)
@@ -1152,5 +1211,5 @@ def _remitir_tramites_productivos(afiliacion, ended_at):
             registrar_auditoria(
                 ambito=ambito_rancho(afiliacion.ranch_id), recurso=record, accion='UPDATE',
                 regla_sistema=REGLA_CIERRE_SALIDA, version_antes=version,
-                version_despues=record.version, antes=before, despues=changes,
+                version_despues=record.version, antes=before, despues=changes, hora_efectiva=ended_at,
             )

@@ -4,7 +4,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from apps.accounts.serializers import StrictSerializer, StrictBooleanField
-from apps.core.domain import StrictDate, StrictNumber, PositiveInteger
+from apps.core.domain import StrictDate, StrictNumber, PositiveInteger, UUID4Field
 from apps.ranches.serializers import OperationId
 
 
@@ -23,7 +23,8 @@ class PositiveMoney(StrictNumber):
 
 
 class AllocationMemberInput(StrictSerializer):
-    animal_id = serializers.UUIDField()
+    animal_id = UUID4Field(required=False)
+    lote_id = UUID4Field(required=False)
     importe_mxn = StrictNumber(max_digits=14, decimal_places=2, min_value=Decimal('0'), required=False)
     animal_dias = PositiveInteger(min_value=0, required=False)
 
@@ -34,19 +35,24 @@ class CostAllocationInput(StrictSerializer):
     miembros = serializers.ListField(child=AllocationMemberInput(), min_length=1, max_length=5000)
 
     def validate(self, data):
-        animal_ids = [member['animal_id'] for member in data['miembros']]
-        if any(animal_id.version != 4 for animal_id in animal_ids):
-            raise serializers.ValidationError({'miembros': 'Cada animal_id debe ser UUID v4.'})
-        if len(animal_ids) != len(set(animal_ids)):
-            raise serializers.ValidationError({'miembros': 'No repitas animal_id.'})
+        targets = set()
+        for index, member in enumerate(data['miembros']):
+            fields = {'animal_id', 'lote_id'} & member.keys()
+            if len(fields) != 1:
+                raise serializers.ValidationError({'miembros': f'Miembro {index} requiere un animal_id o un lote_id.'})
+            field = fields.pop()
+            target = (field, member[field])
+            if target in targets:
+                raise serializers.ValidationError({'miembros': 'No repitas animales ni lotes.'})
+            targets.add(target)
         if data['criterio'] == 'DIRECT':
             for index, member in enumerate(data['miembros']):
                 if 'importe_mxn' not in member or member.get('animal_dias') is not None:
                     raise serializers.ValidationError({'miembros': f'Miembro {index} requiere importe_mxn y no admite animal_dias.'})
         else:
             for index, member in enumerate(data['miembros']):
-                if 'animal_dias' not in member or member.get('importe_mxn') is not None:
-                    raise serializers.ValidationError({'miembros': f'Miembro {index} requiere animal_dias y no admite importe_mxn.'})
+                if 'animal_id' not in member or 'animal_dias' not in member or member.get('importe_mxn') is not None:
+                    raise serializers.ValidationError({'miembros': f'Miembro {index} requiere animal_id y animal_dias.'})
             if sum(member['animal_dias'] for member in data['miembros']) <= 0:
                 raise serializers.ValidationError({'miembros': 'La suma de animal_dias debe ser mayor que cero.'})
         return data
@@ -71,12 +77,14 @@ class EntryCreate(StrictSerializer):
     animal_id = serializers.UUIDField(required=False, allow_null=True)
     lote_id = serializers.UUIDField(required=False, allow_null=True)
     movement_id = serializers.UUIDField(required=False, allow_null=True)
+    productive_fact_id = UUID4Field(required=False, allow_null=True)
     comprobante_id = serializers.UUIDField(required=False, allow_null=True)
     is_proposal = StrictBooleanField(required=False, default=False)
     reparto = CostAllocationInput(required=False)
 
     def validate(self, data):
-        if data['categoria_codigo'] not in FINANCIAL_CATEGORIES[data['tipo']]:
+        if (data['categoria_codigo'] == 'FINANCIAL_ADJUSTMENT'
+                or data['categoria_codigo'] not in FINANCIAL_CATEGORIES[data['tipo']]):
             raise serializers.ValidationError({'categoria_codigo': 'La categoría no corresponde al catálogo para este tipo.'})
         if data['estado_pago'] == 'PAID' and data.get('fecha_pago') is None:
             raise serializers.ValidationError({'fecha_pago': 'Se requiere fecha de pago para un asiento PAID.'})
@@ -115,7 +123,7 @@ class MotiveCommand(StrictSerializer):
 class FinancialAdjustmentCreate(MotiveCommand):
     importe_mxn = StrictNumber(max_digits=16, decimal_places=4, min_value=Decimal('0.0001'), required=False)
     productive_fact_annulled = StrictBooleanField(required=False, default=False)
-    productive_fact_id = serializers.UUIDField(required=False, allow_null=True)
+    productive_fact_id = UUID4Field(required=False, allow_null=True)
 
     def validate(self, data):
         if data.get('productive_fact_annulled') and not data.get('productive_fact_id'):
@@ -127,7 +135,11 @@ class PeriodCreate(StrictSerializer):
     operation_id = OperationId()
     periodo = serializers.RegexField(r'^[0-9]{4}-(0[1-9]|1[0-2])$')
 
+    def validate_periodo(self, value):
+        validate_month(value)
+        return value
+
 
 def validate_month(value):
-    if re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])', value) is None:
+    if re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])', value) is None or value.startswith('0000-'):
         raise serializers.ValidationError('Usa YYYY-MM.', code='invalid_format')

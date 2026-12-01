@@ -352,6 +352,29 @@ class AccessPolicyIntegrationTests(TestCase):
             self.assertEqual(decision.http_status, 409)
             self.assertEqual(decision.error_code, "STATE_CONFLICT")
 
+    def test_institutional_finance_read_requires_grant_and_current_sharing(self):
+        affiliation = self.affiliation(shared_sections=["INVENTORY"])
+        link = self.association_link(self.admin, "ASSOCIATION_ADMIN", [PermissionCode.ANIMAL_READ],
+                                     profile_version="1.1")
+        scope = Scope(ScopeKind.RANCH, self.ranch_a.id)
+        self.assertTrue(evaluate_access(self.admin, scope, PermissionCode.ANIMAL_READ,
+                                        section="INVENTORY", now=self.now).allowed)
+        self.assertEqual(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW,
+                                         now=self.now).http_status, 403)
+        link.permissions.append(PermissionCode.FINANCE_VIEW.value)
+        link.save(update_fields=["permissions"])
+        self.assertEqual(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW,
+                                         now=self.now).http_status, 404)
+        affiliation.shared_sections.append("FINANCE")
+        affiliation.save(update_fields=["shared_sections"])
+        self.assertTrue(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW, now=self.now).allowed)
+        Afiliacion.objects.filter(pk=affiliation.pk).update(
+            status="WITHDRAWAL_PENDING", withdrawal_requested_at=self.now,
+            withdrawal_due_at=self.now + timedelta(days=7),
+        )
+        self.assertEqual(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW,
+                                         now=self.now).http_status, 404)
+
     def test_active_affiliation_controls_corrections_and_ended_remains_archivable(self):
         ended_at = self.now - timedelta(days=2)
         self.affiliation(

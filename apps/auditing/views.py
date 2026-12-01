@@ -1,20 +1,23 @@
-from datetime import date, datetime, time
+from datetime import date
 import re
-import unicodedata
 from uuid import UUID
 
+from django.db.models.functions import Upper
 from django.utils import timezone
-from rest_framework.exceptions import NotFound, ValidationError
-from rest_framework.response import Response
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
-from apps.accounts.access_policy import PermissionCode, PROFILE_CATALOG, ProfileCode, evaluate_access
-from apps.accounts.sensitive_action_policy import Scope, ScopeKind
+from apps.accounts.access_policy import PermissionCode
+from apps.associations import policy as affiliation_policy
+from apps.associations.models import ArchivoAfiliacion
 from apps.core.domain import DomainAPIView, require_access, actor_stay
-from apps.core.models import Auditoria, Ranch, EstanciaAnimal, Vinculo
-from apps.animals.projections import detail_visibility
+from apps.core.models import Auditoria
+from apps.core.pagination import StrictPageNumberPagination
 
 
-from .history import RESOURCE_PERMISSIONS, SECTION_PERMISSIONS, project_event, animal_resources
+from .history import (
+    RESOURCE_PERMISSIONS, SECTION_PERMISSIONS, animal_resources, archive_permissions,
+    archived_animal_resources, project_archive, project_event,
+)
 
 
 def _parse_query(request, allowed):
@@ -35,102 +38,80 @@ def _parse_query(request, allowed):
                 raise ValidationError({key: "Usa una fecha YYYY-MM-DD válida."}) from exc
     if parsed.get("fecha_desde") and parsed.get("fecha_hasta") and parsed["fecha_desde"] > parsed["fecha_hasta"]:
         raise ValidationError({"fecha_hasta": "La fecha final no puede preceder a la fecha inicial."})
-    for key, maximum in (("page", 2147483647), ("page_size", 100)):
-        if key in values and (not values[key].isascii() or not values[key].isdigit() or int(values[key]) < 1 or int(values[key]) > maximum):
-            raise ValidationError({key: "Se requiere un entero positivo dentro del rango permitido."})
     if values.get("ordering") not in (None, "fecha_registro", "-fecha_registro"):
         raise ValidationError({"ordering": "El campo de orden no está permitido."})
+    if 'resource_id' in values:
+        try:
+            parsed['resource_id'] = str(UUID(values['resource_id']))
+        except ValueError as exc:
+            raise ValidationError({'resource_id': 'Se requiere un UUID válido.'}) from exc
     parsed.update({k: v for k, v in values.items() if k not in parsed})
     return parsed
 
 
-def _event_date(event):
-    return event.effective_time or (timezone.make_aware(datetime.combine(event.effective_date, time.min))
-                                   if event.effective_date else event.recorded_at)
-
-
-def _visible_sections(actor, ranch_id, event):
-    visible = set()
-    for section, permission in SECTION_PERMISSIONS.items():
+def _current_access(actor, ranch_id):
+    # Resolve each distinct permission/section once per request, including resources
+    # that share a section but require different grants (animal/measurement).
+    allowed = set()
+    for permission, section in set(RESOURCE_PERMISSIONS.values()) | {
+        (permission, section) for section, permission in SECTION_PERMISSIONS.items()
+    }:
         try:
             require_access(actor, ranch_id, permission, section=section)
-            visible.add(section)
-        except Exception as exc:
-            if getattr(exc, 'status_code', None) not in (403, 404):
-                raise
-    return visible
-
-
-def _project_event(actor, ranch_id, event):
-    return project_event(event, _visible_sections(actor, ranch_id, event))
-
-
-def _current_or_frozen_read(actor, ranch_id, animal_id=None):
-    try:
-        if animal_id:
-            actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='IDENTIFICATION')
-        else:
-            for section, permission in SECTION_PERMISSIONS.items():
-                try:
-                    require_access(actor, ranch_id, permission, section=section)
-                    break
-                except Exception as denied:
-                    if getattr(denied, 'status_code', None) not in (403, 404):
-                        raise
-            else:
-                raise NotFound()
-        return 'current'
-    except Exception as exc:
-        if getattr(exc, 'status_code', None) not in (403, 404):
-            raise
-    # A revoked worker/vet never gains online history access. Only a current
-    # institutional permission can read the materialized affiliation archive.
-    from django.apps import apps
-    try:
-        Archive = apps.get_model('core', 'ArchivoAfiliacion')
-    except LookupError:
-        raise NotFound()
-    archives = Archive.objects.filter(afiliacion__ranch_id=ranch_id).select_related('afiliacion')
-    history, authorized = [], False
-    for archive in archives:
-        affiliation = archive.afiliacion
-        decision = evaluate_access(actor, Scope(ScopeKind.RANCH, ranch_id),
-            PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-            event_effective_at=archive.snapshot_at, section='IDENTIFICATION')
-        if not decision.allowed:
+        except (PermissionDenied, NotFound):
             continue
-        # The grant must belong to this archive's association, not another one.
-        now = timezone.now()
-        links = Vinculo.objects.filter(user=actor, association_id=affiliation.association_id,
-            scope_type='ASSOCIATION', status='ACTIVE', valid_from__lte=now).filter(
-                __import__('django.db.models', fromlist=['Q']).Q(valid_until__isnull=True)
-                | __import__('django.db.models', fromlist=['Q']).Q(valid_until__gt=now))
-        if not links.filter(permissions__contains=[PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE.value]).exists():
+        allowed.add((permission, section))
+    return allowed
+
+
+def _archive(actor, ranch_id, animal_id=None):
+    now = timezone.now()
+    associations = affiliation_policy.vinculos_vigentes(actor, now).filter(
+        scope_type='ASSOCIATION').values_list('association_id', flat=True)
+    archives = ArchivoAfiliacion.objects.filter(
+        ranch_id=ranch_id, association_id__in=associations, afiliacion__status='ENDED')
+    history, authorized = {}, False
+    for archive in archives:
+        try:
+            affiliation_policy.autorizar_archivo(actor, archive.association_id, now)
+        except (affiliation_policy.PermisoDenegado, affiliation_policy.NoEncontrado):
+            continue
+        assigned = affiliation_policy.ranchos_asignados(actor, archive.association_id, now)
+        if assigned is not None and ranch_id not in assigned:
             continue
         authorized = True
-        for event in archive.content.get('history', []):
-            section = RESOURCE_PERMISSIONS.get(event.get('resource_type', '').upper(), (None, None))[1]
-            if section not in archive.sections:
+        _, content = project_archive(archive, archive_permissions(actor, archive.association_id, now))
+        related = archived_animal_resources(archive, content, animal_id) if animal_id else None
+        for event in content['history']:
+            if related is not None and (event['resource_type'].upper(), event['resource_id']) not in related:
                 continue
-            if animal_id and event.get('resource_id') != str(animal_id):
-                continue
-            history.append(event)
+            history[event['id']] = event
     if not authorized:
         raise NotFound()
-    return history
+    return list(history.values())
 
 
-def _event_in_actor_window(actor, ranch_id, event, access_mode):
-    permission, section = RESOURCE_PERMISSIONS.get(event.resource_type.upper(), (None, None))
-    if permission is None:
-        return False
-    try:
-        require_access(actor, ranch_id, permission, section=section)
-        return True
-    except Exception as exc:
-        if getattr(exc, 'status_code', None) not in (403, 404):
-            raise
-        return False
+def _live_page(view, rows, grants, params):
+    allowed_types = [name for name, requirement in RESOURCE_PERMISSIONS.items() if requirement in grants]
+    rows = rows.alias(audit_type=Upper('resource_type')).filter(audit_type__in=allowed_types)
+    if params.get('resource_id') and not rows.exists():
+        raise NotFound()
+    if params.get('fecha_desde'):
+        rows = rows.filter(recorded_at__date__gte=params['fecha_desde'])
+    if params.get('fecha_hasta'):
+        rows = rows.filter(recorded_at__date__lte=params['fecha_hasta'])
+    sign = '' if params.get('ordering') == 'fecha_registro' else '-'
+    rows = rows.select_related('actor').order_by(sign + 'recorded_at', sign + 'id')
+    paginator = StrictPageNumberPagination()
+    page = paginator.paginate_queryset(rows, view.request, view=view)
+    sections = {section for section, permission in SECTION_PERMISSIONS.items() if (permission, section) in grants}
+    records = []
+    for event in page:
+        # A grant on an individual resource permits its own fields even if another
+        # resource uses a different grant for the same section.
+        base_section = RESOURCE_PERMISSIONS[event.resource_type.upper()][1]
+        records.append(project_event(event, sections | {base_section}))
+    return paginator.get_paginated_response(records)
 
 
 def _filter_archive(rows, params):
@@ -157,22 +138,15 @@ class AnimalHistoryView(DomainAPIView):
 
     def get(self, request, ranch_id, animal_id):
         params = _parse_query(request, {"tipo", "fecha_desde", "fecha_hasta"})
-        access_mode = _current_or_frozen_read(request.user, ranch_id, animal_id)
-        if isinstance(access_mode, list):
-            return self.list_page(_filter_archive(access_mode, params))
-        stay = EstanciaAnimal.objects.filter(ranch_id=ranch_id, animal_id=animal_id).exclude(status="ANNULLED").first()
-        if stay is None:
-            raise NotFound()
-        rows = Auditoria.objects.filter(scope=f"ranch:{ranch_id}").filter(animal_resources(ranch_id, animal_id))
-        if params.get("tipo"):
-            rows = rows.filter(action=params["tipo"].upper()) | rows.filter(resource_type=params["tipo"])
-        if params.get("fecha_desde"):
-            rows = rows.filter(recorded_at__date__gte=params["fecha_desde"])
-        if params.get("fecha_hasta"):
-            rows = rows.filter(recorded_at__date__lte=params["fecha_hasta"])
-        result = [_project_event(request.user, ranch_id, row) for row in rows.select_related("actor").order_by("recorded_at", "id")
-                  if _event_in_actor_window(request.user, ranch_id, row, access_mode)]
-        return self.list_page(result)
+        try:
+            actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='IDENTIFICATION')
+        except (PermissionDenied, NotFound):
+            return self.list_page(_filter_archive(_archive(request.user, ranch_id, animal_id), params))
+        grants = _current_access(request.user, ranch_id)
+        rows = Auditoria.objects.filter(scope=f'ranch:{ranch_id}').filter(animal_resources(ranch_id, animal_id))
+        if params.get('tipo'):
+            rows = rows.filter(action=params['tipo'].upper()) | rows.filter(resource_type__iexact=params['tipo'])
+        return _live_page(self, rows, grants, params)
 
 
 class RanchAuditEventsView(DomainAPIView):
@@ -181,27 +155,12 @@ class RanchAuditEventsView(DomainAPIView):
 
     def get(self, request, ranch_id):
         params = _parse_query(request, {"resource_type", "resource_id", "fecha_desde", "fecha_hasta"})
-        # RANCH_READ is the bounded business permission; audit is not a separate grant.
-        access_mode = _current_or_frozen_read(request.user, ranch_id)
-        if isinstance(access_mode, list):
-            return self.list_page(_filter_archive(access_mode, params))
-        if not Ranch.objects.filter(pk=ranch_id).exists():
-            raise NotFound()
-        rows = Auditoria.objects.filter(scope=f"ranch:{ranch_id}")
-        if params.get("resource_type"):
-            rows = rows.filter(resource_type=params["resource_type"])
-        if params.get("resource_id"):
-            try:
-                UUID(params["resource_id"])
-            except ValueError as exc:
-                raise ValidationError({"resource_id": "Se requiere un UUID válido."}) from exc
-            rows = rows.filter(resource_id=params["resource_id"])
-            if not rows.exists():
-                raise NotFound()
-        if params.get("fecha_desde"):
-            rows = rows.filter(recorded_at__date__gte=params["fecha_desde"])
-        if params.get("fecha_hasta"):
-            rows = rows.filter(recorded_at__date__lte=params["fecha_hasta"])
-        result = [_project_event(request.user, ranch_id, row) for row in rows.select_related("actor").order_by("recorded_at", "id")
-                  if _event_in_actor_window(request.user, ranch_id, row, access_mode)]
-        return self.list_page(result)
+        grants = _current_access(request.user, ranch_id)
+        if not grants:
+            return self.list_page(_filter_archive(_archive(request.user, ranch_id), params))
+        rows = Auditoria.objects.filter(scope=f'ranch:{ranch_id}')
+        if params.get('resource_type'):
+            rows = rows.filter(resource_type__iexact=params['resource_type'])
+        if params.get('resource_id'):
+            rows = rows.filter(resource_id=params['resource_id'])
+        return _live_page(self, rows, grants, params)

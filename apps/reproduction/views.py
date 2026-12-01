@@ -49,8 +49,10 @@ class DuplicateReviewsView(DomainAPIView):
     filters = {'status': options(duplicates.DECISION_OF)}
 
     def get(self, request, ranch_id):
-        duplicates.authorize(request.user, ranch_id)
+        affiliation = duplicates.authorize(request.user, ranch_id)
         rows = duplicates.suspected_reviews(ranch_id)
+        if affiliation is not None:
+            rows = rows.filter(created_at__gte=affiliation.active_from)
         status = request.query_params.get('status')
         if status:
             rows = rows.filter(decision=duplicates.DECISION_OF[status])

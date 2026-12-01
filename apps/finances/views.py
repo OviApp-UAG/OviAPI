@@ -16,7 +16,7 @@ from apps.core.responses import request_id_for
 from apps.ranches.views import RanchAPIView
 from apps.animals.models import EstanciaAnimal
 from apps.nutrition.models import FormulaVersion
-from .commands import financial_response
+from .commands import financial_response, require_correction
 from .models import FinancialEntry, FinancialPayment, FinancialPeriod
 from .serializers import (EntryCreate, FinancialAdjustmentCreate, MotiveCommand, PaymentCreate, PeriodCreate,
                           validate_month)
@@ -39,7 +39,7 @@ def _entry_data(entry):
 
 class FinanceView(RanchAPIView):
     def check_access(self, request, ranch_id, permission):
-        require_access(request.user, ranch_id, permission)
+        require_access(request.user, ranch_id, permission, section='FINANCE')
 
     def check_close_authority(self, request, ranch_id):
         self.check_access(request, ranch_id, PermissionCode.FINANCE_CLOSE)
@@ -57,12 +57,7 @@ class FinanceView(RanchAPIView):
             raise PermissionDenied()
 
     def check_correction_authority(self, request, ranch_id):
-        try:
-            self.check_access(request, ranch_id, PermissionCode.FINANCE_CLOSE)
-            return
-        except PermissionDenied:
-            pass
-        self.check_access(request, ranch_id, PermissionCode.CORRECTION_RESOLVE)
+        require_correction(request.user, ranch_id)
         self.check_access(request, ranch_id, PermissionCode.FINANCE_CAPTURE)
 
 
@@ -79,6 +74,10 @@ class FinancialEntryListView(FinanceView):
 
     def get(self, request, ranch_id):
         self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+        start = request.query_params.get('fecha_desde')
+        end = request.query_params.get('fecha_hasta')
+        if start and end and start > end:
+            raise ValidationError({'fecha_desde': 'No puede ser posterior a fecha_hasta.'})
         rows = FinancialEntry.objects.filter(ranch_id=ranch_id).select_related('period', 'actor')
         for key in self.filters:
             value = request.query_params.get(key)

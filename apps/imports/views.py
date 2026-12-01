@@ -1,35 +1,38 @@
 import json
 import uuid
+from collections import Counter
 from datetime import date
 from datetime import timedelta
 from django.utils import timezone
 from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError, transaction
+from django.core.exceptions import ValidationError as ModelValidationError
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError, APIException, NotAuthenticated
+from rest_framework.exceptions import APIException, NotAuthenticated, NotFound, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.access_policy import PermissionCode
-from apps.animals.models import Animal, EstanciaAnimal, FolioEstancia, Medicion
-from apps.animals.registration import register_purchase
-from apps.core.domain import actor_stay, require_access, write_operation
-from apps.core.exceptions import AnimalFolioConflict, IdempotencyConflict, StateConflict, VersionConflict
+from apps.animals.models import EstanciaAnimal, FolioEstancia
+from apps.core.domain import require_access, write_operation
+from apps.core.exceptions import IdempotencyConflict, VersionConflict
 from apps.accounts.services import _advisory_lock
 from apps.core.pagination import StrictPageNumberPagination
+from apps.core.responses import request_id_for
 from apps.ranches.models import Ranch
 from apps.ranches.services import metadata as metadata_for
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 
-from .models import ImportAppliedIdentity, ImportSimulation, ImportUnit, ImportTemplateOrigin
-from .workbook import REQUIRED, SHEETS, read_workbook, stable_key
-from apps.accounts.serializers import StrictSerializer, UUID4Field
+from .models import IMPORT_EVIDENCE_PENDING_CODE, ImportAppliedIdentity, ImportBirthEvidence, ImportSimulation, ImportUnit, ImportTemplateOrigin
+from .workbook import MAX_COMPRESSED, REQUIRED, SHEETS, read_workbook, stable_key
+from .preview import preview_additional_row
+from apps.accounts.serializers import StrictSerializer, UUID4Field, instant
 from apps.ranches.serializers import OperationId
 from apps.core.versioning import BaseVersionField
-from .adapters import apply_additional_unit, payload_fingerprint, group_birth_units, stable_id, update_animal, purchase_from_row, _parent, original_export_result, resolve_animal
+from .adapters import RESULT_ACCESS, RESULT_OPERATIONS, apply_additional_unit, payload_fingerprint, group_birth_units, stable_id, update_animal, purchase_from_row, _parent, original_export_result, resolve_animal
 from apps.ranches.services import operation_replay, confirm_operation
 
 
@@ -68,7 +71,8 @@ def _simulation_data(simulation):
     counts = _counts(units)
     return {"id": str(simulation.pk), "version": simulation.version, "status": simulation.status,
             "template_version": simulation.template_version, "summary_counts": counts,
-            **counts, "summary": simulation.summary_counts}
+            **counts, "total_units": len(units), "rejected_units": counts['invalid_units'] + counts['rejected_units'],
+            "summary": simulation.summary_counts}
 
 
 def _validate_unit_status(value):
@@ -92,24 +96,37 @@ def _original_content(upload):
 
 def _make_units(simulation, origin, contents):
     built = []
+    source_rows = ImportTemplateOrigin.objects.get(ranch=simulation.ranch, origin=origin).context.get("_source_rows", {})
     animal_refs = {payload.get("id_externo") for _, payload in contents.get("Animales", []) if payload.get("id_externo")}
     birth_refs = set()
     for _, birth_payload in contents.get("Partos", []):
         try:
-            birth_refs.update(json.loads(birth_payload.get("crias_refs", "[]")))
+            refs = json.loads(birth_payload.get("crias_refs", "[]"))
+            if isinstance(refs, list):
+                birth_refs.update(ref for ref in refs if isinstance(ref, str))
         except (ValueError, TypeError):
             pass
+    workbook_refs = animal_refs | birth_refs
     seen_folios = set()
     for sheet, rows in contents.items():
-        if sheet in ("Metadatos", "Errores", "Catalogos", "Movimientos"):
+        if sheet in ("Metadatos", "Errores", "Catalogos"):
             continue
+        identities = Counter(payload.get("id_externo") for _, payload in rows if payload.get("id_externo"))
         for row_number, payload in rows:
             errors = []
+            external = payload.get("id_externo")
+            repeated = external is not None and identities[external] > 1
+            if repeated:
+                errors.append(_problem(sheet, row_number, "id_externo", "POSSIBLE_DUPLICATE",
+                    "La identidad externa está repetida en la misma hoja y requiere revisión."))
             if sheet in REQUIRED:
                 for field in REQUIRED[sheet]:
                     if payload.get(field) in (None, ""):
                         errors.append(_problem(sheet, row_number, field, "REQUIRED", "Este campo es obligatorio."))
             if sheet == "Animales":
+                if payload.get("condicion_nacimiento") and external not in birth_refs:
+                    errors.append(_problem(sheet, row_number, "condicion_nacimiento", "INVALID_VALUE",
+                        "La condición de nacimiento sólo corresponde a una cría referida por un parto del libro."))
                 if payload.get("id_oviapp"):
                     try:
                         identity = uuid.UUID(str(payload["id_oviapp"]))
@@ -157,9 +174,6 @@ def _make_units(simulation, origin, contents):
                         raise InvalidOperation
                 except (InvalidOperation, TypeError):
                     errors.append(_problem(sheet, row_number, "peso_kg", "OUT_OF_RANGE", "El peso debe ser un número positivo hasta 9999.99 kg."))
-            if sheet == "Partos":
-                if payload.get("madre_ref") in animal_refs:
-                    errors.append(_problem(sheet, row_number, "madre_ref", "INVALID_VALUE", "Una cría del mismo libro no puede ser madre de este parto."))
             date_fields = {"Animales": ("fecha_ingreso", "fecha_nacimiento", "fecha_estimacion"),
                 "Partos": ("fecha_parto",), "Pesos": ("fecha_medicion",), "Sanidad": ("fecha_aplicacion", "proxima_fecha"),
                 "Finanzas": ("fecha_hecho", "fecha_pago")}.get(sheet, ())
@@ -170,9 +184,19 @@ def _make_units(simulation, origin, contents):
                     date.fromisoformat(str(payload[field]))
                 except (ValueError, TypeError):
                     errors.append(_problem(sheet, row_number, field, "INVALID_FORMAT", "La fecha no es una fecha ISO válida."))
-            unit_type = {"Animales": "ANIMAL_ROW", "Partos": "BIRTH_UNIT", "Pesos": "WEIGHT_ROW", "Sanidad": "HEALTH_ROW", "Finanzas": "FINANCE_ROW"}[sheet]
-            natural_key = payload.get("id_externo") or f"row:{row_number}"
+            unit_type = {"Animales": "ANIMAL_ROW", "Partos": "BIRTH_UNIT", "Pesos": "WEIGHT_ROW", "Sanidad": "HEALTH_ROW",
+                         "Finanzas": "FINANCE_ROW", "Movimientos": "READ_ONLY_ROW"}[sheet]
+            natural_key = f"\0diagnostic:{row_number}" if repeated or not external else external
+            unit_key = stable_key(origin, sheet, str(natural_key))
+            if unit_type in ("HEALTH_ROW", "FINANCE_ROW") and not errors:
+                already_applied = ImportAppliedIdentity.objects.filter(ranch=simulation.ranch, origin=origin, unit_key=unit_key,
+                    content_fingerprint=payload_fingerprint(payload)).exists()
+                errors.extend(preview_additional_row(simulation, unit_type, sheet, row_number, payload, unit_key,
+                    workbook_refs, source_rows.get(f"{sheet}:{external}"), already_applied))
             status = "INVALID" if any(error["code"] != "POSSIBLE_DUPLICATE" for error in errors) else ("NEEDS_REVIEW" if errors else "VALID")
+            if sheet == "Movimientos":
+                errors.append(_problem(sheet, row_number, "", "NEEDS_REVIEW", "El movimiento requiere confirmación en su flujo autorizado."))
+                status = "NEEDS_REVIEW"
             if sheet == "Partos" and not errors:
                 try:
                     children = json.loads(payload["crias_refs"])
@@ -182,7 +206,7 @@ def _make_units(simulation, origin, contents):
                 except (ValueError, TypeError, json.JSONDecodeError):
                     errors.append(_problem(sheet, row_number, "crias_refs", "INVALID_FORMAT", "Debe ser un arreglo JSON de referencias."))
                     status = "INVALID"
-            unit = ImportUnit.objects.create(simulation=simulation, unit_key=stable_key(origin, sheet, str(natural_key)),
+            unit = ImportUnit.objects.create(simulation=simulation, unit_key=unit_key,
                 unit_type=unit_type, sheet_name=sheet, row_numbers=[row_number], status=status, payload=payload, errors=errors)
             built.append(unit)
     group_birth_units(simulation, built)
@@ -200,8 +224,8 @@ class RanchImportsView(APIView):
         upload = request.FILES.get("file")
         if upload is None:
             raise ValidationError({"file": "Este campo es obligatorio."})
-        if upload.size > 10_485_760:
-            raise ValidationError({"file": serializers.ErrorDetail("Máximo 10 MiB.", code="unsafe_workbook")})
+        if upload.size > MAX_COMPRESSED:
+            raise ValidationError({"file": serializers.ErrorDetail("Máximo 10 MB.", code="unsafe_workbook")})
         digest, metadata, contents = read_workbook(upload, ranch)
         operation_id = parsed.validated_data["operation_id"]
         with transaction.atomic():
@@ -209,6 +233,8 @@ class RanchImportsView(APIView):
             require_access(request.user, ranch.pk, PermissionCode.DATA_IMPORT)
             existing = ImportSimulation.objects.filter(ranch=ranch, operation_id=operation_id).first()
             if existing:
+                if existing.actor_id != request.user.pk:
+                    raise NotFound()
                 if existing.file_sha256 != digest:
                     raise IdempotencyConflict()
                 return Response(_simulation_data(existing), status=200)
@@ -224,7 +250,7 @@ class RanchImportsView(APIView):
             simulation.save(update_fields=["summary_counts", "updated_at"])
             registrar_auditoria(ambito=ambito_rancho(ranch), recurso=simulation, accion="CREATE", actor=request.user,
                 despues={"status": simulation.status, "file_sha256": digest, "unit_count": len(units)}, version_despues=1,
-                request_id=request.headers.get("X-Request-ID"))
+                request_id=request_id_for(request))
         result = _simulation_data(simulation)
         result["summary_counts"] = summary
         result["units"] = [{"id": str(unit.pk), "sheet": unit.sheet_name, "rows": unit.row_numbers,
@@ -234,9 +260,17 @@ class RanchImportsView(APIView):
 
 class ImportDetailView(APIView):
     def get(self, request, ranch_id, import_id):
-        simulation = get_object_or_404(ImportSimulation, pk=import_id, ranch_id=ranch_id)
+        from apps.synchronization.models import Operacion
+
         require_access(request.user, ranch_id, PermissionCode.DATA_IMPORT)
-        return Response(_simulation_data(simulation))
+        simulation = get_object_or_404(ImportSimulation, pk=import_id, ranch_id=ranch_id)
+        data = _simulation_data(simulation)
+        last_confirmation = Operacion.objects.filter(
+            kind='IMPORT_CONFIRM', ranch_id=ranch_id, resource_id=import_id, status='CONFIRMED',
+        ).order_by('-resource_version', 'pk').values_list('response_data', flat=True).first()
+        if last_confirmation:
+            data = _visible_confirmation(request.user, simulation, {**last_confirmation, **data})
+        return Response(data)
 
 
 class ImportUnitsView(APIView):
@@ -264,6 +298,7 @@ def _apply_unit(actor, simulation, unit, request_id):
     if original is not None:
         return original
     if unit.unit_type == "ANIMAL_ROW":
+        from apps.animals.serializers import AnimalPurchaseInput
         if payload.get("id_oviapp"):
             return update_animal(actor, simulation, unit, request_id)
         sex = {"MACHO": "MALE", "HEMBRA": "FEMALE", "INDETERMINADO": "UNDETERMINED"}.get(payload.get("sexo"), payload.get("sexo"))
@@ -278,50 +313,113 @@ def _apply_unit(actor, simulation, unit, request_id):
         missing.append({"field": "evidence_ids", "motivo": "No se aportó evidencia autorizada en esta importación.", "responsable_id": str(actor.public_id)})
         values = {"folio": payload["folio"], "sexo": sex,
             "raza_codigo": payload.get("raza_codigo", ""), "color_codigo": payload.get("color_codigo", ""),
-            "fecha_ingreso": date.fromisoformat(str(payload["fecha_ingreso"])),
+            "fecha_ingreso": payload["fecha_ingreso"],
             "motivo_ingreso": reason,
             "propietario_id": payload.get("propietario_ref"), "faltantes": missing}
         if payload.get("fecha_nacimiento"):
-            values["fecha_nacimiento"] = date.fromisoformat(str(payload["fecha_nacimiento"]))
+            values["fecha_nacimiento"] = payload["fecha_nacimiento"]
         elif payload.get("edad_anios") is not None and payload.get("edad_meses") is not None and payload.get("fecha_estimacion"):
-            values.update(edad_anios=int(payload["edad_anios"]), edad_meses=int(payload["edad_meses"]), fecha_estimacion=date.fromisoformat(str(payload["fecha_estimacion"])))
-        else:
-            raise ValidationError({"fecha_nacimiento": "Se requiere nacimiento o estimación de edad."})
-        values["operation_id"] = stable_id(simulation.ranch_id, unit.unit_key)
+            values.update(edad_anios=payload["edad_anios"], edad_meses=payload["edad_meses"],
+                          fecha_estimacion=payload["fecha_estimacion"])
+        values["operation_id"] = str(stable_id(simulation.ranch_id, unit.unit_key))
         values["madre"] = _parent(simulation, payload.get("madre_id_o_ref"))
         values["padre"] = _parent(simulation, payload.get("padre_id_o_ref"))
+        parsed = AnimalPurchaseInput(data=values)
+        parsed.is_valid(raise_exception=True)
+        values = parsed.validated_data
         result = write_operation(actor, simulation.ranch_id, PermissionCode.ANIMAL_CAPTURE, values,
             "ANIMAL_PURCHASE", str(simulation.ranch_id), request_id,
             lambda ranch: purchase_from_row(actor, ranch, values, payload))
         return uuid.UUID(result["id"])
     if unit.unit_type == "WEIGHT_ROW":
+        from apps.animals.captures import WeightInput, create_weight
+
         animal_ref = payload.get("animal_ref")
         animal_unit = simulation.units.filter(unit_type="ANIMAL_ROW", payload__id_externo=animal_ref, status__in=["APPLIED", "SKIPPED_DUPLICATE"]).first()
         if animal_unit is not None:
             animal_id = animal_unit.result_resource_id
         else:
             animal_id = resolve_animal(simulation, animal_ref)
-        stay = EstanciaAnimal.objects.filter(animal_id=animal_id, ranch=simulation.ranch, status="OPEN").first() if animal_id else None
-        if stay is None:
-            raise ValidationError({"animal_ref": "No se encontró estancia abierta en este rancho."})
-        value = Decimal(str(payload["peso_kg"]))
-        if not value.is_finite() or value <= 0 or value > Decimal("9999.99"):
-            raise ValidationError({"peso_kg": "El peso debe ser positivo y estar dentro del rango."})
-        from apps.core.domain import require_responsible
-        responsible = require_responsible(simulation.ranch_id, payload.get("responsable_ref"))
-        effective_date = date.fromisoformat(str(payload["fecha_medicion"]))
-        operation_values = {"operation_id": stable_id(simulation.ranch_id, unit.unit_key), "fecha_efectiva": effective_date,
-                            "responsable_id": responsible.public_id, "peso_kg": value}
-        def create_measurement(ranch):
-            current_stay = actor_stay(actor, ranch.pk, stay.animal_id, PermissionCode.MEASUREMENT_CAPTURE,
-                                      on=effective_date, lock=True, section="INVENTORY")
-            measurement = Medicion.objects.create(**metadata_for(actor), animal=current_stay.animal, stay=current_stay,
-                type="WEIGHT", value=value, unit="kg", effective_date=effective_date, responsible=responsible)
-            return measurement, {"id": str(measurement.pk), "version": measurement.version}
-        result = write_operation(actor, simulation.ranch_id, PermissionCode.MEASUREMENT_CAPTURE, operation_values,
-            "MEASUREMENT_CAPTURE", str(simulation.ranch_id), request_id, create_measurement, section="INVENTORY")
+        operation_values = {"operation_id": str(stable_id(simulation.ranch_id, unit.unit_key)),
+                            "fecha_efectiva": payload["fecha_medicion"], "responsable_id": payload["responsable_ref"],
+                            "peso_kg": payload["peso_kg"]}
+        if payload.get("hito"):
+            operation_values["hito"] = payload["hito"]
+        parsed = WeightInput(data=operation_values)
+        parsed.is_valid(raise_exception=True)
+        values = parsed.validated_data
+        result = write_operation(actor, simulation.ranch_id, PermissionCode.MEASUREMENT_CAPTURE, values,
+            "MEASUREMENT_CAPTURE", str(animal_id), request_id,
+            lambda ranch: create_weight(actor, ranch, animal_id, values), section="INVENTORY")
         return uuid.UUID(result["id"])
     return apply_additional_unit(actor, simulation, unit, request_id)
+
+
+def _visible_confirmation(actor, simulation, result):
+    """El actor conserva el resultado de entrega, con referencias de lectura aún autorizadas."""
+    from apps.synchronization.models import Operacion
+
+    rows = result.get('units', [])
+    units = list(simulation.units.filter(pk__in=[row['unit_id'] for row in rows]).values_list(
+        'pk', 'unit_type', 'unit_key', 'status', 'result_resource_id', 'errors'))
+    unit_types = {str(pk): kind for pk, kind, *_ in units}
+    operations = {str(pk): stable_id(simulation.ranch_id, key) for pk, _, key, *_ in units}
+    originally_pending = {row['unit_id'] for row in rows if row['status'] == 'NEEDS_REVIEW' and row.get('resource_id')}
+    settled = {str(pk): (status, resource, errors) for pk, kind, _, status, resource, errors in units
+               if str(pk) in originally_pending and kind == 'BIRTH_UNIT' and resource is not None
+               and status in ('APPLIED', 'SKIPPED_DUPLICATE', 'REJECTED')}
+    receipts = {row.operation_id: row for row in Operacion.objects.filter(
+        author=actor, ranch_id=simulation.ranch_id, operation_id__in=operations.values(),
+    )}
+    visible_types = set()
+    for kind in set(unit_types.values()):
+        if kind not in RESULT_ACCESS:
+            continue
+        permission, section = RESULT_ACCESS[kind]
+        try:
+            require_access(actor, simulation.ranch_id, permission, section=section)
+        except APIException as exc:
+            if exc.status_code not in (403, 404):
+                raise
+        else:
+            visible_types.add(kind)
+    visible_rows, results = [], []
+    status_by_unit = {'APPLIED': 'CONFIRMED', 'SKIPPED_DUPLICATE': 'CONFIRMED', 'NEEDS_REVIEW': 'UNDER_REVIEW'}
+    for row in rows:
+        unit_id = row['unit_id']
+        final = settled.get(unit_id)
+        if final is not None:
+            final_status, resource, errors = final
+            row = {**row, 'status': final_status, 'resource_id': str(resource), 'errors': errors}
+        can_read = unit_types.get(unit_id) in visible_types
+        visible_rows.append({**row, 'resource_id': None} if not can_read and 'resource_id' in row else row)
+        status = status_by_unit.get(row['status'], 'REJECTED')
+        operation = receipts.get(operations.get(unit_id))
+        receipt = None
+        if final is not None and operation is not None and operation.kind == 'BIRTH_REVIEW':
+            from apps.reproduction.births import receipt_for
+            current = receipt_for(operation)
+            if ((row['status'] in ('APPLIED', 'SKIPPED_DUPLICATE') and current['resource_id'] == row['resource_id'])
+                    or (row['status'] == 'REJECTED' and current['status'] == 'REJECTED')):
+                receipt = {key: current[key] for key in ('operation_id', 'status', 'received_at', 'resource_id', 'resource_version')}
+                if not can_read:
+                    receipt.update(resource_id=None, resource_version=None)
+        elif (operation is not None and row.get('resource_id') == str(operation.resource_id)
+                and operation.kind in RESULT_OPERATIONS.get(unit_types.get(unit_id), ())
+                and operation.status in ('CONFIRMED', 'EVIDENCE_PENDING', 'UNDER_REVIEW')):
+            receipt = {'operation_id': str(operation.operation_id), 'status': operation.status,
+                'received_at': instant(operation.received_at),
+                'resource_id': str(operation.resource_id) if can_read and operation.resource_id else None,
+                'resource_version': operation.resource_version if can_read else None}
+        results.append({'unit_id': unit_id, 'status': status, 'receipt': receipt, 'errors': [
+            {key: error.get(key) for key in ('field', 'code', 'message')} for error in row.get('errors', [])
+        ]})
+    counts = Counter(row['status'] for row in results)
+    current_simulation = {'summary_counts': simulation.summary_counts, 'version': simulation.version,
+                          'status': simulation.status} if settled else {}
+    return {**result, **current_simulation,
+        'units': visible_rows, 'results': results, 'total_units': len(results),
+        'valid_units': counts['CONFIRMED'], 'rejected_units': counts['REJECTED'], 'review_units': counts['UNDER_REVIEW']}
 
 
 class ImportConfirmView(APIView):
@@ -332,22 +430,32 @@ class ImportConfirmView(APIView):
         data = parsed.validated_data
         report = []
         with transaction.atomic():
+            fingerprint, replay = operation_replay(request.user, "IMPORT_CONFIRM", data, str(import_id), ranch_id=ranch_id)
             ranch = get_object_or_404(Ranch.objects.select_for_update(), pk=ranch_id)
             require_access(request.user, ranch.pk, PermissionCode.DATA_IMPORT)
-            fingerprint, replay = operation_replay(request.user, "IMPORT_CONFIRM", data, str(import_id))
-            if replay is not None:
-                return Response(replay)
             simulation = get_object_or_404(ImportSimulation.objects.select_for_update(), pk=import_id, ranch=ranch)
+            if replay is not None:
+                return Response(_visible_confirmation(request.user, simulation, replay))
             origin = ImportTemplateOrigin.objects.filter(origin=simulation.source_origin, ranch=ranch).first()
             if origin is None or (origin.expires_at and origin.expires_at <= timezone.now()) or any(
                 simulation.issued_context.get(key) != str(value) for key, value in origin.context.items() if not key.startswith("_")):
                 raise ValidationError({"file": "La procedencia emitida ya no coincide; vuelve a simular la plantilla."})
-            if data["simulation_version"] != simulation.version or data["base_version"] != simulation.version:
-                raise VersionConflict()
             selected_by_id = {unit.pk: unit for unit in simulation.units.filter(pk__in=data["unit_ids"])}
             if len(selected_by_id) != len(data["unit_ids"]):
                 raise NotFound()
             selected = [selected_by_id[unit_id] for unit_id in data["unit_ids"]]
+            staged_ids = set(ImportBirthEvidence.objects.filter(unit_id__in=selected_by_id).values_list("unit_id", flat=True))
+            protected = [unit for unit in selected if unit.pk in staged_ids or (
+                unit.unit_type == "BIRTH_UNIT" and unit.status == "NEEDS_REVIEW"
+                and any(issue.get("code") == IMPORT_EVIDENCE_PENDING_CODE for issue in unit.errors))]
+            if protected and simulation.actor_id != request.user.pk:
+                raise NotFound()
+            if any(unit.status == "VALID" or (unit.status == "NEEDS_REVIEW" and unit.result_resource_id is None)
+                   for unit in protected):
+                require_access(request.user, ranch.pk, PermissionCode.BIRTH_CAPTURE, section="BIRTHS")
+                require_access(request.user, ranch.pk, PermissionCode.BIRTH_ATTACH_EVIDENCE, section="BIRTHS")
+            if data["simulation_version"] != simulation.version or data["base_version"] != simulation.version:
+                raise VersionConflict()
             priority = {"ANIMAL_ROW": 0, "BIRTH_UNIT": 1, "HEALTH_ROW": 2, "FINANCE_ROW": 3, "WEIGHT_ROW": 4}
             selected.sort(key=lambda unit: (priority.get(unit.unit_type, 5), unit.sheet_name, unit.row_numbers))
             for unit in selected:
@@ -372,25 +480,36 @@ class ImportConfirmView(APIView):
                         continue
                     unit.status = "SKIPPED_DUPLICATE"
                     unit.result_resource_id = existing.result_resource_id
-                    unit.save(update_fields=["status", "result_resource_id", "updated_at"])
-                    report.append({"unit_id": str(unit.pk), "status": unit.status, "resource_id": str(unit.result_resource_id) if unit.result_resource_id else None})
+                    if unit.unit_type == "BIRTH_UNIT" and existing.result_resource_id is not None:
+                        from apps.reproduction.reservation_models import BirthReview
+                        review_status = BirthReview.objects.filter(pk=existing.result_resource_id, ranch=ranch).values_list("status", flat=True).first()
+                        if review_status in ("UNDER_REVIEW", "REJECTED"):
+                            unit.status = "NEEDS_REVIEW" if review_status == "UNDER_REVIEW" else "REJECTED"
+                            if unit.status == "REJECTED":
+                                unit.errors = [_problem(unit.sheet_name, unit.row_numbers[0], None, "DOMAIN_REJECTED",
+                                                       "La revisión del parto se cerró sin admitir el alta.")]
+                    unit.save(update_fields=["status", "errors", "result_resource_id", "updated_at"])
+                    report.append({"unit_id": str(unit.pk), "status": unit.status,
+                        "resource_id": str(unit.result_resource_id) if unit.result_resource_id else None, "errors": unit.errors})
                     continue
                 try:
                     with transaction.atomic():
                         require_access(request.user, ranch.pk, PermissionCode.DATA_IMPORT)
-                        resource_id = _apply_unit(request.user, simulation, unit, request.headers.get("X-Request-ID"))
+                        resource_id = _apply_unit(request.user, simulation, unit, request_id_for(request))
                         ImportAppliedIdentity.objects.create(ranch=ranch, origin=simulation.source_origin, unit_key=unit.unit_key, result_resource_id=resource_id, content_fingerprint=payload_fingerprint(unit.payload))
                         if unit.status == "VALID":
                             unit.status = "APPLIED"
-                        unit.applied_operation_id = simulation.operation_id
+                        unit.applied_operation_id = stable_id(simulation.ranch_id, unit.unit_key)
                         unit.result_resource_id = resource_id
                         unit.save(update_fields=["status", "applied_operation_id", "result_resource_id", "updated_at"])
                     report.append({"unit_id": str(unit.pk), "status": unit.status, "resource_id": str(unit.result_resource_id)})
-                except (APIException, IntegrityError) as exc:
+                except (APIException, IntegrityError, ModelValidationError) as exc:
                     if isinstance(exc, NotAuthenticated) or getattr(exc, "status_code", 400) >= 500:
                         raise
                     unit.status = "REJECTED"
-                    safe_error = getattr(getattr(exc, "operation", None), "safe_error", None)
+                    safe_error = getattr(exc, "safe_error", None) or getattr(
+                        getattr(exc, "operation", None), "safe_error", None,
+                    )
                     if isinstance(safe_error, dict):
                         # The failed domain savepoint is rolled back; the safe
                         # rejection remains durable in this import unit/report.
@@ -400,6 +519,7 @@ class ImportConfirmView(APIView):
                         unit.errors = [_problem(unit.sheet_name, unit.row_numbers[0], "", "DOMAIN_REJECTED", "La unidad no cumple las reglas actuales del rancho.")]
                     unit.save(update_fields=["status", "errors", "updated_at"])
                     report.append({"unit_id": str(unit.pk), "status": unit.status, "errors": unit.errors})
+            previous_status = simulation.status
             simulation.version += 1
             units = list(simulation.units.all())
             simulation.summary_counts = _counts(units)
@@ -407,10 +527,10 @@ class ImportConfirmView(APIView):
             simulation.status = "CONFIRMED" if terminal and all(unit.status in ("APPLIED", "SKIPPED_DUPLICATE") for unit in units) else "PARTIALLY_CONFIRMED"
             simulation.save(update_fields=["version", "summary_counts", "status", "updated_at"])
             registrar_auditoria(ambito=ambito_rancho(ranch), recurso=simulation, accion="UPDATE", actor=request.user,
-                antes={"status": "SIMULATED"}, despues={"status": simulation.status, "summary_counts": simulation.summary_counts},
+                antes={"status": previous_status}, despues={"status": simulation.status, "summary_counts": simulation.summary_counts},
                 version_antes=simulation.version - 1, version_despues=simulation.version,
-                request_id=request.headers.get("X-Request-ID"))
+                request_id=request_id_for(request))
             result = {"id": str(simulation.pk), "version": simulation.version,
                 "status": simulation.status, "summary_counts": simulation.summary_counts, "units": report}
             confirm_operation(request.user, ranch, "IMPORT_CONFIRM", data, fingerprint, simulation, result)
-        return Response(result)
+        return Response(_visible_confirmation(request.user, simulation, result))

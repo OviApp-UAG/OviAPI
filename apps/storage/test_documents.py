@@ -1,6 +1,7 @@
 from io import BytesIO
 from django.test import SimpleTestCase
 from pypdf import PdfWriter
+from pypdf.actions import JavaScript
 from .documents import procesar_documento
 from .images import ImagenRechazada
 
@@ -10,7 +11,7 @@ class DocumentInspectionTests(SimpleTestCase):
         writer = PdfWriter()
         writer.add_blank_page(width=100, height=100)
         if script:
-            writer.add_js('app.alert("QA")')
+            writer.add_open_action(JavaScript('app.alert("QA")'))
         stream = BytesIO()
         writer.write(stream)
         return stream.getvalue()

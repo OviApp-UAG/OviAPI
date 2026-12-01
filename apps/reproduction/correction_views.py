@@ -9,8 +9,9 @@ from apps.core.responses import request_id_for
 from apps.ranches.services import operation_replay, confirm_operation, lock_ranch, audit_snapshot
 from apps.ranches.views import options
 from django.db import transaction
-from . import consolidation, duplicates
-from .correction_models import AnimalConsolidationRequest
+from django.utils import timezone
+from . import birth_requests, consolidation, duplicates
+from .correction_models import AnimalConsolidationRequest, BirthCorrectionRequest
 from .reservation_models import BirthReview
 from .serializers import InstitutionalResolveInput
 
@@ -27,8 +28,9 @@ def durable_response(actor, values, result, status=200):
 
 def visible_requests(actor, ranch_id):
     try:
-        duplicates.authorize(actor, ranch_id, section='FILIATION')
-        return AnimalConsolidationRequest.objects.filter(ranch_id=ranch_id)
+        affiliation = duplicates.authorize(actor, ranch_id, section='FILIATION')
+        rows = AnimalConsolidationRequest.objects.filter(ranch_id=ranch_id)
+        return rows.filter(created_at__gte=affiliation.active_from) if affiliation is not None else rows
     except APIException as exc:
         if exc.status_code not in (403, 404):
             raise
@@ -38,15 +40,43 @@ def visible_requests(actor, ranch_id):
 
 class ConsolidationCollectionView(DomainAPIView):
     filters = {'status': options(['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED']),
-        'kind': options(['ANIMAL_CONSOLIDATION'])}
+        'kind': options(['ANIMAL_CONSOLIDATION', 'BIRTH_CORRECTION']),
+        'animal_id': serializers.UUIDField().run_validation}
 
     def get(self, request, ranch_id):
-        rows = visible_requests(request.user, ranch_id)
-        if request.query_params.get('status'):
-            rows = rows.filter(status=request.query_params['status'])
-        return self.list_page([consolidation.data(row) for row in rows.select_related('created_by', 'resolved_by')])
+        from django.db.models import Q
+        selected = request.query_params.get('kind')
+        status = request.query_params.get('status')
+        animal_id = request.query_params.get('animal_id')
+        result, allowed, denied = [], False, None
+        for kind, query, project in [('ANIMAL_CONSOLIDATION', visible_requests, consolidation.data),
+                                     ('BIRTH_CORRECTION', birth_requests.visible, birth_requests.data)]:
+            if selected and selected != kind:
+                continue
+            try:
+                rows = query(request.user, ranch_id)
+            except APIException as exc:
+                if exc.status_code not in (403, 404):
+                    raise
+                denied = exc
+                continue
+            allowed = True
+            if status:
+                rows = rows.filter(status=status)
+            if animal_id:
+                condition = (Q(canonical_id=animal_id) | Q(duplicate_id=animal_id) if kind == 'ANIMAL_CONSOLIDATION'
+                             else Q(birth__mother_id=animal_id) | Q(birth__crias__animal_id=animal_id))
+                rows = rows.filter(condition).distinct()
+            result.extend(project(row) for row in rows.select_related('created_by', 'resolved_by'))
+        if not allowed and denied:
+            raise denied
+        return self.list_page(result)
 
     def post(self, request, ranch_id):
+        if isinstance(request.data, dict) and request.data.get('kind') == 'BIRTH_CORRECTION':
+            values = self.input(birth_requests.RequestInput)
+            return durable_response(request.user, values,
+                birth_requests.create(request.user, ranch_id, values, request_id_for(request)), status=201)
         values = self.input(consolidation.ConsolidationInput)
         return durable_response(request.user, values,
             consolidation.create(request.user, ranch_id, values, request_id_for(request)), status=201)
@@ -54,6 +84,11 @@ class ConsolidationCollectionView(DomainAPIView):
 
 class ConsolidationDetailView(DomainAPIView):
     def get(self, request, ranch_id, correction_id):
+        if BirthCorrectionRequest.objects.filter(pk=correction_id, birth__ranch_id=ranch_id).exists():
+            row = birth_requests.visible(request.user, ranch_id).filter(pk=correction_id).first()
+            if row is None:
+                raise NotFound()
+            return Response(birth_requests.data(row))
         row = visible_requests(request.user, ranch_id).filter(pk=correction_id).first()
         if row is None:
             raise NotFound()
@@ -63,6 +98,9 @@ class ConsolidationDetailView(DomainAPIView):
 class ConsolidationResolveView(DomainAPIView):
     def post(self, request, ranch_id, correction_id):
         values = self.input(consolidation.ConsolidationResolveInput)
+        if BirthCorrectionRequest.objects.filter(pk=correction_id, birth__ranch_id=ranch_id).exists():
+            return durable_response(request.user, values,
+                birth_requests.decide(request.user, ranch_id, correction_id, values, request_id_for(request)))
         return durable_response(request.user, values, consolidation.resolve(request.user, ranch_id, correction_id,
             values, request_id_for(request)))
 
@@ -77,6 +115,9 @@ class ConsolidationCancelView(DomainAPIView):
     def post(self, request, ranch_id, correction_id):
         from apps.core.exceptions import StateConflict, VersionConflict
         values = self.input(CancelInput)
+        if BirthCorrectionRequest.objects.filter(pk=correction_id, birth__ranch_id=ranch_id).exists():
+            return durable_response(request.user, values,
+                birth_requests.decide(request.user, ranch_id, correction_id, values, request_id_for(request), cancel=True))
         fingerprint, replay = operation_replay(request.user, 'ANIMAL_CONSOLIDATION_CANCEL', values, str(correction_id))
         ranch = lock_ranch(ranch_id)
         require_access(request.user, ranch_id, PermissionCode.CORRECTION_REQUEST, section='FILIATION')
@@ -92,6 +133,9 @@ class ConsolidationCancelView(DomainAPIView):
             raise VersionConflict()
         before = consolidation.data(row)
         row.status, row.version, row.updated_by = 'CANCELLED', row.version + 1, request.user
+        row.resolved_by = request.user
+        row.resolved_at = timezone.now()
+        row.decision_reason = values['motivo']
         row.save()
         result = consolidation.data(row)
         operation = confirm_operation(request.user, ranch, 'ANIMAL_CONSOLIDATION_CANCEL', values, fingerprint, row, result)
@@ -100,13 +144,60 @@ class ConsolidationCancelView(DomainAPIView):
         return durable_response(request.user, values, result)
 
 
+class AssociationCorrectionsView(DomainAPIView):
+    filters = {'status': options(['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED']),
+        'kind': options(['ANIMAL_CONSOLIDATION', 'BIRTH_CORRECTION']), 'ranch_id': serializers.UUIDField().run_validation}
+
+    def get(self, request, association_id):
+        from apps.accounts.access_policy import effective_vinculo_permissions
+        from apps.associations.models import Afiliacion
+        from apps.associations.policy import ranchos_asignados, vinculos_vigentes
+        from apps.associations.services import q_viva
+        links = vinculos_vigentes(request.user).filter(scope_type='ASSOCIATION', association_id=association_id,
+            association__status='ACTIVE', profile__in=('ASSOCIATION_ADMIN', 'EVALUATOR_TECH'))
+        if not any(PermissionCode.CORRECTION_RESOLVE in effective_vinculo_permissions(link) for link in links):
+            raise NotFound()
+        affiliations = Afiliacion.objects.filter(association_id=association_id).filter(q_viva(timezone.now()))
+        assigned = ranchos_asignados(request.user, association_id)
+        if assigned is not None:
+            affiliations = affiliations.filter(ranch_id__in=assigned)
+        explicit_ranch = request.query_params.get('ranch_id')
+        if explicit_ranch:
+            affiliations = affiliations.filter(ranch_id=explicit_ranch)
+            if not affiliations.exists():
+                raise NotFound()
+        result = []
+        selected = request.query_params.get('kind')
+        status = request.query_params.get('status')
+        for affiliation in affiliations:
+            try:
+                duplicates.authorize(request.user, affiliation.ranch_id)
+            except APIException as exc:
+                if explicit_ranch or exc.status_code not in (403, 404):
+                    raise
+                continue
+            if selected != 'ANIMAL_CONSOLIDATION':
+                rows = BirthCorrectionRequest.objects.filter(affiliation=affiliation).select_related(
+                    'birth', 'affiliation', 'created_by', 'resolved_by')
+                result.extend(birth_requests.data(row) for row in (rows.filter(status=status) if status else rows))
+            if selected != 'BIRTH_CORRECTION':
+                rows = AnimalConsolidationRequest.objects.filter(ranch_id=affiliation.ranch_id,
+                    created_at__gte=affiliation.active_from).select_related('created_by', 'resolved_by')
+                result.extend(consolidation.data(row) for row in (rows.filter(status=status) if status else rows))
+        return self.list_page(result)
+
+
 class InstitutionalReviewsView(DomainAPIView):
     def get(self, request, ranch_id):
-        duplicates.authorize(request.user, ranch_id)
+        affiliation = duplicates.authorize(request.user, ranch_id)
         rows = BirthReview.objects.filter(ranch_id=ranch_id, status='UNDER_REVIEW',
             reason__in=['INSTITUTIONAL_REVIEW', 'AFFILIATION_ENDED_OWNER_REVIEW'])
+        if affiliation is not None:
+            rows = rows.filter(created_at__gte=affiliation.active_from, reason='INSTITUTIONAL_REVIEW')
+        rows = rows.select_related('created_by')
         return self.list_page([{'id': str(row.pk), 'version': row.version, 'status': row.status,
-            'created_at': row.created_at, 'motivo_revision': row.reason, 'captura': row.payload} for row in rows])
+            'created_at': row.created_at, 'motivo_revision': row.reason,
+            'captura': duplicates.capture_data(row)} for row in rows])
 
 
 class InstitutionalReviewResolveView(DomainAPIView):

@@ -9,7 +9,9 @@ from rest_framework.test import APIClient
 
 from apps.accounts.test_helpers import authenticate_client
 from apps.auditing.models import Auditoria
+from apps.animals.domain_models import AnimalFact
 from apps.animals.models import Animal, EstanciaAnimal
+from apps.core.domain import ranch_today
 from apps.nutrition.models import FormulaComponent, FormulaVersion, IngredientVersion
 from apps.ranches.models import Ranch, Vinculo
 from .models import FinancialEntry, FinancialPayment, FinancialPeriod, FinancialPeriodClosure
@@ -27,7 +29,8 @@ class FinancialAPITests(TestCase):
         cls.other_owner = user_model.objects.create_user(nombre='Otro dueño QA', phone='+12025550103', phone_verified=True)
         cls.ranch = cls.make_ranch(cls.owner, 'Rancho A')
         cls.other_ranch = cls.make_ranch(cls.other_owner, 'Rancho B')
-        cls.link(cls.owner, cls.ranch, ['finance.view', 'finance.capture', 'finance.close', 'nutrition.read'])
+        cls.link(cls.owner, cls.ranch, ['finance.view', 'finance.capture', 'finance.close', 'nutrition.read',
+                                      'movement.confirm'])
         cls.link(cls.worker, cls.ranch, ['health.read', 'health.capture', 'finance.capture'], profile='WORKER')
         cls.link(cls.other_owner, cls.other_ranch, ['finance.view', 'finance.capture'])
 
@@ -63,12 +66,15 @@ class FinancialAPITests(TestCase):
 
     def make_animal(self):
         animal = Animal.objects.create(sex='FEMALE', breed_code='QA', color_code='QA', registered_at=timezone.now(), created_by=self.owner, updated_by=self.owner)
-        EstanciaAnimal.objects.create(animal=animal, ranch=self.ranch, entry_date=date(2026, 4, 1), custodian=self.owner, created_by=self.owner, updated_by=self.owner)
+        EstanciaAnimal.objects.create(animal=animal, ranch=self.ranch, entry_date=date(2026, 4, 1),
+                                      entry_reason='PURCHASE', custodian=self.owner,
+                                      created_by=self.owner, updated_by=self.owner)
         return animal
 
-    def make_movement(self):
-        from apps.animals.movement_models import TransferProposal
-        return str(TransferProposal.objects.create(origin=self.ranch, destination=self.other_ranch, created_by=self.owner, updated_by=self.owner).pk)
+    def make_fact(self, *, kind='EXIT', effective_date=date(2026, 4, 10), **fields):
+        animal = self.make_animal()
+        return AnimalFact.objects.create(animal=animal, stay=animal.estancias.get(), kind=kind,
+                                         effective_date=effective_date, responsible=self.owner, **fields)
 
     def post_entry(self, payload=None, status=201):
         response = self.client.post(self.url, payload or self.payload(), format='json')
@@ -116,7 +122,8 @@ class FinancialAPITests(TestCase):
         self.assertEqual(stored_entry.outstanding_amount_mxn, Decimal('0.00'))
 
     def test_proposal_does_not_count_until_payment(self):
-        entry = self.post_entry(self.payload(is_proposal=True, movement_id=self.make_movement()))
+        sale = self.make_fact(exit_reason='VENTA')
+        entry = self.post_entry(self.payload(is_proposal=True, movement_id=str(sale.pk)))
         self.assertEqual(entry['estado_pago'], 'PENDING')
         self.assertEqual(entry['paid_amount_mxn'], '0.00')
         self.assertEqual(self.client.get(BASE.format(self.ranch.pk) + 'financial-periods/?periodo=2026-04')
@@ -126,6 +133,32 @@ class FinancialAPITests(TestCase):
                          .json()['data'][0]['confirmed_income_mxn'], '100.00')
         self.post_entry(self.payload(is_proposal=True, movement_id=FinancialEntry.objects.get(pk=entry['id']).movement_id),
                         status=400)
+
+    def test_external_sale_proposes_one_pending_income_for_the_whole_lot(self):
+        animals = [self.make_animal(), self.make_animal()]
+        today = ranch_today(self.ranch)
+        url = BASE.format(self.ranch.pk) + 'external-exits/'
+        sale = {'operation_id': str(uuid4()), 'animal_ids': [str(animal.pk) for animal in animals],
+                'versiones_origen': [{'animal_id': str(animal.pk), 'version': animal.version} for animal in animals],
+                'fecha_efectiva': today.isoformat(), 'responsable_id': str(self.owner.public_id),
+                'tipo': 'EXTERNAL_SALE', 'motivo': 'Venta externa del lote QA', 'importe_mxn': 175.50}
+        first = self.client.post(url, sale, format='json')
+        replay = self.client.post(url, sale, format='json')
+        self.assertEqual((first.status_code, replay.status_code), (201, 201), first.content)
+        self.assertEqual(first.json()['data'], replay.json()['data'])
+        self.assertEqual(FinancialEntry.objects.count(), 1)
+        proposal = FinancialEntry.objects.get()
+        movement = AnimalFact.objects.get(pk=first.json()['data']['id'])
+        self.assertEqual((proposal.movement_id, proposal.lote_id), (movement.pk, movement.group_id))
+        self.assertEqual(proposal.importe_mxn, Decimal('175.50'))
+        self.assertEqual(proposal.estado_pago, 'PENDING')
+        self.assertTrue(proposal.is_proposal)
+        self.assertFalse(FinancialPayment.objects.exists())
+        alternate_id = movement.group_id
+        self.post_entry(self.payload(is_proposal=True, movement_id=str(alternate_id), fecha_hecho=today.isoformat()),
+                        status=400)
+        self.post_entry(self.payload(movement_id=str(alternate_id), fecha_hecho=today.isoformat(),
+                                     estado_pago='PAID', fecha_pago=today.isoformat()), status=400)
 
     def test_entry_and_payment_idempotency(self):
         payload = self.payload()
@@ -209,6 +242,23 @@ class FinancialAPITests(TestCase):
         self.assertEqual(assigned, {animal_ids[0]: '33.34', animal_ids[1]: '33.33', animal_ids[2]: '33.33'})
         self.assertEqual(sum((Decimal(value) for value in assigned.values()), Decimal('0')), Decimal('100.00'))
 
+    def test_direct_cost_can_reference_a_lot_without_creating_duplicate_expenses(self):
+        lot_id = uuid4()
+        fact = self.make_fact(kind='WEANING', group_id=lot_id)
+        member = {'lote_id': str(lot_id), 'importe_mxn': 100.00}
+        reparto = {'criterio': 'DIRECT', 'miembros': [member]}
+        payload = self.payload(tipo='EXPENSE', categoria_codigo='FEED', lote_id=str(lot_id), reparto=reparto)
+        entry = self.post_entry(payload)
+        self.assertEqual(entry['lote_id'], str(lot_id))
+        self.assertEqual(entry['reparto']['miembros'], [{**member, 'importe_mxn': '100.00', 'animal_dias': None}])
+        self.assertEqual(self.client.post(self.url, payload, format='json').status_code, 200)
+        self.assertEqual(FinancialEntry.objects.count(), 1)
+
+        unknown = {'criterio': 'DIRECT', 'miembros': [{**member, 'lote_id': str(uuid4())}]}
+        self.post_entry(self.payload(tipo='EXPENSE', categoria_codigo='FEED', reparto=unknown), status=404)
+        two_targets = {'criterio': 'DIRECT', 'miembros': [{**member, 'animal_id': str(fact.animal_id)}]}
+        self.post_entry(self.payload(tipo='EXPENSE', categoria_codigo='FEED', reparto=two_targets), status=400)
+
     def test_cash_report_separates_observed_payments_and_pending_commitments(self):
         self.post_entry(self.payload(importe_mxn=10700.00, estado_pago='PAID', fecha_pago='2026-04-12'))
         for category, amount in [('FEED', 3000.00), ('MEDICINE_HEALTH', 500.00),
@@ -286,7 +336,8 @@ class FinancialAPITests(TestCase):
         self.assertEqual((closed.json()['data']['status'], closed.json()['data']['version']), ('CLOSED', 3))
         self.assertEqual(FinancialPeriodClosure.objects.filter(period_id=period['id']).count(), 1)
         payment = self.client.post(self.url + f"{entry['id']}/payments/",
-                                   {'fecha_pago': '2026-07-20', 'importe_mxn': 10}, format='json')
+                                   {'operation_id': str(uuid4()), 'fecha_pago': '2026-07-20', 'importe_mxn': 10},
+                                   format='json')
         self.assertEqual(payment.status_code, 409)
         self.assertEqual(payment.json()['error']['code'], 'STATE_CONFLICT')
 
@@ -300,6 +351,25 @@ class FinancialAPITests(TestCase):
                                     {'operation_id': str(uuid4()), 'base_version': 2, 'motivo': 'Intento de cierre sin autoridad'}, format='json')
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()['error']['code'], 'PERMISSION_DENIED')
+
+    def test_payment_invalidates_preparation_and_requires_a_new_review(self):
+        entry = self.post_entry(self.payload())
+        period_url = self.period_url() + f"{entry['period_id']}/"
+        prepared = self.client.post(period_url + 'prepare/', {
+            'operation_id': str(uuid4()), 'base_version': 1, 'motivo': 'Preparación previa al cambio de partidas',
+        }, format='json')
+        self.assertEqual(prepared.status_code, 200, prepared.content)
+
+        self.post_payment(entry, amount=25)
+        period = FinancialPeriod.objects.get(pk=entry['period_id'])
+        self.assertEqual((period.status, period.version, period.prepared_by_id), ('OPEN', 3, None))
+
+        self.reauthenticate_recently()
+        outdated = self.client.post(period_url + 'close/', {
+            'operation_id': str(uuid4()), 'base_version': 2, 'motivo': 'Cierre con la versión de preparación anterior',
+        }, format='json')
+        self.assertEqual(outdated.status_code, 409)
+        self.assertEqual(outdated.json()['error']['code'], 'VERSION_CONFLICT')
 
     def test_owner_close_requires_recent_reauthentication(self):
         period = self.client.post(self.period_url(), {'operation_id': str(uuid4()), 'periodo': '2026-11'}, format='json').json()['data']
@@ -331,8 +401,10 @@ class FinancialAPITests(TestCase):
         self.assertTrue(Auditoria.objects.filter(resource_id=period['id'], action='REOPEN', after_version=4).exists())
 
     def test_adjustment_preserves_original_payments_closure_and_rounds_half_up(self):
+        fact = self.make_fact(kind='DEATH', effective_date=date(2026, 10, 10))
         original = self.post_entry(self.payload(fecha_hecho='2026-10-10', importe_mxn=10.00,
-                                               estado_pago='PAID', fecha_pago='2026-10-12'))
+                                               estado_pago='PAID', fecha_pago='2026-10-12',
+                                               productive_fact_id=str(fact.pk)))
         period = FinancialPeriod.objects.get(pk=original['period_id'])
         self.client.post(self.period_url() + f"{period.pk}/prepare/",
                          {'operation_id': str(uuid4()), 'base_version': 1, 'motivo': 'Preparación para ajuste compensatorio'}, format='json')
@@ -342,7 +414,15 @@ class FinancialAPITests(TestCase):
         original_before = FinancialEntry.objects.get(pk=original['id'])
         payment_before = list(FinancialPayment.objects.filter(entry_id=original['id']).values_list('id', 'importe_mxn'))
         closure_before = FinancialPeriodClosure.objects.get(period=period)
-        productive_fact_id = str(uuid4())
+        fact.annulled = True
+        fact.save(update_fields=('annulled',))
+        productive_fact_id = str(fact.pk)
+        unrelated = self.make_fact(kind='DEATH', effective_date=date(2026, 10, 10), annulled=True)
+        bad = self.client.post(self.url + f"{original['id']}/adjustments/", {
+            'operation_id': str(uuid4()), 'base_version': 1, 'motivo': 'Compensación por anulación productiva',
+            'productive_fact_annulled': True, 'productive_fact_id': str(unrelated.pk),
+        }, format='json')
+        self.assertEqual(bad.status_code, 400, bad.content)
         response = self.client.post(self.url + f"{original['id']}/adjustments/", {
             'operation_id': str(uuid4()), 'base_version': 1, 'motivo': 'Compensación por anulación productiva', 'importe_mxn': 1.005,
             'productive_fact_annulled': True, 'productive_fact_id': productive_fact_id,

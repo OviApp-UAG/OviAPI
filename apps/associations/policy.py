@@ -15,10 +15,8 @@ deniega por omisión. Este módulo solo agrega las reglas propias de la afiliaci
 - **Rutas de la asociación** (``S/``). ``affiliation.resolve`` para ver y resolver trámites,
   ``affiliation.read_shared`` para el expediente compartido vivo y
   ``affiliation.read_frozen_archive`` para el expediente congelado, siempre con el vínculo de
-  esa asociación. Los perfiles que exigen acreditación profesional (técnico evaluador y
-  veterinario institucional) reciben 403: esta política no entrega a ``evaluate_access`` un
-  lector de acreditaciones (el de API-009 las verifica por rancho) y faltan las asignaciones de
-  API-014.
+  esa asociación. Los técnicos y veterinarios requieren acreditación y un ámbito delegado.
+  El veterinario exige además un vínculo individual del rancho.
 - **Independencia del revisor** (REGLAS 2.3 y 3.4): quien pidió el trámite no lo resuelve
   (``self_resolution`` de API-009) y tampoco un dueño vigente del rancho.
 
@@ -31,6 +29,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.accounts.access_policy import PermissionCode, ProfileCode, evaluate_access
+from apps.accounts.credentials import DatabaseAccreditationReader, ProfessionalAccreditation
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
 from apps.ranches.models import Ranch, Vinculo
 
@@ -69,7 +68,7 @@ def _ahora(ahora):
     return timezone.now() if ahora is None else ahora
 
 
-def _exigir_sesion(usuario):
+def exigir_cuenta_activa(usuario):
     """Cuenta real y activa antes de mirar ningún recurso, en el mismo orden que API-009.
 
     ``evaluate_access`` espera una cuenta (no un anónimo) y responde 401 a una cuenta inactiva
@@ -83,7 +82,7 @@ def _exigir_sesion(usuario):
 
 
 def _evaluar(usuario, ambito, permiso, ahora, **contexto):
-    return evaluate_access(usuario, ambito, permiso, now=ahora, accreditation_reader=LectorInstitucional(), **contexto)
+    return evaluate_access(usuario, ambito, permiso, now=ahora, accreditation_reader=LectorInstitucional(ahora), **contexto)
 
 
 def _exigir(usuario, ambito, permiso, ahora, **contexto):
@@ -143,7 +142,7 @@ def _exigir_vinculo_en_el_rancho(usuario, rancho_id, ahora):
 
 def _autorizar_dueno(usuario, rancho_id, permiso, ahora):
     ahora = _ahora(ahora)
-    _exigir_sesion(usuario)
+    exigir_cuenta_activa(usuario)
     _exigir_vinculo_en_el_rancho(usuario, rancho_id, ahora)
     _exigir(usuario, _ambito_rancho(rancho_id), permiso, ahora)
     if not es_dueno(usuario, rancho_id, ahora):
@@ -186,7 +185,7 @@ def autorizar_historial_rancho(usuario, rancho_id, ahora=None):
     - Nadie más: 404.
     """
     ahora = _ahora(ahora)
-    _exigir_sesion(usuario)
+    exigir_cuenta_activa(usuario)
     vinculado_al_rancho = vinculos_vigentes(usuario, ahora).filter(scope_type='RANCH', ranch_id=rancho_id).exists()
     if vinculado_al_rancho and es_dueno(usuario, rancho_id, ahora):
         decision = _evaluar(usuario, _ambito_rancho(rancho_id), PERMISO_HISTORIAL, ahora)
@@ -200,9 +199,7 @@ def autorizar_historial_rancho(usuario, rancho_id, ahora=None):
             ranch_id=rancho_id, association_id__in=revisadas, status__in=ESTADOS_EN_CURSO,
         ).filter(Q(withdrawal_due_at__isnull=True) | Q(withdrawal_due_at__gt=ahora))
         asociaciones = sorted(set(en_curso.values_list('association_id', flat=True)))
-        asociaciones = [value for value in asociaciones
-                        if ranchos_asignados(usuario, value, ahora) is None
-                        or rancho_id in ranchos_asignados(usuario, value, ahora)]
+        asociaciones = [value for value in asociaciones if en_ambito_delegado(usuario, value, rancho_id, ahora)]
         if asociaciones:
             return _rancho(rancho_id), asociaciones
     if vinculado_al_rancho:
@@ -213,9 +210,10 @@ def autorizar_historial_rancho(usuario, rancho_id, ahora=None):
 def _autorizar_en_la_asociacion(usuario, asociacion_id, permiso, ahora):
     """Asociación sin vínculo vigente del usuario: 404. Vínculo sin el permiso: 403."""
     ahora = _ahora(ahora)
-    _exigir_sesion(usuario)
+    exigir_cuenta_activa(usuario)
     _exigir(usuario, _ambito_asociacion(asociacion_id), permiso, ahora)
-    asociacion = Association.objects.filter(pk=asociacion_id).first()
+    estatus = ('ACTIVE', 'SUSPENDED') if permiso is PERMISO_REVISION else ('ACTIVE',)
+    asociacion = Association.objects.filter(pk=asociacion_id, status__in=estatus).first()
     if asociacion is None:
         raise NoEncontrado()
     return asociacion
@@ -248,39 +246,44 @@ def autorizar_resolver(usuario, solicitud, ahora=None):
         usuario, _ambito_asociacion(solicitud.association_id), PERMISO_REVISION, ahora,
         requester_id=solicitud.requested_by_id,
     )
-    assigned = ranchos_asignados(usuario, solicitud.association_id, ahora)
-    if assigned is not None and solicitud.ranch_id not in assigned:
+    if not en_ambito_delegado(usuario, solicitud.association_id, solicitud.ranch_id, ahora, permitir_suspendida=True):
         raise NoEncontrado()
     if es_dueno(usuario, solicitud.ranch_id, ahora):
         raise PermisoDenegado()
 
 
-def ranchos_asignados(usuario, asociacion_id, ahora=None):
+def ranchos_asignados(usuario, asociacion_id, ahora=None, *, permitir_suspendida=False):
     """None corresponde al administrador; profesionales reciben solo ámbitos acreditados."""
-    from apps.accounts.credentials import DatabaseAccreditationReader
-    links = vinculos_vigentes(usuario, ahora).filter(scope_type='ASSOCIATION', association_id=asociacion_id)
-    if links.filter(profile=ProfileCode.ASSOCIATION_ADMIN.value).exists():
+    ahora = _ahora(ahora)
+    activos = vinculos_vigentes(usuario, ahora)
+    estatus = ('ACTIVE', 'SUSPENDED') if permitir_suspendida else ('ACTIVE',)
+    link = activos.filter(scope_type='ASSOCIATION', association_id=asociacion_id, association__status__in=estatus).first()
+    if link is None:
+        return set()
+    if link.profile == ProfileCode.ASSOCIATION_ADMIN.value:
         return None
-    allowed = set()
-    for link in links:
-        assignments = getattr(link, 'delegated_ranches', None)
-        if assignments is None:
-            continue
-        for ranch_id in assignments.values_list('pk', flat=True):
-            if not DatabaseAccreditationReader().is_verified(usuario, Scope(ScopeKind.RANCH, ranch_id)):
-                continue
-            if link.profile == ProfileCode.ASSOCIATION_VET.value and not vinculos_vigentes(usuario, ahora).filter(
-                    ranch_id=ranch_id, scope_type='RANCH', profile=ProfileCode.ASSOCIATION_VET.value).exists():
-                continue
-            allowed.add(ranch_id)
-    return allowed
+    asignados = link.delegated_ranches.values_list('pk', flat=True)
+    acreditados = ProfessionalAccreditation.objects.filter(
+        user=usuario, ranch_id__in=asignados, active=True, valid_from__lte=ahora,
+    ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=ahora))
+    if link.profile == ProfileCode.ASSOCIATION_VET.value:
+        directos = activos.filter(scope_type='RANCH', profile=ProfileCode.ASSOCIATION_VET.value)
+        acreditados = acreditados.filter(ranch_id__in=directos.values_list('ranch_id', flat=True))
+    return set(acreditados.values_list('ranch_id', flat=True))
+
+
+def en_ambito_delegado(usuario, asociacion_id, rancho_id, ahora=None, *, permitir_suspendida=False):
+    asignados = ranchos_asignados(usuario, asociacion_id, ahora, permitir_suspendida=permitir_suspendida)
+    return asignados is None or rancho_id in asignados
 
 
 class LectorInstitucional:
+    def __init__(self, ahora):
+        self.ahora = ahora
+
     def is_verified(self, actor, scope):
-        from apps.accounts.credentials import DatabaseAccreditationReader
         if scope.kind is ScopeKind.RANCH:
             return DatabaseAccreditationReader().is_verified(actor, scope)
         if scope.kind is ScopeKind.ASSOCIATION:
-            return bool(ranchos_asignados(actor, scope.id))
+            return bool(ranchos_asignados(actor, scope.id, self.ahora))
         return False

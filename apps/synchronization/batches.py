@@ -1,5 +1,5 @@
 """Partial transport batches; business units and acknowledgements stay atomic."""
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.db import transaction
 from rest_framework import serializers
@@ -14,8 +14,9 @@ from apps.accounts.credentials import DatabaseAccreditationReader
 from apps.accounts.serializers import StrictSerializer
 from apps.core.domain import UUID4Field
 from .inputs import OperationsInput
-from .idempotency import business_evidence_pending, receipt_status
+from .idempotency import receipt_status
 from .models import Operacion
+from .queue_links import DependencyPending
 
 
 class OperationsBatchInput(StrictSerializer):
@@ -35,7 +36,11 @@ class OperationsBatchView(APIView):
         incoming.is_valid(raise_exception=True)
         results = []
         for raw in incoming.validated_data['operations']:
-            operation_id = raw.get('operation_id')
+            try:
+                candidate = UUID(raw['operation_id'])
+                operation_id = str(candidate) if candidate.version == 4 else None
+            except (AttributeError, KeyError, TypeError, ValueError):
+                operation_id = None
             try:
                 item = OperationsInput(data=raw)
                 item.is_valid(raise_exception=True)
@@ -46,6 +51,9 @@ class OperationsBatchView(APIView):
                 receipt = dict((response.data.get('meta') or {}).get('receipt') or response.data.get('data') or {})
                 receipt['http_status'] = response.status_code
                 results.append(receipt)
+            except DependencyPending:
+                results.append({'operation_id': operation_id, 'status': 'WAITING',
+                                'http_status': 409, 'error': {'code': 'STATE_CONFLICT'}})
             except APIException as exc:
                 if exc.status_code >= 500 or exc.status_code == 401:
                     raise
@@ -55,10 +63,10 @@ class OperationsBatchView(APIView):
                     code = 'IDEMPOTENCY_CONFLICT'
                 # Do not include payloads, arbitrary exception messages, or
                 # field values in transport-level rejected-item receipts.
-                results.append({'operation_id': str(operation_id) if operation_id else None,
+                results.append({'operation_id': operation_id,
                     'status': 'CONFLICT' if exc.status_code == 409 else 'REJECTED',
                     'http_status': exc.status_code, 'error': {'code': code}})
-        counts = {name: 0 for name in ('confirmed', 'under_review', 'evidence_pending', 'conflict', 'rejected')}
+        counts = {name: 0 for name in ('confirmed', 'under_review', 'evidence_pending', 'conflict', 'rejected', 'waiting')}
         for result in results:
             key = str(result.get('status', '')).lower()
             if key in counts:
@@ -67,7 +75,7 @@ class OperationsBatchView(APIView):
         return Response({'success': True, 'data': {
             'batch_id': str(incoming.validated_data.get('batch_id') or uuid4()),
             'status': 'COMPLETE' if complete else 'PARTIAL', 'is_complete': complete,
-            'total': len(results), **counts, 'results': results}})
+            'total': len(results), **counts, 'results': results}, 'meta': {}})
 
 
 class PendingSummaryView(APIView):
@@ -76,15 +84,17 @@ class PendingSummaryView(APIView):
 
     def get(self, request):
         from .conflicts import READ_PERMISSION
+        from .restricted import delivery_is_restricted
         # Confirmed business units can still lack evidence. Recompute from the
         # authoritative resources so an uploaded photo never creates a new fact
         # and a GET never has to mutate the operation to refresh its status.
         candidates = Operacion.objects.filter(author=request.user, ranch__isnull=False,
-            status__in=('RECEIVED', 'UNDER_REVIEW', 'EVIDENCE_PENDING', 'CONFLICT', 'CONFIRMED'))
+            status__in=('RECEIVED', 'UNDER_REVIEW', 'EVIDENCE_PENDING', 'CONFLICT', 'CONFIRMED')).select_related(
+                'offline_authorization')
         grouped = {}
         for operation in candidates.iterator():
             effective_status = receipt_status(operation)
-            if effective_status == 'CONFIRMED':
+            if effective_status == 'CONFIRMED' or delivery_is_restricted(operation):
                 continue
             permission, section = READ_PERMISSION.get(operation.kind, (None, None))
             if permission is None or not evaluate_access(request.user,
@@ -97,4 +107,4 @@ class PendingSummaryView(APIView):
             row['count'] += 1
             if effective_status.lower() in row:
                 row[effective_status.lower()] += 1
-        return Response({'success': True, 'data': [grouped[key] for key in sorted(grouped)]})
+        return Response({'success': True, 'data': [grouped[key] for key in sorted(grouped)], 'meta': {}})

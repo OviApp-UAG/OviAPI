@@ -227,7 +227,7 @@ def _raise_integrity_error(exc):
     raise PersistenceError("No fue posible confirmar la operación.") from exc
 
 def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None, reservation_id=None,
-                        fingerprint=None):
+                        fingerprint=None, pending_operation=None, authority=None):
     """Confirma parto, crías, estancias, folios y mediciones como una sola unidad.
 
     ``fingerprint`` es la huella del contenido que envió el cliente, cuando quien llama ya la
@@ -267,12 +267,17 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             },
         )
         existing = Operacion.objects.select_for_update().get(pk=operation.pk)
+        resuming = pending_operation is not None and pending_operation.pk == existing.pk
+        if pending_operation is not None and (not resuming or existing.status != 'UNDER_REVIEW'
+                or existing.kind != 'BIRTH_CREATE' or existing.ranch_id != ranch.pk
+                or existing.resource_id != mother.pk or existing.offline_authorization_id is None):
+            raise StateConflictError('La captura no está pendiente de adjudicación.')
         if not created:
             if existing.author_id != author.pk:
                 raise IdempotencyConflictError("La operación pertenece a otra cuenta.")
-            if existing.normalized_fingerprint != fingerprint:
+            if not resuming and existing.normalized_fingerprint != fingerprint:
                 raise IdempotencyConflictError("La operación fue reutilizada con contenido diferente.", [{"field": None, "code": "ALREADY_EXISTS", "message": "La operación conserva su primer resultado."}])
-            if existing.resource_id is not None:
+            if existing.resource_id is not None and not resuming:
                 return existing.resource_id, existing.resource_version, existing
 
         from apps.accounts.services import _advisory_lock
@@ -304,7 +309,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
         # La segunda comprobación ocurre después de esperar el lock de la madre.
         existing.refresh_from_db()
-        if existing.resource_id is not None:
+        if existing.resource_id is not None and not resuming:
             return existing.resource_id, existing.resource_version, existing
 
         if reservation_id is not None:
@@ -439,7 +444,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                 )
                 if child.get('father'):
                     from apps.animals.parentage import store_parentage
-                    store_parentage(author, ranch, animal, 'FATHER', child['father'], initial=True)
+                    store_parentage(author, ranch, animal, 'FATHER', child['father'], initial=True, authority=authority)
 
                 if child.get("birth_condition") == "LIVE" and child.get("birth_weight") is None:
                     weight_missing = next(

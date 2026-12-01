@@ -8,7 +8,7 @@ API compartida para cuentas/permisos, ranchos y asociaciones, animales, reproduc
 
 La rama local `integration/api-17-prs-20261201` reúne los PR84 a100 con sus correcciones. El [informe por PR](docs/REVISION_17_PRS.md) detalla los cambios, la conciliación de migraciones, los contratos ajustados y el comando de validación. Las escrituras financieras y las confirmaciones de importación usan `operation_id`; las ediciones y cierres requieren `base_version`.
 
-La integración fue comprobada estáticamente y carga con Django. **Su suite no se ejecutó**: corresponde a la ejecución indicada en el informe. Los resultados históricos de otras ramas no acreditan este conjunto.
+El informe de integración registra la revisión de requisitos, los resultados de la suite para esta rama y las funcionalidades que siguen pendientes.
 
 ## Arranque con Docker Desktop
 
@@ -861,7 +861,7 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
 
 ## API-020: evidencias privadas y archivos pendientes
 
-Implementa la carga, la consulta y el acceso temporal a las fotos de evidencia
+Implementa la carga, la consulta y el acceso temporal a archivos de evidencia
 ([OviAPI #25](https://github.com/OviApp-UAG/OviAPI/issues/25); RF-05, RF-06, RF-07, RNF-02,
 RNF-07; ADR-006 v1.0, DOC-002 §1.6.12, DOC-003 §1.7.6, REGLAS 3.5 y 6.2; A-12). Usa los
 permisos por vínculo de API-009 y las fichas y partos de API-015 que ya están en `testing`.
@@ -881,6 +881,13 @@ valores repetidos que no estén enumerados.
 | `POST files/` | El de adjuntar del propósito, sobre el rancho del registro | `multipart/form-data`: `file_id`, `operation_id`, `resource_id`, `purpose`, `sha256`, `file` | 201 con el Archivo `AVAILABLE` |
 | `GET files/{file_id}/` | El de consulta del registro asociado, hoy | Sin filtros | 200 Archivo |
 | `POST files/{file_id}/download/` | El de consulta del registro asociado, hoy | `{}` | 200 `url`, `expires_at`, `file_id`, `version`; `Cache-Control: no-store` |
+
+Para sustituir evidencia directa, `POST files/` recibe un `file_id` nuevo y los tres campos
+multipart `replaces_file_id`, `base_version` (versión del vínculo vigente) y `motivo`
+(10 a 1,000 caracteres). Se necesita permiso de edición directa además del permiso de carga.
+El archivo anterior y su vínculo histórico se conservan. El vínculo anterior se cierra cuando
+los bytes del archivo nuevo y su asociación se han confirmado. Los partos protegidos por
+afiliación requieren corrección institucional.
 
 Archivo es el tipo de DOC-002 §1.6.2.F: `id`, `status` (`UPLOADING`, `AVAILABLE`, `REJECTED`),
 `content_type`, `size_bytes`, `sha256` (huella del objeto almacenado, `null` mientras no hay
@@ -908,16 +915,16 @@ es de otro rancho: ADR-006 pide ese código para «otra huella con el mismo iden
 
 ### Qué se valida
 
-1. **Tamaño.** 5 MB = 5,000,000 bytes, inclusivo, sobre los bytes recibidos del archivo.
-   Una petición mayor que eso más 64 KiB de margen del multipart se rechaza por su
-   `Content-Length` sin leer el cuerpo. `413 PAYLOAD_TOO_LARGE`.
+1. **Tamaño.** Hasta 5,000,000 bytes por imagen y 10,000,000 por PDF, inclusivos.
+   Una petición mayor que el máximo de 10 MB más 64 KiB de margen del multipart se
+   rechaza por su `Content-Length` antes de leer el cuerpo. `413 PAYLOAD_TOO_LARGE`.
 2. **Huella.** El servidor calcula SHA-256 sobre los bytes recibidos y la compara con
    `sha256`. `400 VALIDATION_ERROR` en `sha256`.
-3. **Tipo real.** La firma de los bytes debe ser de JPEG, PNG o WebP. El nombre y el
-   `Content-Type` de la parte no se usan. `415 UNSUPPORTED_MEDIA_TYPE` para GIF, PDF, SVG,
-   HTML, ejecutables o texto, aunque se llamen `foto.jpg`.
+3. **Tipo real.** Se admiten JPEG, PNG, WebP y PDF pasivo. El servidor identifica el
+   formato por su contenido. Los formatos ajenos reciben `415 UNSUPPORTED_MEDIA_TYPE`.
 4. **Lectura.** Pillow debe decodificar la imagen completa, solo con los decodificadores de
-   esos tres formatos. `400 VALIDATION_ERROR` en `file` (`INVALID_FORMAT`).
+   esos tres formatos. Un PDF debe poder leerse y carecer de acciones, contenido activo
+   o adjuntos. Un archivo ilegible recibe `400 VALIDATION_ERROR` en `file` (`INVALID_FORMAT`).
 5. **Dimensiones.** El límite de píxeles de Pillow contra imágenes descomprimidas excesivas
    (`Image.MAX_IMAGE_PIXELS`) no se desactiva y se aplica de forma explícita, también en el
    tramo en que Pillow solo advierte. `400 VALIDATION_ERROR` en `file` (`OUT_OF_RANGE`).
@@ -1058,14 +1065,12 @@ comprueba contra el modelo de servicio de botocore (parámetros de `put_object` 
 - **No se probó contra un bucket real.** No hay bucket ni credenciales en este entorno. La
   escritura condicional, la huella que devuelve `head_object` y la descarga con el enlace
   quedan por comprobar en AWS (o en un servicio compatible) antes de aceptar información real.
-- **Sin PDF.** ADR-006 admite PDF de hasta 10 MB para documentos; el issue pide imágenes y
-  solo se aceptan JPEG, PNG y WebP.
 - **Propósitos.** Solo `BIRTH`, `PURCHASE` y `ANIMAL`. Corrección, filiación, evaluación
   clínica y foto comercial no tienen todavía destino tipado: sus altas siguen aceptando
   `evidence_ids` de archivos disponibles, pero no hay cómo subir un archivo con ese propósito.
-- **«Acuse propio».** `POST files/` exige `resource_id`. La alternativa de referir un acuse
-  (una captura en revisión, sin registro todavía) y el canal restringido de ADR-005 dependen
-  de `sync/operations/`, que no existe.
+- **«Acuse propio».** `resource_id` admite también el `operation_id` del alta propia de parto
+  o compra aplicada. El archivo se vincula al registro de ese acuse con los permisos actuales.
+  Las capturas sin registro aplicado y las entregas históricas requieren su flujo específico.
 - **Evidencia tras un traslado.** El archivo pertenece al rancho donde se cargó. Si el
   animal se traslada, el rancho de origen conserva la consulta mientras exista su estancia y
   el rancho destino **no** ve la evidencia cargada en el origen. Decidir si la evidencia de
@@ -1075,14 +1080,9 @@ comprueba contra el modelo de servicio de botocore (parámetros de `put_object` 
   `EvidenceLink`; además permiten reutilizar un archivo disponible del mismo rancho y
   propósito en otro registro. Llevar esas relaciones al vínculo tipado es trabajo de cada
   módulo. La consulta y el enlace solo consideran los vínculos tipados.
-- **Sustitución.** El modelo tiene `replaces_link` y `unlinked_at`, pero el contrato no
-  define la entrada para sustituir una evidencia y no se publicó esa operación: hoy un
-  archivo nuevo se agrega, no reemplaza. `version` del Archivo es la del registro (1).
-- **Limpieza de huérfanos.** El proceso que elimina objetos sin vínculo ni carga activa tras
-  24 horas no se implementó. Las cargas `UPLOADING` abandonadas y sus objetos permanecen.
-- **Acuse.** La operación `FILE_UPLOAD` queda en el registro central, pero las respuestas no
-  llevan `meta.receipt` (ninguna ruta de `testing` lo emite) y el acuse del parto no pasa de
-  `EVIDENCE_PENDING` a `CONFIRMED`: `Operacion` no tiene ese estado.
+- **Limpieza de huérfanos.** `manage.py purge_evidence_orphans` revisa cargas sin vínculo ni
+  actividad durante más de 24 horas. Su programación y sus permisos en S3 requieren
+  validación operativa.
 - **Ficha.** `GET animals/{id}/` muestra `estado_registro`, pero no `evidence_ids` ni
   `faltantes`; exponerlos corresponde a la proyección de animales. Tampoco se implementaron
   la lista de pendientes, el recordatorio del día siguiente ni la escalación a 7 días (REGLAS 3.5).

@@ -196,13 +196,17 @@ def datos_rancho_compartido(afiliacion, ahora):
     }
 
 
-def datos_archivo(archivo, ahora):
+def datos_archivo(archivo, ahora, *, actor):
+    from apps.auditing.history import archive_permissions, project_archive
+    secciones, contenido = project_archive(archivo, archive_permissions(actor, archivo.association_id, ahora))
+    afiliacion = datos_afiliacion(archivo.afiliacion, ahora)
+    afiliacion['shared_sections'] = secciones
     return {
         'id': str(archivo.pk), 'version': archivo.version, 'created_at': A.instante(archivo.created_at),
-        'affiliation': datos_afiliacion(archivo.afiliacion, ahora),
+        'affiliation': afiliacion,
         'snapshot_at': A.instante(archivo.snapshot_at),
-        'shared_sections': list(archivo.sections),
-        'content': archivo.content,
+        'shared_sections': secciones,
+        'content': contenido,
     }
 
 

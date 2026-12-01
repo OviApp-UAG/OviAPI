@@ -61,6 +61,10 @@ def _expired_queryset(policy, now):
         for relation in model._meta.related_objects:
             if relation.many_to_many or relation.one_to_many or relation.one_to_one:
                 rows = rows.filter(**{f"{relation.name}__isnull": True})
+    if policy.model_label == 'core.TemporaryArtifact':
+        # Orphans cannot survive longer than seven days, even with a longer nominal expiry.
+        from django.db.models import Q
+        rows = model.objects.filter(Q(expires_at__lte=now) | Q(created_at__lte=now - timedelta(days=7)))
     return model, rows.distinct()
 
 
@@ -95,22 +99,32 @@ def apply_retention(*, now=None):
 
 
 @transaction.atomic
-def reapply_suppressions(*, backup_cutoff=None):
+def reapply_suppressions(*, backup_cutoff=None, dispositions=None):
     """Repeat tombstoned deletions after restoring an older backup, idempotently."""
     tombstones = RetentionSuppression.objects.all().order_by("suppressed_at", "id")
     if backup_cutoff is not None:
         tombstones = tombstones.filter(suppressed_at__gt=backup_cutoff)
+    if dispositions is None:
+        dispositions = tombstones.values('model_label', 'object_id', 'category', 'policy_key').iterator()
+    policies = {p.key: p for p in RETENTION_POLICIES if not p.never_delete}
     counts = {category: 0 for category in (SECURITY, EVIDENCE, TEMPORARY)}
-    for tombstone in tombstones.iterator():
-        if tombstone.category == BUSINESS:
-            continue
-        try:
-            model = apps.get_model(tombstone.model_label)
-        except (LookupError, ValueError):
-            continue
-        if tombstone.model_label == 'core.TemporaryArtifact':
-            for key in model.objects.filter(pk=tombstone.object_id).values_list('object_key', flat=True):
-                default_storage.delete(key)
-        deleted, _ = model.objects.filter(pk=tombstone.object_id).delete()
-        counts[tombstone.category] += deleted
+    for item in dispositions:
+        policy = policies.get(item['policy_key'])
+        if policy is None or (item['model_label'], item['category']) != (policy.model_label, policy.category):
+            raise ValueError('La disposición no corresponde a una política autorizada.')
+        model = apps.get_model(policy.model_label)
+        record = model.objects.select_for_update().filter(pk=item['object_id']).first()
+        if record is not None:
+            if policy.category == EVIDENCE:
+                _, eligible = _expired_queryset(policy, timezone.now())
+                if not eligible.filter(pk=record.pk).exists():
+                    raise ValueError('La evidencia restaurada requiere reconciliación de estado o vínculos.')
+            if policy.model_label == 'core.TemporaryArtifact':
+                default_storage.delete(record.object_key)
+            deleted, _ = record.delete()
+            counts[policy.category] += deleted
+        if 'suppressed_at' in item:
+            RetentionSuppression.objects.get_or_create(
+                model_label=policy.model_label, object_id=item['object_id'], category=policy.category,
+                defaults={'policy_key': policy.key, 'suppressed_at': item['suppressed_at']})
     return counts

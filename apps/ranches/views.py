@@ -163,10 +163,11 @@ class OwnInvitationsView(InvitationListView):
         from apps.associations.members import invitation_data as institutional_data
         from apps.core.pagination import StrictPageNumberPagination
         own = list(ranches.inbox(request.user))
-        institutional = InstitutionalInvitation.objects.none()
-        if request.user.phone_verified and request.user.phone:
-            institutional = InstitutionalInvitation.objects.filter(phone=request.user.phone)
         now = timezone.now()
+        recipient = Q(status='ACCEPTED', accepted_link__user=request.user) | Q(status='REJECTED', updated_by=request.user)
+        if request.user.phone_verified and request.user.phone:
+            recipient |= Q(status='PENDING', expires_at__gt=now, phone=request.user.phone)
+        institutional = InstitutionalInvitation.objects.filter(recipient)
         records = [(row.created_at, row.pk, ranches.invitation_data(row, now, request.user)) for row in own]
         records.extend((row.created_at, row.pk, institutional_data(row)) for row in institutional)
         status = request.query_params.get('status')

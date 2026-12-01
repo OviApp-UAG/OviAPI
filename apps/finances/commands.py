@@ -4,7 +4,7 @@ from inspect import signature
 
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 from apps.accounts.access_policy import PermissionCode
 from apps.core.domain import require_access
 from apps.core.responses import request_id_for
@@ -12,7 +12,7 @@ from apps.ranches.services import confirm_operation, lock_ranch, metadata, opera
 
 
 def durable_financial_command(kind, resource_kind="entry", permission=PermissionCode.FINANCE_CAPTURE,
-                              versioned=False, sensitive=False, correction=False):
+                              versioned=False, sensitive=False, correction=False, view_required=False):
     def decorate(function):
         parameters = signature(function)
         @wraps(function)
@@ -22,19 +22,23 @@ def durable_financial_command(kind, resource_kind="entry", permission=Permission
             if not values.get("operation_id"):
                 raise ValidationError({"operation_id": "Este campo es obligatorio."})
             with transaction.atomic():
-                require_access(actor, ranch_id, permission)
+                require_access(actor, ranch_id, permission, section="FINANCE")
+                if view_required:
+                    require_access(actor, ranch_id, PermissionCode.FINANCE_VIEW, section="FINANCE")
                 target = str(ranch_id) if kind == "FINANCIAL_ENTRY_CREATE" else (
                     str(ranch_id), str(bound.arguments.get("entry_id")), str(bound.arguments.get("period_id")),
                 )
-                fingerprint, previous = operation_replay(actor, kind, values, target)
+                fingerprint, previous = operation_replay(actor, kind, values, target, ranch_id=ranch_id)
                 ranch = lock_ranch(ranch_id)
-                require_access(actor, ranch_id, permission)
+                require_access(actor, ranch_id, permission, section="FINANCE")
+                if view_required:
+                    require_access(actor, ranch_id, PermissionCode.FINANCE_VIEW, section="FINANCE")
                 if sensitive:
                     require_owner_session(actor, ranch_id, bound.arguments.get("request"))
                 if correction:
                     require_correction(actor, ranch_id)
                 if previous is not None:
-                    return previous, False
+                    return payment_projection(actor, ranch_id, kind, previous), False
                 try:
                     with transaction.atomic():
                         if versioned:
@@ -43,7 +47,6 @@ def durable_financial_command(kind, resource_kind="entry", permission=Permission
                             model = FinancialPeriod if resource_kind == "period" else FinancialEntry
                             identity = bound.arguments.get("period_id") or bound.arguments.get("entry_id")
                             current = model.objects.select_for_update().filter(pk=identity, ranch=ranch).first()
-                            from rest_framework.exceptions import NotFound
                             if current is None:
                                 raise NotFound()
                             if current.version != values["base_version"]:
@@ -74,14 +77,23 @@ def durable_financial_command(kind, resource_kind="entry", permission=Permission
                 else:
                     resource = FinancialEntry.objects.get(pk=body.get("entry", body)["id"], ranch=ranch)
                 confirm_operation(actor, ranch, kind, values, fingerprint, resource, body)
-                return body, True
+                return payment_projection(actor, ranch_id, kind, body), True
         return execute
     return decorate
 
 
+def payment_projection(actor, ranch_id, kind, body):
+    if kind != "FINANCIAL_PAYMENT_CREATE" or not isinstance(body, dict) or "payment" not in body:
+        return body
+    try:
+        require_access(actor, ranch_id, PermissionCode.FINANCE_VIEW, section="FINANCE")
+    except (PermissionDenied, NotFound):
+        return {"payment": body["payment"]}
+    return body
+
+
 def require_owner_session(actor, ranch_id, request):
     from django.db.models import Q
-    from rest_framework.exceptions import PermissionDenied
     from apps.accounts.access_policy import ProfileCode
     from apps.accounts.session_adapters import acting_session_for_sensitive_policy, reauthentication_freshness
     from apps.accounts.sensitive_action_policy import ActingSessionState, Freshness
@@ -99,11 +111,10 @@ def require_owner_session(actor, ranch_id, request):
 
 
 def require_correction(actor, ranch_id):
-    from rest_framework.exceptions import PermissionDenied
     try:
-        require_access(actor, ranch_id, PermissionCode.FINANCE_CLOSE)
+        require_access(actor, ranch_id, PermissionCode.FINANCE_CLOSE, section="FINANCE")
     except PermissionDenied:
-        require_access(actor, ranch_id, PermissionCode.CORRECTION_RESOLVE)
+        require_access(actor, ranch_id, PermissionCode.FINANCE_AUTHORIZE, section="FINANCE")
 
 
 def financial_response(body, request, status=200):

@@ -198,13 +198,11 @@ class DomainAPIView(RanchAPIView):
         from apps.synchronization.idempotency import PendingReplay, public_receipt, delivery_status
         if isinstance(getattr(response, 'data', None), PendingReplay):
             operation = response.data.operation
-            receipt = public_receipt(operation, request.user, getattr(request, 'auth', None))
+            receipt = public_receipt(operation, request.user, getattr(request, 'acting_session', None))
             response.status_code = delivery_status(operation)
-            if operation.status in ('CONFLICT', 'REJECTED') and operation.safe_error:
+            if 'error' in receipt:
                 from apps.core.responses import request_id_for
-                safe = operation.safe_error
-                response.data = {'success': False, 'error': {key: safe[key]
-                    for key in ('code', 'message', 'details') if key in safe},
+                response.data = {'success': False, 'error': receipt['error'],
                     'meta': {'request_id': request_id_for(request), 'receipt': receipt}}
                 response._ovi_normalized_error = True
             else:
@@ -224,7 +222,10 @@ class DomainAPIView(RanchAPIView):
         paginator = StrictPageNumberPagination()
         ordering = self.request.query_params.get('ordering', '-created_at')
         field = self.ordering.get(ordering.lstrip('-'), 'created_at')
-        rows = sorted(rows, key=lambda row: (row.get(field) is None, str(row.get(field) or ''), str(row.get('id', ''))), reverse=ordering.startswith('-'))
+        rows = sorted(rows, key=lambda row: str(row.get('id', '')))
+        present = [row for row in rows if row.get(field) is not None]
+        present.sort(key=lambda row: str(row[field]), reverse=ordering.startswith('-'))
+        rows = present + [row for row in rows if row.get(field) is None]
         page = paginator.paginate_queryset(rows, self.request, view=self)
         return paginator.get_paginated_response(page)
 

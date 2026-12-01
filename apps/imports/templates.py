@@ -12,7 +12,7 @@ from apps.accounts.access_policy import PermissionCode
 from apps.core.domain import require_access
 from apps.ranches.services import lock_ranch
 from .models import ImportTemplateOrigin
-from .workbook import SHEETS
+from .workbook import CAPTURE_SHEETS
 from apps.accounts.serializers import StrictSerializer, UUID4Field
 from apps.animals.models import EstanciaAnimal, FolioEstancia
 
@@ -36,7 +36,7 @@ class ImportTemplateView(APIView):
             "fuente_srs": "DOC-005", "fuente_datos": "OviApp"}
         workbook = Workbook()
         workbook.remove(workbook.active)
-        for name, headers in SHEETS.items():
+        for name, headers in CAPTURE_SHEETS.items():
             sheet = workbook.create_sheet(name)
             sheet.append(headers)
             sheet.freeze_panes = "A2"
@@ -61,7 +61,7 @@ class ImportTemplateView(APIView):
                     "color_codigo": animal.color_code, "motivo_ingreso": stay.entry_reason, "fecha_ingreso": stay.entry_date,
                     "fecha_nacimiento": animal.birth_date, "edad_anios": animal.estimated_age_years, "edad_meses": animal.estimated_age_months,
                     "fecha_estimacion": animal.estimation_date, "propietario_ref": str(stay.custodian.public_id), "estado_registro": animal.registry_status}
-                workbook["Animales"].append([row.get(column) for column in SHEETS["Animales"]])
+                workbook["Animales"].append([row.get(column) for column in CAPTURE_SHEETS["Animales"]])
                 versions[str(animal.pk)] = animal.version
             # Kept server-side; editing hidden cells cannot forge a base version.
             metadata["_resource_versions"] = versions

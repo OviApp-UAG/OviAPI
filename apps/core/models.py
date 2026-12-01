@@ -16,6 +16,6 @@ from apps.animals.capture_models import (WeightMilestone, WeightCapture, CorralA
 from apps.health.batch_models import (TreatmentBatch, TreatmentBatchMember)
 from apps.finances.models import (FinancialPeriod, FinancialEntry, FinancialPayment, FinancialCostAllocation, FinancialPeriodClosure)
 from apps.associations.member_models import (InstitutionalInvitation)
-from apps.imports.models import (ImportTemplateOrigin, ImportSimulation, ImportUnit, ImportAppliedIdentity)
+from apps.imports.models import ImportAppliedIdentity, ImportBirthEvidence, ImportSimulation, ImportTemplateOrigin, ImportUnit
 from apps.reports.models import (DataExport, DataExportPart)
-from apps.reproduction.correction_models import (AnimalConsolidationRequest, AnimalIdentityAlias)
+from apps.reproduction.correction_models import AnimalConsolidationRequest, AnimalIdentityAlias, BirthCorrectionRequest

@@ -6,7 +6,7 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, NotAuthenticated, PermissionDenied, ValidationError
 from apps.accounts.access_policy import (
-    PROFILE_CATALOG, PermissionCode, ProfileCode, evaluate_access, effective_vinculo_permissions,
+    PROFILE_CATALOG, PermissionCode, ProfileCode, evaluate_access, effective_vinculo_permissions, vinculo_is_active,
 )
 from apps.accounts.services import _advisory_lock
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
@@ -19,13 +19,7 @@ from apps.synchronization.models import Operacion
 from apps.synchronization.services import fingerprint_payload
 from .models import Association, Afiliacion
 from .member_models import InstitutionalInvitation
-
-
-def active_affiliations(association_id, now):
-    queryset = Afiliacion.objects.filter(association_id=association_id, status__in=('ACTIVE', 'WITHDRAWAL_PENDING'))
-    if any(field.name == 'withdrawal_due_at' for field in Afiliacion._meta.fields):
-        queryset = queryset.filter(Q(withdrawal_due_at__isnull=True) | Q(withdrawal_due_at__gt=now))
-    return queryset
+from .services import estado_efectivo
 
 
 def require_admin(actor, association_id, now):
@@ -35,8 +29,8 @@ def require_admin(actor, association_id, now):
     if not Association.objects.filter(pk=association_id, status='ACTIVE').exists():
         raise NotFound()
     link = Vinculo.objects.select_for_update().filter(
-        user=actor, association_id=association_id, scope_type='ASSOCIATION', status='ACTIVE',
-    ).first()
+        user=actor, association_id=association_id, scope_type='ASSOCIATION', status='ACTIVE', valid_from__lte=now,
+    ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now)).first()
     if link is None:
         raise NotFound()
     decision = evaluate_access(current, Scope(ScopeKind.ASSOCIATION, association_id),
@@ -47,13 +41,23 @@ def require_admin(actor, association_id, now):
     return link
 
 
-def validate_assignments(association_id, ranch_ids, now):
+def validate_assignments(association_id, profile, ranch_ids):
     ids = set(ranch_ids)
     if len(ids) != len(ranch_ids):
         raise ValidationError({'ranch_ids': 'No repitas ranchos.'})
-    current = active_affiliations(association_id, now)
-    pending = Afiliacion.objects.filter(association_id=association_id, status='PENDING')
-    allowed = set(current.values_list('ranch_id', flat=True)) | set(pending.values_list('ranch_id', flat=True))
+    if not ids:
+        return ids
+    if profile not in (ProfileCode.EVALUATOR_TECH.value, ProfileCode.ASSOCIATION_VET.value):
+        raise ValidationError({'ranch_ids': 'Solo técnicos y veterinarios reciben asignaciones.'})
+    affiliations = list(Afiliacion.objects.select_for_update().filter(
+        association_id=association_id, ranch_id__in=ids, status__in=('PENDING', 'ACTIVE', 'WITHDRAWAL_PENDING'),
+    ).order_by('ranch_id', 'id'))
+    now = timezone.now()
+    allowed = {
+        row.ranch_id for row in affiliations
+        if (row.status == 'PENDING' and profile == ProfileCode.EVALUATOR_TECH.value)
+        or (row.active_from is not None and row.active_from <= now and estado_efectivo(row, now) != 'ENDED')
+    }
     if not ids <= allowed:
         raise NotFound()
     return ids
@@ -61,8 +65,7 @@ def validate_assignments(association_id, ranch_ids, now):
 
 def member_data(link):
     from .views import institutional_member_data
-    return {**institutional_member_data(link, timezone.now()),
-            'ranch_ids': sorted(str(value) for value in link.delegated_ranches.values_list('id', flat=True))}
+    return institutional_member_data(link, timezone.now())
 
 
 def invitation_data(invitation):
@@ -73,7 +76,7 @@ def invitation_data(invitation):
         'profile': PROFILE_PUBLIC.get(invitation.profile, invitation.profile),
         'permissions': invitation.permissions, 'status': status,
         'expires_at': instant(invitation.expires_at),
-        'ranch_ids': sorted(str(value) for value in invitation.ranches.values_list('id', flat=True))}
+        'ranch_ids': sorted(str(ranch.pk) for ranch in invitation.ranches.all())}
 
 
 def replay(actor, values, kind, association_id, target):
@@ -118,7 +121,7 @@ def invite(actor, association_id, values):
     fingerprint, previous = replay(actor, values, kind, association_id, None)
     if previous is not None:
         return previous.response_data, previous
-    assigned = validate_assignments(association_id, values['ranch_ids'], now)
+    assigned = validate_assignments(association_id, values['profile'], values['ranch_ids'])
     if InstitutionalInvitation.objects.filter(association_id=association_id, phone=values['telefono'],
             status='PENDING', expires_at__gt=now).exists():
         raise StateConflict()
@@ -139,7 +142,7 @@ def edit_member(actor, association_id, member_id, values, action):
     if not Association.objects.select_for_update().filter(pk=association_id).exists():
         raise NotFound()
     now = timezone.now()
-    require_admin(actor, association_id, now)
+    administrator = require_admin(actor, association_id, now)
     kind = 'INSTITUTIONAL_MEMBER_' + action
     fingerprint, previous = replay(actor, values, kind, association_id, member_id)
     if previous is not None:
@@ -156,9 +159,17 @@ def edit_member(actor, association_id, member_id, values, action):
         raise StateConflict()
     before = member_data(target)
     if action == 'ASSIGN':
-        assigned = validate_assignments(association_id, values['ranch_ids'], now)
-        if target.profile not in ('EVALUATOR_TECH', 'ASSOCIATION_VET'):
+        if not vinculo_is_active(target, timezone.now()):
+            raise StateConflict()
+        if target.profile not in (ProfileCode.EVALUATOR_TECH.value, ProfileCode.ASSOCIATION_VET.value):
             raise ValidationError({'ranch_ids': 'Solo técnicos y veterinarios reciben asignaciones.'})
+        assigned = validate_assignments(association_id, target.profile, values['ranch_ids'])
+        current_ranches = set(target.delegated_ranches.values_list('id', flat=True))
+        if assigned - current_ranches and not effective_vinculo_permissions(target) <= effective_vinculo_permissions(administrator):
+            raise PermissionDenied()
+        if assigned == current_ranches:
+            op = confirm(actor, values, kind, association_id, fingerprint, target, before)
+            return before, op
         target.delegated_ranches.set(assigned)
     else:
         target.status, target.valid_until = 'REVOKED', min(target.valid_until or now, now)
@@ -175,19 +186,70 @@ def edit_member(actor, association_id, member_id, values, action):
 
 
 @transaction.atomic
+def edit_sent_invitation(actor, association_id, invitation_id, values, action):
+    if not Association.objects.select_for_update().filter(pk=association_id).exists():
+        raise NotFound()
+    now = timezone.now()
+    administrator = require_admin(actor, association_id, now)
+    row = InstitutionalInvitation.objects.select_for_update().filter(
+        pk=invitation_id, association_id=association_id, invited_by=actor).first()
+    if row is None:
+        raise NotFound()
+    kind = 'INSTITUTIONAL_INVITATION_' + action
+    fingerprint, previous = replay(actor, values, kind, association_id, invitation_id)
+    if previous is not None:
+        return previous.response_data, previous
+    if row.version != values['base_version']:
+        raise VersionConflict()
+    before = invitation_data(row)
+    if action == 'CANCEL':
+        if before['status'] != 'PENDING':
+            raise StateConflict()
+        row.status = 'CANCELLED'
+    else:
+        if before['status'] not in ('PENDING', 'EXPIRED'):
+            raise StateConflict()
+        profile = PROFILE_CATALOG.get(row.profile_version, {}).get(row.profile)
+        if (profile is None or not isinstance(row.permissions, list)
+                or any(not isinstance(permission, str) for permission in row.permissions)
+                or not set(row.permissions) <= {
+                    p.value for p in profile.max_permissions & effective_vinculo_permissions(administrator)}):
+            raise PermissionDenied()
+        validate_assignments(association_id, row.profile, list(row.ranches.values_list('id', flat=True)))
+        if InstitutionalInvitation.objects.filter(association_id=association_id, phone=row.phone,
+                status='PENDING', expires_at__gt=now).exclude(pk=row.pk).exists():
+            raise StateConflict()
+        row.status = 'PENDING'
+        row.expires_at = now + timedelta(days=7)
+    row.version += 1
+    row.updated_by = actor
+    row.save(update_fields=['status', 'expires_at', 'version', 'updated_by', 'updated_at'])
+    body = invitation_data(row)
+    op = confirm(actor, values, kind, association_id, fingerprint, row, body)
+    audit(actor, row, association_id, 'CANCEL' if action == 'CANCEL' else 'UPDATE',
+          before, body, before['version'], op, values.get('motivo', ''))
+    return body, op
+
+
+@transaction.atomic
 def change_invitation(actor, invitation_id, values, action):
     initial = InstitutionalInvitation.objects.filter(pk=invitation_id).first()
     if initial is None:
         raise NotFound()
     association_id = initial.association_id
     Association.objects.select_for_update().get(pk=association_id)
-    row = InstitutionalInvitation.objects.select_for_update().get(pk=invitation_id)
-    now = timezone.now()
-    current = get_user_model().objects.filter(pk=actor.pk, is_active=True, status='ACTIVE').first()
+    current = get_user_model().objects.select_for_update().filter(pk=actor.pk, is_active=True, status='ACTIVE').first()
     if current is None:
         raise NotAuthenticated()
-    # Recipient remains tied to its verified destination. No public lookup of a contact.
-    if not current.phone_verified or not current.phone or current.phone != row.phone:
+    row = InstitutionalInvitation.objects.select_for_update().get(pk=invitation_id)
+    now = timezone.now()
+    if row.status == 'ACCEPTED':
+        recipient = row.accepted_link_id and row.accepted_link.user_id == current.pk
+    elif row.status == 'REJECTED':
+        recipient = row.updated_by_id == current.pk
+    else:
+        recipient = row.status == 'PENDING' and current.phone_verified and current.phone and current.phone == row.phone
+    if not recipient:
         raise NotFound()
     kind = 'INSTITUTIONAL_INVITATION_' + action
     fingerprint, previous = replay(actor, values, kind, association_id, invitation_id)
@@ -207,7 +269,7 @@ def change_invitation(actor, invitation_id, values, action):
                 or any(not isinstance(value, str) for value in row.permissions)
                 or not set(row.permissions) <= {p.value for p in (profile.max_permissions & effective_vinculo_permissions(administrator))}):
             raise PermissionDenied()
-        assigned = validate_assignments(association_id, list(row.ranches.values_list('id', flat=True)), now)
+        assigned = validate_assignments(association_id, row.profile, list(row.ranches.values_list('id', flat=True)))
         if Vinculo.objects.filter(user=actor, association_id=association_id, status='ACTIVE').exists():
             raise StateConflict()
         link = Vinculo.objects.create(**metadata(actor), user=actor, scope_type='ASSOCIATION',
@@ -223,7 +285,8 @@ def change_invitation(actor, invitation_id, values, action):
     if link is not None:
         body = {'invitation': body, 'membership': member_data(link)}
     op = confirm(actor, values, kind, association_id, fingerprint, row, body)
-    audit(actor, row, association_id, 'UPDATE', before, invitation_data(row), before['version'], op)
+    audit(actor, row, association_id, 'UPDATE', before, invitation_data(row), before['version'], op,
+          values.get('motivo', ''))
     if link is not None:
         audit(actor, link, association_id, 'GRANT', {}, member_data(link), None, op)
     return body, op

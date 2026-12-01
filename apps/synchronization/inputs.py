@@ -15,6 +15,7 @@ from apps.animals.captures import WeightInput, CorralInput
 from apps.animals.weaning import WeaningInput
 from apps.health.batches import TreatmentBatchInput
 from apps.finances.serializers import EntryCreate as FinancialEntryInput
+from .evidence_manifest import DeclaredEvidenceInput, MAX_DECLARED_EVIDENCE, normalize_declared_evidence
 
 
 KIND_INPUT = {
@@ -65,6 +66,8 @@ class CaptureContextInput(StrictSerializer):
 
 class OperationsInput(StrictSerializer):
     operation_id = UUID4Field()
+    supersedes_operation_id = UUID4Field(required=False, allow_null=True)
+    depends_on_operation_ids = serializers.ListField(child=UUID4Field(), required=False, max_length=100)
     authorization_id = UUID4Field()
     device_id = UUID4Field()
     ranch_id = UUID4Field()
@@ -74,11 +77,26 @@ class OperationsInput(StrictSerializer):
     fecha_efectiva = StrictDate()
     capture_context = CaptureContextInput()
     payload = serializers.DictField()
+    declared_evidence = DeclaredEvidenceInput(many=True, required=False, max_length=MAX_DECLARED_EVIDENCE)
 
     def validate(self, values):
+        dependencies = values.get('depends_on_operation_ids', [])
+        previous = values.get('supersedes_operation_id')
+        if previous == values['operation_id']:
+            raise serializers.ValidationError({'supersedes_operation_id': 'La corrección requiere otra identidad.'})
+        if (len(set(dependencies)) != len(dependencies) or values['operation_id'] in dependencies
+                or previous in dependencies):
+            raise serializers.ValidationError({'depends_on_operation_ids': 'Las dependencias deben ser distintas de la captura y de su corrección.'})
         kind = values['kind']
         schema = KIND_INPUT[kind][0]
         payload = values['payload']
+        evidence = values.get('declared_evidence', [])
+        if evidence:
+            if kind not in ('BIRTH_CREATE', 'ANIMAL_CREATE') or payload.get('evidence_ids'):
+                raise serializers.ValidationError({'declared_evidence': 'Declara archivos pendientes solo en un alta sin evidencia adjunta.'})
+            if len({item['file_id'] for item in evidence}) != len(evidence):
+                raise serializers.ValidationError({'declared_evidence': 'No repitas identidades de archivo.'})
+            values['declared_evidence'] = normalize_declared_evidence(evidence)
         if 'operation_id' in payload:
             raise serializers.ValidationError({'payload': 'No anides la identidad de la operación.'})
         if kind in ('ISOLATION_CREATE', 'REINTEGRATION_CREATE', 'DEATH_CREATE', 'MISSING_REPORT_CREATE'):
@@ -102,10 +120,13 @@ class OperationsInput(StrictSerializer):
         if kind in RANCH_KINDS:
             if values['resource_id'] is not None and (kind == 'ANIMAL_CREATE' or values['resource_id'] != values['ranch_id']):
                 raise serializers.ValidationError({'resource_id': 'El contexto de esta alta es el rancho o null.'})
+        elif kind == 'BIRTH_CREATE':
+            mother = parsed.validated_data['madre_id']
+            if values['resource_id'] is not None and values['resource_id'] != mother:
+                raise serializers.ValidationError({'resource_id': 'Debe coincidir con la madre del parto.'})
+            values['resource_id'] = mother
         elif values['resource_id'] is None:
             raise serializers.ValidationError({'resource_id': 'Identifica el animal del evento.'})
-        if kind == 'BIRTH_CREATE' and parsed.validated_data['madre_id'] != values['resource_id']:
-            raise serializers.ValidationError({'resource_id': 'Debe coincidir con la madre del parto.'})
         if kind in ('ISOLATION_CREATE', 'REINTEGRATION_CREATE') and not parsed.validated_data.get('motivo'):
             raise serializers.ValidationError({'payload': {'motivo': 'Indica el motivo.'}})
         if kind == 'MISSING_REPORT_CREATE' and not parsed.validated_data.get('motivo'):

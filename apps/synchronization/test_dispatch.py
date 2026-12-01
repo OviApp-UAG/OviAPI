@@ -74,7 +74,7 @@ class OfflineDispatchTests(APITestCase):
         self.assertEqual(first.data['data']['status'], 'CONFIRMED')
         self.assertIsNotNone(first.data['data']['resource_id'])
         retry = self.send(data)
-        self.assertEqual(retry.status_code, 200, retry.data)
+        self.assertEqual(retry.status_code, 201, retry.data)
         self.assertEqual(retry.data['data'], first.data['data'])
         self.assertEqual(AnimalFact.objects.filter(animal=self.animal, kind='ISOLATION').count(), 1)
 
@@ -88,7 +88,7 @@ class OfflineDispatchTests(APITestCase):
         response = self.send(data)
         self.assertEqual(response.status_code, 201, response.data)
         self.assertIsNotNone(response.data['data']['resource_id'])
-        self.assertEqual(self.send(data).status_code, 200)
+        self.assertEqual(self.send(data).status_code, 201)
         for kind, payload in [('REINTEGRATION_CREATE', self.event()), ('TREATMENT_CREATE', self.treatment())]:
             response = self.send(self.envelope(kind, payload))
             self.assertEqual(response.status_code, 201, response.data)
@@ -131,8 +131,9 @@ class OfflineDispatchTests(APITestCase):
             motivo_sin_gestacion='Synthetic regularization without pregnancy', crias=children))
         first = self.send(data)
         self.assertEqual(first.status_code, 201, first.data)
-        self.assertEqual(len(first.data['data']['result']['crias']), 2)
-        self.assertEqual(self.send(data).status_code, 200)
+        self.assertEqual(len(first.data['data']['client_refs']), 2)
+        self.assertNotIn('result', first.data['data'])
+        self.assertEqual(self.send(data).status_code, 201)
         self.assertEqual(Parto.objects.filter(mother=self.animal).count(), 1)
         self.assertEqual(Parto.objects.get(mother=self.animal).crias.count(), 2)
 
@@ -230,7 +231,7 @@ class OfflineDispatchTests(APITestCase):
         self.assertEqual(TreatmentBatchMember.objects.count(), 2)
         self.assertEqual(HealthApplication.objects.filter(animal=self.animal).count(), 1)
         self.assertFalse(HealthApplication.objects.filter(animal=other).exists())
-        self.assertEqual(self.send(data).status_code, 200)
+        self.assertEqual(self.send(data).status_code, 201)
         self.assertEqual(TreatmentBatch.objects.count(), 1)
 
     def test_batch_business_rejection_rolls_back_batch_and_applications(self):
@@ -262,7 +263,7 @@ class OfflineDispatchTests(APITestCase):
         data = self.envelope('FINANCIAL_ENTRY_CREATE', values, resource=False)
         response = self.send(data)
         self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(self.send(data).status_code, 200)
+        self.assertEqual(self.send(data).status_code, 201)
         entry = FinancialEntry.objects.get()
         self.assertEqual(FinancialPayment.objects.get(entry=entry).importe_mxn, Decimal('10.01'))
         self.assertEqual(entry.importe_mxn, Decimal('10.01'))
@@ -276,7 +277,7 @@ class OfflineDispatchTests(APITestCase):
         self.assertEqual(response.status_code, 201, response.data)
         entry = FinancialEntry.objects.get()
         self.assertFalse(FinancialPayment.objects.exists())
-        self.assertEqual(self.send(data).status_code, 200)
+        self.assertEqual(self.send(data).status_code, 201)
         # Allocation/reallocation is its own online API-050 command, not an
         # unregistered field on an ordinary offline financial entry.
         invalid = {**values, 'reparto': {'criterio': 'ANIMAL_DAY', 'miembros': []}}
@@ -291,10 +292,12 @@ class OfflineDispatchTests(APITestCase):
         data = self.envelope('ISOLATION_CREATE', self.event())
         first = self.send(data)
         self.assertEqual(first.status_code, 201, first.data)
-        self.assertIn('result', first.data['data'])
+        self.assertIsNotNone(first.data['data']['resource_id'])
         self.link.status, self.link.valid_until = 'REVOKED', timezone.now()
         self.link.save(update_fields=['status', 'valid_until'])
-        for response in (self.send(data), self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")):
-            self.assertEqual(response.status_code, 200, response.data)
+        replay = self.send(data)
+        lookup = self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")
+        self.assertEqual((replay.status_code, lookup.status_code), (201, 200))
+        for response in (replay, lookup):
             self.assertNotIn('result', response.data['data'])
-            self.assertIsNone(response.data['data']['resource_id'])
+            self.assertNotIn('resource_id', response.data['data'])

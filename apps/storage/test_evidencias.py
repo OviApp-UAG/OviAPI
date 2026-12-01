@@ -11,7 +11,7 @@ import warnings
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone as dt_timezone
-from io import BytesIO
+from io import BytesIO, StringIO
 from itertools import count
 from threading import Barrier
 from unittest.mock import patch
@@ -24,6 +24,8 @@ from botocore.stub import Stubber
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import IntegrityError, connections, transaction
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
@@ -202,7 +204,7 @@ class Escenario:
         return (client or self.client).post(RUTA_ARCHIVOS, data, format='multipart')
 
     def estados(self, parto):
-        ids = [cria['animal_id'] for cria in parto['crias']]
+        ids = [cria['id'] for cria in parto['crias']]
         return sorted(Animal.objects.filter(pk__in=ids).values_list('registry_status', flat=True))
 
 
@@ -210,6 +212,110 @@ class Escenario:
 class PendientesYCargaTests(Escenario, TestCase):
     def setUp(self):
         self.preparar()
+
+    def test_birth_evidence_reminder_escalates_to_owner_and_clears_after_upload(self):
+        from apps.reproduction.models import Parto
+
+        parto = self.parto(crias=1)
+        url = self.root + '/birth-evidence-reminders/'
+        self.assertEqual(self.client.get(url).json()['data'], [])
+        worker, _, worker_client = self.miembro(['birth.read'])
+        Parto.objects.filter(pk=parto['id']).update(
+            responsible=worker, created_by=worker, created_at=timezone.now() - timedelta(days=2))
+        reminder = worker_client.get(url)
+        self.assertEqual(reminder.status_code, 200, reminder.content)
+        self.assertEqual(reminder.json()['data'][0]['birth_id'], parto['id'])
+        self.assertFalse(reminder.json()['data'][0]['escalated'])
+        self.assertEqual(self.client.get(url).json()['data'], [])
+        Parto.objects.filter(pk=parto['id']).update(created_at=timezone.now() - timedelta(days=8))
+        self.assertTrue(self.client.get(url).json()['data'][0]['escalated'])
+        uploaded = self.subir(jpeg(), parto['id'])
+        self.assertEqual(uploaded.status_code, 201, uploaded.content)
+        self.assertEqual(self.client.get(url).json()['data'], [])
+
+    def test_correction_attachment_cannot_complete_a_birth_photo(self):
+        from apps.reproduction.birth_corrections import validate_evidence
+        from apps.reproduction.models import Parto
+        from rest_framework.exceptions import ValidationError
+
+        first = self.parto(crias=1)
+        uploaded = self.subir(jpeg(), first['id'], 'CORRECTION')
+        self.assertEqual(uploaded.status_code, 201, uploaded.content)
+        file_id = EvidenceFile.objects.get(pk=uploaded.json()['data']['id']).pk
+        birth = Parto.objects.get(pk=first['id'])
+        validate_evidence(self.owner, birth, [file_id])
+        self.assertEqual(self.estados(first), ['EVIDENCE_PENDING'])
+        with self.assertRaises(ValidationError):
+            validate_evidence(self.owner, Parto(pk=uuid4(), ranch=self.ranch), [file_id])
+
+    def test_sale_attachment_is_bound_to_the_named_animal_and_does_not_complete_its_photo(self):
+        from rest_framework.exceptions import ValidationError
+        from apps.storage.services import evidence_by_animal
+
+        animal, other = self.compra(), self.compra()
+        uploaded = self.subir(jpeg(), animal['id'], 'SALE')
+        self.assertEqual(uploaded.status_code, 201, uploaded.content)
+        file_id = EvidenceFile.objects.get(pk=uploaded.json()['data']['id']).pk
+        grouped = evidence_by_animal(self.ranch.pk, [file_id], ['SALE'], [animal['id'], other['id']])
+        self.assertEqual({str(pk): [file.pk for file in files] for pk, files in grouped.items()}, {animal['id']: [file_id]})
+        self.assertFalse(Animal.objects.get(pk=animal['id']).evidence.exists())
+        with self.assertRaises(ValidationError):
+            evidence_by_animal(self.ranch.pk, [file_id], ['SALE'], [other['id']])
+
+    def test_sustitucion_versiona_solo_el_vinculo_y_reintenta_sin_duplicar(self):
+        parto = self.parto(crias=1)
+        foto = self.subir(jpeg(), parto['id']).json()['data']
+        anterior = EvidenceLink.objects.get(file_id=foto['id'])
+        archivo = anterior.file
+        file_id, operation_id = uuid4(), uuid4()
+        cambio = {'replaces_file_id': foto['id'], 'base_version': str(anterior.version), 'motivo': 'La foto inicial perdió claridad'}
+
+        _, _, cliente_captura = self.miembro(['birth.attach_evidence'])
+        sin_editar = self.subir(png(), parto['id'], file_id=file_id, operation_id=operation_id,
+                                extra=cambio, client=cliente_captura)
+        self.assertEqual(sin_editar.status_code, 403, sin_editar.content)
+        self.assertFalse(EvidenceFile.objects.filter(pk=file_id).exists())
+
+        otra_ficha = self.compra()
+        otra_foto = self.subir(jpeg(), otra_ficha['id'], 'PURCHASE').json()['data']
+        otra_referencia = self.subir(png(), parto['id'], extra={**cambio, 'replaces_file_id': otra_foto['id']})
+        self.assertEqual(otra_referencia.status_code, 404, otra_referencia.content)
+
+        AlmacenMemoria.fallos_al_guardar = 1
+        falla = self.subir(png(), parto['id'], file_id=file_id, operation_id=operation_id, extra=cambio)
+        self.assertEqual(falla.status_code, 503, falla.content)
+        anterior.refresh_from_db()
+        self.assertIsNone(anterior.unlinked_at)
+
+        primera = self.subir(png(), parto['id'], file_id=file_id, operation_id=operation_id, extra=cambio)
+        repetida = self.subir(png(), parto['id'], file_id=file_id, operation_id=operation_id, extra=cambio)
+        self.assertEqual((primera.status_code, repetida.status_code), (201, 201), primera.content)
+        self.assertEqual(primera.json()['meta']['receipt'], repetida.json()['meta']['receipt'])
+        anterior.refresh_from_db()
+        archivo.refresh_from_db()
+        self.assertIsNotNone(anterior.unlinked_at)
+        self.assertEqual(anterior.version, 2)
+        self.assertEqual(archivo.status, 'AVAILABLE')
+        self.assertIn(archivo.object_key, AlmacenMemoria.objetos)
+        vigente = EvidenceLink.objects.get(birth_id=parto['id'], unlinked_at__isnull=True)
+        self.assertEqual((vigente.file_id, vigente.replaces_link_id), (file_id, anterior.pk))
+        self.assertEqual(list(Animal.objects.get(pk=parto['crias'][0]['id']).evidence.values_list('pk', flat=True)), [file_id])
+
+        obsoleta = self.subir(jpeg(), parto['id'], extra=cambio)
+        self.assertEqual(obsoleta.status_code, 409, obsoleta.content)
+        self.assertEqual(obsoleta.json()['error']['code'], 'VERSION_CONFLICT')
+
+    def test_acuse_propio_resuelve_el_parto_con_permiso_vigente(self):
+        parto = self.parto(crias=1)
+        operation = Operacion.objects.get(author=self.owner, kind='BIRTH_CREATE', resource_id=parto['id'])
+        _, _, otro_cliente = self.miembro(['birth.attach_evidence'])
+
+        ajeno = self.subir(jpeg(), operation.operation_id, client=otro_cliente)
+        self.assertEqual(ajeno.status_code, 404, ajeno.content)
+
+        propio = self.subir(jpeg(), operation.operation_id)
+        self.assertEqual(propio.status_code, 201, propio.content)
+        self.assertEqual(str(EvidenceLink.objects.get().birth_id), parto['id'])
 
     def test_a12_foto_de_parto_fallida_deja_las_mismas_fichas_y_agregarla_no_duplica(self):
         parto = self.parto(crias=2)
@@ -244,7 +350,7 @@ class PendientesYCargaTests(Escenario, TestCase):
         vinculo = EvidenceLink.objects.get()
         self.assertEqual((vinculo.file_id, str(vinculo.birth_id), vinculo.animal_id), (file_id, parto['id'], None))
         for cria in parto['crias']:
-            animal = Animal.objects.get(pk=cria['animal_id'])
+            animal = Animal.objects.get(pk=cria['id'])
             self.assertEqual(list(animal.evidence.values_list('pk', flat=True)), [file_id])
             self.assertEqual(animal.version, versiones[animal.pk] + 1)
 
@@ -278,6 +384,25 @@ class PendientesYCargaTests(Escenario, TestCase):
         archivo.refresh_from_db()
         self.assertEqual((archivo.status, archivo.object_version), ('AVAILABLE', primera['version_id']))
         self.assertEqual(EvidenceLink.objects.count(), 1)
+
+    def test_purga_retira_solo_bytes_de_cargas_abandonadas_del_mismo_archivo(self):
+        parto = self.parto(crias=1)
+        vencido, reciente, ajeno = uuid4(), uuid4(), uuid4()
+        for file_id in (vencido, reciente, ajeno):
+            AlmacenMemoria.perder_respuesta = True
+            respuesta = self.subir(jpeg(), parto['id'], file_id=file_id)
+            self.assertEqual(respuesta.status_code, 503, respuesta.content)
+        EvidenceFile.objects.filter(pk__in=(vencido, ajeno)).update(updated_at=timezone.now() - timedelta(hours=25))
+        claves = dict(EvidenceFile.objects.values_list('pk', 'object_key'))
+        AlmacenMemoria.objetos[claves[ajeno]]['input_sha256'] = '0' * 64
+
+        with self.assertRaisesMessage(CommandError, 'Cargas no comprobadas y conservadas: 1.'):
+            call_command('purge_evidence_orphans', stdout=StringIO())
+
+        self.assertEqual(set(AlmacenMemoria.objetos), {claves[reciente], claves[ajeno]})
+        archivo = EvidenceFile.objects.get(pk=vencido)
+        self.assertEqual((archivo.status, archivo.rejection_reason), ('REJECTED', 'UPLOAD_EXPIRED'))
+        self.assertEqual(self.estados(parto), ['EVIDENCE_PENDING'])
 
     def test_fallo_al_confirmar_en_base_deja_carga_recuperable(self):
         parto = self.parto(crias=1)
@@ -361,11 +486,11 @@ class PendientesYCargaTests(Escenario, TestCase):
         self.assertEqual(self.estados(parto), ['PROVISIONAL'])
         self.assertEqual(self.subir(jpeg(), parto['id']).status_code, 201)
         self.assertEqual(self.estados(parto), ['PROVISIONAL'])
-        self.assertEqual(Animal.objects.get(pk=parto['crias'][0]['animal_id']).evidence.count(), 1)
+        self.assertEqual(Animal.objects.get(pk=parto['crias'][0]['id']).evidence.count(), 1)
 
     def test_foto_de_ficha_no_sustituye_la_evidencia_del_parto(self):
         parto = self.parto(crias=1)
-        cria = parto['crias'][0]['animal_id']
+        cria = parto['crias'][0]['id']
         self.assertEqual(self.subir(jpeg(), cria, 'ANIMAL').status_code, 201)
         self.assertEqual(self.estados(parto), ['EVIDENCE_PENDING'])
         self.assertEqual(self.subir(png(), parto['id'], 'BIRTH').status_code, 201)
@@ -430,7 +555,7 @@ class ContenidoYLimitesTests(Escenario, TestCase):
 
     def test_tipo_falso_se_rechaza_por_contenido_y_el_rechazo_es_durable(self):
         casos = {
-            'gif': b'GIF89a' + b'\0' * 64, 'pdf': b'%PDF-1.7\n1 0 obj\n<<>>\nendobj\n',
+            'gif': b'GIF89a' + b'\0' * 64,
             'svg': b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
             'html': b'<!doctype html><html><body>foto</body></html>', 'exe': b'MZ' + b'\x90' * 80,
             'texto': b'esto no es una imagen',
@@ -463,7 +588,8 @@ class ContenidoYLimitesTests(Escenario, TestCase):
     def test_contenido_ilegible_es_validacion_y_no_toca_el_almacen(self):
         completo = jpeg(size=(320, 240))
         casos = {'jpeg truncado': completo[:len(completo) // 2], 'firma sin imagen': b'\xff\xd8\xff\xe0' + b'\0' * 200,
-                 'png truncado': png(size=(200, 200))[:60]}
+                 'png truncado': png(size=(200, 200))[:60],
+                 'pdf truncado': b'%PDF-1.7\n1 0 obj\n<<>>\nendobj\n'}
         for nombre, contenido in casos.items():
             with self.subTest(nombre):
                 file_id = uuid4()
@@ -634,7 +760,7 @@ class AccesoPorAmbitoTests(Escenario, TestCase):
         ajena = self.subir(jpeg(), self.parto_qa['id'], client=cliente_b)
         fantasma = self.subir(jpeg(), uuid4(), client=cliente_b)
         self.assertEqual(error(ajena), error(fantasma))
-        cria = self.parto_qa['crias'][0]['animal_id']
+        cria = self.parto_qa['crias'][0]['id']
         self.assertEqual(self.subir(jpeg(), cria, 'ANIMAL', client=cliente_b).status_code, 404)
         self.assertEqual((EvidenceFile.objects.count(), EvidenceLink.objects.count()), (1, 1))
         self.assertEqual(AlmacenMemoria.enlaces, [])
@@ -792,7 +918,7 @@ class ConcurrenciaTests(Escenario, TransactionTestCase):
         self.assertEqual(Auditoria.objects.filter(action='LINK_EVIDENCE', resource_type='Animal').count(), 2)
         self.assertEqual(self.estados(parto), ['COMPLETE', 'COMPLETE'])
         for cria in parto['crias']:
-            self.assertEqual(Animal.objects.get(pk=cria['animal_id']).evidence.count(), 1)
+            self.assertEqual(Animal.objects.get(pk=cria['id']).evidence.count(), 1)
 
 
     def test_dos_fotos_distintas_del_mismo_parto_a_la_vez_no_pierden_actualizaciones(self):

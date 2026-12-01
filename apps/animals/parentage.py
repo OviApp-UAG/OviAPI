@@ -7,7 +7,7 @@ from apps.accounts.access_policy import PermissionCode
 from apps.accounts.services import _advisory_lock
 from apps.animals.models import Animal, EstanciaAnimal
 from apps.associations.models import Afiliacion
-from apps.core.domain import actor_stay, require_access, domain_error, metadata, evidence_for
+from apps.core.domain import actor_stay, require_access, domain_error, metadata
 from apps.core.exceptions import StateConflict
 from apps.ranches.services import audit_snapshot
 from .domain_models import Parentage, ExternalAncestor
@@ -30,7 +30,7 @@ def visible_parent_stay(actor, parent_id, preferred_ranch_id):
     return None
 
 
-def store_parentage(actor, ranch, animal, role, value, *, initial=False):
+def store_parentage(actor, ranch, animal, role, value, *, initial=False, authority=None, reviewed_request=None):
     """El llamador aporta autorización, operación y TX. Serializa el grafo completo."""
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('La filiación se escribe dentro de una transacción.')
@@ -45,7 +45,11 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False):
         from apps.associations.services import requiere_correccion_animal
         protected = requiere_correccion_animal(ranch.pk, child)
         if protected:
-            raise StateConflict()
+            from apps.reproduction.correction_models import BirthCorrectionRequest
+            if (reviewed_request is None or not BirthCorrectionRequest.objects.filter(
+                    pk=reviewed_request.pk, birth__ranch=ranch, birth__crias__animal=child,
+                    status='APPROVED', resolved_by=actor).exists()):
+                raise StateConflict()
     rows = Parentage.objects.filter(active=True)
     links = [{'hijo_id': str(canonical_id(row.animal_id)), 'rol': 'MADRE' if row.role == 'MOTHER' else 'PADRE',
               'progenitor_id': str(canonical_id(row.parent_id)) if row.parent_id else None} for row in rows]
@@ -53,7 +57,7 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False):
     parent_id = value.get('animal_id')
     external_id = value.get('referencia_externa_id')
     if parent_id:
-        parent_stay = visible_parent_stay(actor, parent_id, ranch.pk)
+        parent_stay = visible_parent_stay(authority or actor, parent_id, ranch.pk)
         if parent_stay is None:
             raise NotFound()
         animals[str(parent_id)] = _animal_data(parent_stay.animal)
@@ -64,7 +68,9 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False):
         expected_sex = 'FEMALE' if role == 'MOTHER' else 'MALE'
         if external.sex not in (expected_sex, 'UNDETERMINED'):
             raise ValidationError({'progenitor': 'El sexo de la referencia externa no corresponde al rol.'})
-    files = evidence_for(ranch.pk, value.get('evidence_ids', []), ['FILIATION', 'GENETIC', 'CORRECTION'])
+    from apps.storage.services import evidence_by_animal
+    files = evidence_by_animal(ranch.pk, value.get('evidence_ids', []),
+                               ['FILIATION', 'GENETIC', 'CORRECTION'], [child.pk]).get(child.pk, [])
     if value['certeza'] == 'GENETICALLY_VERIFIED' and not any(file.purpose == 'GENETIC' for file in files):
         raise ValidationError({'certeza': 'La certeza genética necesita evidencia genética confirmada.'})
     normalized = {**value, 'animal_id': str(parent_id) if parent_id else None}

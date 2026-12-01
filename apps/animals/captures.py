@@ -29,8 +29,8 @@ class CorralInput(Command):
     motivo = NameField(min_length=10, max_length=1000, required=False)
 
 
-def create_weight(actor, ranch, animal_id, values):
-    stay = actor_stay(actor, ranch.pk, animal_id, P.MEASUREMENT_CAPTURE, on=values['fecha_efectiva'], lock=True)
+def create_weight(actor, ranch, animal_id, values, *, authority=None, resolve_responsible=require_responsible):
+    stay = actor_stay(authority or actor, ranch.pk, animal_id, P.MEASUREMENT_CAPTURE, on=values['fecha_efectiva'], lock=True)
     if values['fecha_efectiva'] > ranch_today(ranch):
         raise ValidationError({'fecha_efectiva': 'La fecha no puede ser futura.'})
     if stay.facts.filter(kind__in=['DEATH', 'EXIT'], annulled=False, effective_date__lte=values['fecha_efectiva']).exists():
@@ -40,7 +40,7 @@ def create_weight(actor, ranch, animal_id, values):
         milestone = WeightMilestone.objects.filter(pk=values['hito'], active=True).first()
         if milestone is None:
             raise ValidationError({'hito': 'Código de catálogo desconocido.'})
-    responsible = require_responsible(ranch.pk, values['responsable_id'])
+    responsible = resolve_responsible(ranch.pk, values['responsable_id'])
     row = Medicion.objects.create(**metadata(actor), animal=stay.animal, stay=stay, type='WEIGHT',
         value=values['peso_kg'], unit='kg', effective_date=values['fecha_efectiva'], responsible=responsible)
     WeightCapture.objects.create(**metadata(actor), measurement=row, milestone=milestone,
@@ -48,8 +48,8 @@ def create_weight(actor, ranch, animal_id, values):
     return row, {'id': str(row.pk), 'version': row.version, **{k: v for k, v in values.items() if k != 'operation_id'}}
 
 
-def assign_corral(actor, ranch, animal_id, values):
-    stay = actor_stay(actor, ranch.pk, animal_id, P.ANIMAL_CAPTURE, on=values['fecha_efectiva'], lock=True)
+def assign_corral(actor, ranch, animal_id, values, *, authority=None, resolve_responsible=require_responsible):
+    stay = actor_stay(authority or actor, ranch.pk, animal_id, P.ANIMAL_CAPTURE, on=values['fecha_efectiva'], lock=True)
     if stay.animal.version != values['base_version']:
         raise VersionConflict()
     if (stay.status != 'OPEN' or stay.facts.filter(kind__in=['DEATH', 'EXIT'], annulled=False,
@@ -63,7 +63,7 @@ def assign_corral(actor, ranch, animal_id, values):
         corral = Corral.objects.filter(pk=values['corral_id'], ranch=ranch, active=True).first()
         if corral is None:
             raise NotFound()
-    responsible = require_responsible(ranch.pk, values['responsable_id'])
+    responsible = resolve_responsible(ranch.pk, values['responsable_id'])
     event = CorralAssignment.objects.create(**metadata(actor), animal=stay.animal, stay=stay,
         previous_corral=stay.corral, corral=corral, effective_date=values['fecha_efectiva'],
         responsible=responsible, reason=values.get('motivo', ''))

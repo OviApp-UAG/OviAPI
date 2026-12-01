@@ -7,6 +7,9 @@ from apps.core.base_models import BaseRegistro
 from apps.ranches.models import Ranch
 
 
+IMPORT_EVIDENCE_PENDING_CODE = "EVIDENCE_PENDING"
+
+
 class ImportTemplateOrigin(models.Model):
     """Servidor-side record of a personalized template issuance."""
 
@@ -88,3 +91,14 @@ class ImportAppliedIdentity(models.Model):
     class Meta:
         app_label = "core"
         constraints = [models.UniqueConstraint(fields=["ranch", "origin", "unit_key"], name="uniq_import_identity_origin")]
+
+
+class ImportBirthEvidence(models.Model):
+    """Vínculo durable de una foto al parto aún sin alta de la unidad XLSX."""
+
+    unit = models.OneToOneField(ImportUnit, on_delete=models.PROTECT, related_name="birth_evidence", primary_key=True)
+    file = models.OneToOneField("core.EvidenceFile", on_delete=models.PROTECT, related_name="import_birth_evidence")
+    linked_at = models.DateTimeField()
+
+    class Meta:
+        app_label = "core"

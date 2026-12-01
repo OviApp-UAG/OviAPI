@@ -51,7 +51,7 @@ class ProfessionalOfflineTests(APITestCase):
         self.assertEqual(result.data['data']['status'], 'CONFIRMED')
         self.assertIsNotNone(result.data['data']['resource_id'])
         self.assertIsNone(HealthApplication.objects.get().withdrawal_verified_by_id)
-        self.assertEqual(self.send(data).status_code, 200)
+        self.assertEqual(self.send(data).status_code, 201)
         self.assertEqual(HealthApplication.objects.count(), 1)
 
     def test_missing_inactive_expired_future_or_foreign_accreditation_does_not_grant(self):
@@ -84,27 +84,52 @@ class ProfessionalOfflineTests(APITestCase):
         data = self.envelope('TREATMENT_CREATE', self.treatment())
         first = self.send(data)
         self.assertEqual(first.status_code, 201, first.data)
-        self.assertIn('result', first.data['data'])
+        self.assertIsNotNone(first.data['data']['resource_id'])
         accreditation.active = False
         accreditation.save(update_fields=['active'])
         self.assertEqual(self.request_authorization().status_code, 403)
-        for result in (self.send(data), self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")):
-            self.assertEqual(result.status_code, 200, result.data)
+        replay = self.send(data)
+        lookup = self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")
+        self.assertEqual((replay.status_code, lookup.status_code), (201, 200))
+        for result in (replay, lookup):
             self.assertNotIn('result', result.data['data'])
-            self.assertIsNone(result.data['data']['resource_id'])
+            self.assertNotIn('resource_id', result.data['data'])
+            self.assertTrue(result.data['data']['purge_local_copy'])
         data['operation_id'] = str(uuid4())
         review = self.send(data)
         self.assertEqual(review.status_code, 202, review.data)
         self.assertEqual(review.data['data']['status'], 'UNDER_REVIEW')
+        self.assertTrue(review.data['data']['purge_local_copy'])
+        self.assertEqual(HealthApplication.objects.count(), 1)
+
+    def test_accreditation_expiration_signals_purge_on_receipt_recovery(self):
+        accreditation = self.accredit()
+        self.auth = self.authorize()
+        data = self.envelope('TREATMENT_CREATE', self.treatment())
+        first = self.send(data)
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertNotIn('purge_local_copy', first.data['data'])
+
+        accreditation.valid_until = self.auth.issued_at
+        accreditation.save(update_fields=['valid_until'])
+        replay = self.send(data)
+        lookup = self.client.get(f"/api/v1/sync/operations/{data['operation_id']}/")
+        self.assertEqual((replay.status_code, lookup.status_code), (201, 200))
+        for result in (replay, lookup):
+            self.assertEqual(set(result.data['data']), {
+                'operation_id', 'status', 'received_at', 'restricted_channel', 'purge_local_copy',
+            })
+            self.assertTrue(result.data['data']['purge_local_copy'])
         self.assertEqual(HealthApplication.objects.count(), 1)
 
     def test_association_vet_requires_active_affiliation_and_professional_accreditation(self):
         self.link.profile = 'ASSOCIATION_VET'
         self.link.save(update_fields=['profile'])
         association = Association.objects.create(name='Synthetic veterinary association')
-        Vinculo.objects.create(user=self.user, scope_type='ASSOCIATION', association=association,
+        institutional = Vinculo.objects.create(user=self.user, scope_type='ASSOCIATION', association=association,
             profile='ASSOCIATION_VET', permissions=self.link.permissions,
             valid_from=timezone.now()-timedelta(days=1))
+        institutional.delegated_ranches.add(self.ranch)
         affiliation = Afiliacion.objects.create(ranch=self.ranch, association=association, status='ACTIVE',
             shared_sections=['HEALTH'], terms_version='1.0', requested_by=self.other,
             requested_at=timezone.now()-timedelta(days=1), active_from=timezone.now()-timedelta(days=1))
@@ -137,6 +162,6 @@ class ProfessionalOfflineTests(APITestCase):
         self.assertEqual(online.status_code, 201, online.data)
         self.assertEqual(HealthApplication.objects.get().withdrawal_verified_by_id, self.user.pk)
         replay = self.send(single)
-        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.status_code, 201, replay.data)
         self.assertEqual(replay.data['data']['status'], 'CONFIRMED')
         self.assertEqual(HealthApplication.objects.count(), 1)

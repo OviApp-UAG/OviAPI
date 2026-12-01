@@ -79,7 +79,7 @@ class ProjectionContext:
             self.latest_birth[birth.mother_id] = birth
             if birth.pregnancy_id:
                 self.pregnancies_with_birth.add(birth.pregnancy_id)
-        for child in CriaParto.objects.filter(birth__in=births).select_related('animal', 'birth'):
+        for child in CriaParto.objects.filter(birth__in=births).exclude(animal__registry_status='ANNULLED').select_related('animal', 'birth'):
             self.children[child.birth_id].append(child)
             self.birth_by_child[child.animal_id] = child
         for child in CriaParto.objects.filter(animal_id__in=identities).exclude(birth__status='ANNULLED').select_related('birth'):
@@ -142,7 +142,9 @@ def state_input(stay, cut, context=None):
     children = []
     latest_birth = context.latest_birth.get(animal.pk) if context is not None else animal.partos.filter(ranch=stay.ranch, effective_date__lte=cut).exclude(status='ANNULLED').order_by('-effective_date').first()
     if latest_birth:
-        for child in context.children[latest_birth.pk] if context is not None else latest_birth.crias.select_related('animal'):
+        current_children = (context.children[latest_birth.pk] if context is not None else
+                            latest_birth.crias.exclude(animal__registry_status='ANNULLED').select_related('animal'))
+        for child in current_children:
             if context is None:
                 child_stay = child.animal.estancias.filter(ranch=stay.ranch, entry_date__lte=cut).exclude(status='ANNULLED').order_by('-entry_date').first()
                 child_facts = list(child.animal.facts.filter(stay=child_stay, annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'))

@@ -52,12 +52,12 @@ class ConsolidationResolveInput(Command):
 def data(row):
     return json_data({**base_data(row), 'kind': 'ANIMAL_CONSOLIDATION', 'ranch_id': row.ranch_id,
         'resource_id': row.duplicate_id, 'resource_version': row.duplicate_version,
-        'status': row.status, 'motivo': row.reason, 'requester_id': row.created_by.public_id,
+        'status': row.status, 'motivo': row.reason, 'requester_id': row.created_by.public_id if row.created_by_id else None,
         'proposed_changes': {'canonical_animal_id': row.canonical_id, 'duplicate_animal_id': row.duplicate_id,
             'canonical_version': row.canonical_version, 'duplicate_version': row.duplicate_version},
         'evidence_ids': row.evidence_ids, 'sin_evidencia_motivo': row.no_evidence_reason or None,
-        'resolution': None if row.resolved_by_id is None else {'decision': row.status,
-            'motivo': row.decision_reason, 'resolved_by': row.resolved_by.public_id,
+        'resolution': None if row.resolved_at is None else {'decision': row.status,
+            'motivo': row.decision_reason, 'resolved_by': row.resolved_by.public_id if row.resolved_by_id else None,
             'resolved_at': row.resolved_at}})
 
 
@@ -166,7 +166,9 @@ def resolve(actor, ranch_id, row_id, values, request_id):
     row = AnimalConsolidationRequest.objects.select_for_update().filter(pk=row_id, ranch=ranch).first()
     if row is None:
         raise NotFound()
-    authorize(actor, ranch_id, capturer_id=row.created_by_id, section='FILIATION')
+    affiliation = authorize(actor, ranch_id, capturer_id=row.created_by_id, section='FILIATION')
+    if affiliation is not None and row.created_at < affiliation.active_from:
+        raise NotFound()
     if replay is not None:
         return replay
     if row.status != 'PENDING':

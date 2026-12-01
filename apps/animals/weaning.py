@@ -32,16 +32,16 @@ class WeaningInput(Command):
     crias = serializers.ListField(child=WeaningChild(), min_length=1, max_length=100)
 
 
-def create_weaning(actor, ranch, values):
+def create_weaning(actor, ranch, values, *, authority=None, resolve_responsible=require_responsible):
     ids = [child['animal_id'] for child in values['crias']]
     if len(ids) != len(set(ids)):
         raise ValidationError({'crias': 'No repitas animales.'})
     if values['fecha_efectiva'] > ranch_today(ranch):
         raise ValidationError({'fecha_efectiva': 'La fecha no puede ser futura.'})
-    responsible = require_responsible(ranch.pk, values['responsable_id'])
+    responsible = resolve_responsible(ranch.pk, values['responsable_id'])
     facts, group = [], uuid4()
     for child in sorted(values['crias'], key=lambda item: str(item['animal_id'])):
-        stay = actor_stay(actor, ranch.pk, child['animal_id'], PermissionCode.ANIMAL_CAPTURE, on=values['fecha_efectiva'], lock=True)
+        stay = actor_stay(authority or actor, ranch.pk, child['animal_id'], PermissionCode.ANIMAL_CAPTURE, on=values['fecha_efectiva'], lock=True)
         if stay.animal.version != child['version']:
             raise VersionConflict()
         if stay.facts.filter(kind__in=['WEANING', 'DEATH', 'EXIT'], annulled=False, effective_date__lte=values['fecha_efectiva']).exists():

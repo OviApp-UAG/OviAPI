@@ -1,15 +1,22 @@
 """Rutas de archivos de DOC-002 §1.6.12: carga multipart, consulta y acceso temporal."""
 import re
+from datetime import timedelta
 
+from django.db.models import Exists, OuterRef, Q
+from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import APIException, ErrorDetail, ValidationError
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 
-from apps.accounts.serializers import StrictCharField, StrictSerializer, UUID4Field
-from apps.core.domain import DomainAPIView
+from apps.accounts.serializers import NameField, StrictCharField, StrictSerializer, UUID4Field, instant
+from apps.accounts.access_policy import PermissionCode
+from apps.associations.policy import es_dueno
+from apps.core.domain import DomainAPIView, query_positive_integer, require_access
 from apps.core.exceptions import ServiceUnavailable
+from apps.core.pagination import StrictPageNumberPagination
 from apps.core.responses import request_id_for
+from apps.reproduction.models import Parto
 from apps.ranches.serializers import OperationId
 
 from . import services
@@ -46,6 +53,22 @@ class FileUploadInput(StrictSerializer):
     purpose = serializers.ChoiceField(choices=sorted(services.PROPOSITOS))
     sha256 = Sha256Field(trim_whitespace=False)
     file = serializers.FileField(allow_empty_file=False, max_length=None, use_url=False)
+    replaces_file_id = UUID4Field(required=False)
+    base_version = StrictCharField(max_length=10, trim_whitespace=False, required=False)
+    motivo = NameField(min_length=10, max_length=1000, required=False)
+
+    def validate_base_version(self, value):
+        return query_positive_integer(value)
+
+    def validate(self, values):
+        fields = {'replaces_file_id', 'base_version', 'motivo'}
+        present = fields.intersection(values)
+        if present and present != fields:
+            raise ValidationError({field: ['Este campo es obligatorio para sustituir evidencia.']
+                                   for field in sorted(fields - present)})
+        if values.get('replaces_file_id') == values['file_id']:
+            raise ValidationError({'file_id': ['La sustitución requiere un archivo nuevo.']})
+        return values
 
 
 class FileCollectionView(DomainAPIView):
@@ -70,28 +93,33 @@ class FileCollectionView(DomainAPIView):
         limit = MAX_PDF_BYTES if contenido.startswith(b'%PDF-') else MAX_IMAGE_BYTES
         if len(contenido) > limit:
             raise CargaDemasiadoGrande()
-        try:
-            data = services.cargar_evidencia(request.user, values, contenido, request_id_for(request))
-        except AlmacenNoDisponible:
-            raise ServiceUnavailable(wait=STORAGE_RETRY_SECONDS) from None
-        except APIException as exc:
-            from apps.synchronization.models import Operacion
-            operation = Operacion.objects.filter(author=request.user, operation_id=values['operation_id'],
-                                                 kind=services.OPERATION_KIND, status='REJECTED').first()
-            if operation is None:
-                raise
-            from apps.core.exceptions import api_exception_handler
-            response = api_exception_handler(exc, {'request': request})
-            response.data['meta']['receipt'] = upload_receipt(operation)
-            return response
-        from apps.synchronization.models import Operacion
-        operation = Operacion.objects.get(author=request.user, operation_id=values['operation_id'])
-        return Response({'success': True, 'data': data, 'meta': {'receipt': upload_receipt(operation)}}, status=201)
+        return file_upload_response(request, values, contenido)
+
+
+def file_upload_response(request, values, content, *, import_destination=None):
+    from apps.synchronization.models import Operacion
+    try:
+        data = services.cargar_evidencia(request.user, values, content, request_id_for(request),
+                                        import_destination=import_destination)
+    except AlmacenNoDisponible:
+        raise ServiceUnavailable(wait=STORAGE_RETRY_SECONDS) from None
+    except (services.TipoNoAdmitido, ValidationError) as exc:
+        operation = Operacion.objects.filter(author=request.user, operation_id=values['operation_id'],
+                                             resource_id=values['file_id'], kind=services.OPERATION_KIND,
+                                             status='REJECTED').first()
+        if operation is None:
+            raise
+        from apps.core.exceptions import api_exception_handler
+        response = api_exception_handler(exc, {'request': request})
+        response.data['meta']['receipt'] = upload_receipt(operation)
+        return response
+    operation = Operacion.objects.get(author=request.user, operation_id=values['operation_id'])
+    return Response({'success': True, 'data': data, 'meta': {'receipt': upload_receipt(operation)}}, status=201)
 
 
 def upload_receipt(operation):
     return {'operation_id': str(operation.operation_id), 'status': operation.status,
-            'received_at': operation.received_at.isoformat(),
+            'received_at': instant(operation.received_at),
             'resource_id': str(operation.resource_id) if operation.resource_id else None,
             'resource_version': operation.resource_version}
 
@@ -112,3 +140,25 @@ class FileDownloadView(DomainAPIView):
         # El enlace es un permiso temporal para quien lo posea: no se guarda en cachés.
         response['Cache-Control'] = 'no-store'
         return response
+
+
+class BirthEvidenceRemindersView(DomainAPIView):
+    def get(self, request, ranch_id):
+        from apps.reproduction.births import offspring_without_birth_evidence
+        require_access(request.user, ranch_id, PermissionCode.BIRTH_READ, section='BIRTHS')
+        now = timezone.now()
+        pending = Parto.objects.filter(ranch_id=ranch_id, status='CONFIRMED',
+            created_at__lte=now - timedelta(days=1))
+        recipient = Q(responsible=request.user) | Q(created_by=request.user)
+        if es_dueno(request.user, ranch_id, now):
+            recipient |= Q(created_at__lte=now - timedelta(days=7))
+        missing = offspring_without_birth_evidence(pending.values('pk')).filter(birth_id=OuterRef('pk'))
+        pending = pending.filter(recipient, Exists(missing)).order_by('created_at', 'pk')
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(pending, request, view=self)
+        return paginator.get_paginated_response([
+            {'birth_id': str(birth.pk), 'status': 'EVIDENCE_PENDING',
+             'reminder_at': instant(birth.created_at + timedelta(days=1)),
+             'escalated': birth.created_at <= now - timedelta(days=7)}
+            for birth in page
+        ])

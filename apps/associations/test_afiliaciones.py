@@ -1032,6 +1032,13 @@ class ResolucionTests(BaseAfiliacion):
 
 
 class RanchosCompartidosTests(BaseAfiliacion):
+    def test_directorio_solo_identifica_asociaciones_activas(self):
+        self.afiliar()
+        Association.objects.filter(pk=self.s2.pk).update(status='SUSPENDED')
+        respuesta = self.get(self.trabajador_a, '/api/v1/associations/', nombre='  QA ')
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json()['data'], [{'id': str(self.s1.pk), 'nombre': self.s1.name}])
+
     def test_lista_el_expediente_compartido_sin_datos_privados(self):
         afiliacion = self.afiliar()
         self.solicitar(rancho=self.rancho_b, dueno=self.dueno_b)  # Pendiente: no se comparte aún.
@@ -1051,6 +1058,8 @@ class RanchosCompartidosTests(BaseAfiliacion):
         self.assertNotIn('Domicilio', respuesta.content.decode())
 
     def test_filtros_orden_y_paginacion(self):
+        # Relojes de resolución gruesa pueden asignar el mismo instante a ambos ranchos.
+        Ranch.objects.filter(pk=self.rancho_a.pk).update(created_at=self.desde)
         self.afiliar()
         self.afiliar(rancho=self.rancho_b, dueno=self.dueno_b)
         url = self.url_ranchos(self.s1)

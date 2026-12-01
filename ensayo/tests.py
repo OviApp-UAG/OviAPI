@@ -974,7 +974,8 @@ class BaseSinteticaPartosTests(TestCase):
         self.assertEqual((str(vinculo.ranch_id), vinculo.profile, vinculo.status), (D.RANCHO_PARTOS, 'OWNER', 'ACTIVE'))
         self.assertIn('birth.capture', vinculo.permissions)
         # La base común de API-004 no cambia: sus vínculos siguen sin concesiones.
-        self.assertEqual(set(map(tuple, Vinculo.objects.exclude(user=duena).values_list('permissions', flat=True))), {()})
+        vinculos_base = Vinculo.objects.filter(user__username__in=D.CUENTAS)
+        self.assertEqual(set(map(tuple, vinculos_base.values_list('permissions', flat=True))), {()})
         self.assertEqual(set(AnimalCatalogValue.objects.filter(active=True).values_list('kind', 'code')), set(D.CATALOGO_PARTOS))
         self.assertEqual(EstanciaAnimal.objects.filter(ranch_id=D.RANCHO_PARTOS, status='OPEN').count(), len(D.ANIMALES_PARTOS))
 

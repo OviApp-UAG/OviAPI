@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone as UTC
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
@@ -33,7 +33,7 @@ class API056HistoryAndRetentionTests(TestCase):
         self.now = timezone.now()
         self.owner_link = self.link(self.owner, self.ranch, "OWNER", [
             PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ,
-            PermissionCode.HEALTH_READ, PermissionCode.FINANCE_READ,
+            PermissionCode.HEALTH_READ, PermissionCode.FINANCE_READ, PermissionCode.FINANCE_VIEW,
         ])
         self.worker_link = self.link(self.worker, self.ranch, "WORKER", [
             PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ,
@@ -100,6 +100,10 @@ class API056HistoryAndRetentionTests(TestCase):
         owner = self.get_as(self.owner, ranch_url + f"?resource_id={self.animal.pk}")
         fields = {change["field"] for change in owner.json()["data"][0]["changes"]}
         self.assertEqual(fields, {"observations", "health_result", "finance_total"})
+        self.owner_link.permissions.remove(PermissionCode.FINANCE_VIEW.value)
+        self.owner_link.save(update_fields=['permissions'])
+        restricted = self.get_as(self.owner, ranch_url + f"?resource_id={self.animal.pk}")
+        self.assertNotIn('finance_total', {c['field'] for c in restricted.json()['data'][0]['changes']})
 
     def test_rejects_inverted_dates_and_hides_other_ranch(self):
         history = f"/api/v1/ranches/{self.ranch.pk}/animals/{self.animal.pk}/history/"
@@ -116,6 +120,14 @@ class API056HistoryAndRetentionTests(TestCase):
         self.worker_link.save(update_fields=["status", "valid_until"])
         response = self.get_as(self.worker, f"/api/v1/ranches/{self.ranch.pk}/animals/{self.animal.pk}/history/")
         self.assertEqual(response.status_code, 404, response.content)
+
+    def test_sale_amount_and_counterparty_require_finance_grant_in_nested_changes(self):
+        self.audit(self.owner, self.animal, {'sale': None}, {'sale': {
+            'amount': '980.00', 'counterparty': 'private buyer', 'state': 'RECORDED'}})
+        history = self.get_as(self.worker, f"/api/v1/ranches/{self.ranch.pk}/animals/{self.animal.pk}/history/")
+        self.assertEqual(history.status_code, 200, history.content)
+        sale = next(change for row in history.json()['data'] for change in row['changes'] if change['field'] == 'sale')
+        self.assertEqual(sale['after'], {'state': 'RECORDED'})
 
     def test_ended_affiliation_exposes_only_shared_frozen_history(self):
         association = Association.objects.create(name="API056 Asociación")
@@ -148,6 +160,53 @@ class API056HistoryAndRetentionTests(TestCase):
         returned_ids = {item["id"] for item in response.json()["data"]}
         self.assertIn(str(before.pk), returned_ids)
         self.assertNotIn(str(after.pk), returned_ids)
+        # A previously shared domain still needs the reader's current grant.
+        for url in (f"/api/v1/ranches/{self.ranch.pk}/audit-events/",
+                    f"/api/v1/associations/{association.pk}/archives/{affiliation.pk}/"):
+            result = self.get_as(self.outsider, url)
+            self.assertEqual(result.status_code, 200, result.content)
+            self.assertNotIn('private-health', result.content.decode('utf8'))
+
+    def test_optional_history_stops_at_withdrawal_even_inside_basic_animal_events(self):
+        from apps.auditing.history import freeze_business_history
+        before = self.event
+        withdrawn_at = timezone.now()
+        after = self.audit(self.owner, self.animal, {}, {'observations': 'kept', 'health_result': 'after-withdrawal'})
+        history = freeze_business_history(self.ranch.pk, timezone.now(), {'IDENTIFICATION', 'HEALTH'},
+                                          optional_until=withdrawn_at)
+        fields = {row['id']: {change['field'] for change in row['changes']} for row in history}
+        self.assertIn('health_result', fields[str(before.pk)])
+        self.assertEqual(fields[str(after.pk)], {'observations'})
+
+    def test_date_only_event_uses_the_ranch_date_at_the_cut(self):
+        from apps.auditing.history import freeze_business_history
+        self.ranch.timezone = 'America/Mexico_City'
+        self.ranch.save(update_fields=['timezone'])
+        tomorrow = timezone.now().date() + timedelta(days=2)
+        utc_cut = datetime(tomorrow.year, tomorrow.month, tomorrow.day, 1, tzinfo=UTC.utc)
+        prior = self.audit(self.owner, self.animal, {}, {'observations': 'local day'},
+                           date_effective=tomorrow - timedelta(days=1))
+        future = self.audit(self.owner, self.animal, {}, {'observations': 'local tomorrow'},
+                            date_effective=tomorrow)
+        rows = freeze_business_history(self.ranch.pk, utc_cut, {'IDENTIFICATION'})
+        ids = {row['id'] for row in rows}
+        self.assertIn(str(prior.pk), ids)
+        self.assertNotIn(str(future.pk), ids)
+
+    def test_frozen_animal_relations_use_only_archived_data(self):
+        from types import SimpleNamespace
+        from apps.auditing.history import archived_animal_resources
+        animal, other = str(self.animal.pk), str(self.other_animal.pk)
+        birth, parentage, weight, unrelated = (str(uuid4()) for _ in range(4))
+        content = {'sections': {'BIRTHS': {'records': [{'id': birth, 'madre_id': animal}]},
+                                'FILIATION': {'records': [{'id': parentage, 'animal_id': animal}]}},
+                   'history': [{'resource_type': 'Medicion', 'resource_id': weight,
+                                'changes': [{'field': 'animal', 'after': animal}]},
+                               {'resource_type': 'Medicion', 'resource_id': unrelated,
+                                'changes': [{'field': 'animal', 'after': other}]}]}
+        with self.assertNumQueries(0):
+            resources = archived_animal_resources(SimpleNamespace(content=content), content, self.animal.pk)
+        self.assertEqual(resources, {('ANIMAL', animal), ('PARTO', birth), ('PARENTAGE', parentage), ('MEDICION', weight)})
 
     def test_retention_separates_business_security_evidence_and_temporary_and_reapplies(self):
         old = timezone.now() - timedelta(days=200)

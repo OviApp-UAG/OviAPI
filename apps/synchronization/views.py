@@ -13,13 +13,14 @@ from apps.accounts.authentication import OviJWTAuthentication
 from apps.accounts.credentials import DatabaseAccreditationReader
 from apps.accounts.access_policy import PermissionCode, Scope, ScopeKind, evaluate_access
 from .models import AutorizacionOffline, Operacion
-from apps.core.exceptions import IdempotencyConflict
+from apps.core.exceptions import IdempotencyConflict, api_exception_handler, error_payload
 from .idempotency import delivery_status, matches_sync_operation, public_receipt, sync_identity
+from .queue_links import dependency_rejected, queue_links
 from apps.accounts.sensitive_action_policy import ActingSessionState
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 
 from .inputs import AuthorizationInput, OperationsInput, KIND_INPUT, KIND_PERMISSION
-from .validation import capture_interval, check_historical_cutoffs, snapshot_context, validate_references, may_apply
+from .validation import capture_interval, check_historical_cutoffs, crosses_birth_cutoff, snapshot_context, validate_references, may_apply
 from .dispatch import apply_capture
 from .batches import OperationsBatchView, PendingSummaryView
 
@@ -28,15 +29,16 @@ def terminal_status(op):
     return delivery_status(op)
 
 
-def receipt_response(op, status_code=200, request=None):
+def receipt_response(op, status_code=200, request=None, restricted=False):
     # Whitelist every public route, including historical rows and idempotent replays.
-    receipt = public_receipt(op, request.user, getattr(request, 'acting_session', None))
-    from .restricted import delivery_is_restricted, minimal_restricted_receipt
-    if delivery_is_restricted(op):
+    if restricted:
+        from .restricted import minimal_restricted_receipt
         receipt = minimal_restricted_receipt(op)
+    else:
+        receipt = public_receipt(op, request.user, getattr(request, 'acting_session', None))
     if status_code >= 400:
-        from apps.core.exceptions import error_payload
-        payload = error_payload(request, op.safe_error['code'], op.safe_error.get('details', []))
+        code = (op.safe_error or {}).get('code', 'VERSION_CONFLICT' if status_code == 409 else 'VALIDATION_ERROR')
+        payload = error_payload(request, code, (receipt.get('error') or {}).get('details'))
         payload['meta']['receipt'] = receipt
         response = Response(payload, status=status_code)
         response._ovi_normalized_error = True
@@ -73,6 +75,8 @@ class AuthorizationView(APIView):
             granted = []
             for permission in PermissionCode:
                 sections = {entry[2] for entry in KIND_INPUT.values() if entry[1] == permission}
+                if permission == PermissionCode.BIRTH_ATTACH_EVIDENCE:
+                    sections = {'BIRTHS'}
                 selected = sections.intersection(values['sections']) if sections else {None}
                 if any(evaluate_access(request.user, Scope(ScopeKind.RANCH, ranch_id), permission,
                         section=section, session=request.acting_session,
@@ -93,8 +97,9 @@ class AuthorizationView(APIView):
             server_reference_at=now, issued_at=now, expires_at=expires,
         )
         return Response({"success": True, "data": {"id": str(auth.pk), "scopes": auth.scopes,
+            "account_id": str(request.user.public_id), "device_id": str(session.device_id),
             "effective_permissions": auth.effective_permissions, "server_reference_at": now,
-            "issued_at": now, "expires_at": expires}}, status=status.HTTP_201_CREATED)
+            "issued_at": now, "expires_at": expires}, "meta": {}}, status=status.HTTP_201_CREATED)
 
 
 class OperationsView(APIView):
@@ -107,9 +112,8 @@ class OperationsView(APIView):
         return self.process_operation(request, incoming.validated_data)
 
     def process_operation(self, request, data):
-        from .restricted import require_active_account
+        from .restricted import authorization_is_restricted, lock_delivery_identity, require_active_account
         require_active_account(request)
-        now = timezone.now()
         try:
             auth = AutorizacionOffline.objects.select_related("session").get(
                 pk=data["authorization_id"], user=request.user, device_id=data["device_id"])
@@ -118,29 +122,40 @@ class OperationsView(APIView):
         if (request.auth.user_id != request.user.pk or request.auth.device_id != data['device_id']
                 or auth.session.user_id != request.user.pk or auth.session.device_id != data['device_id']):
             raise PermissionDenied('La autorización pertenece a otra cuenta o dispositivo.')
+        ranch_id = data['ranch_id']
+        if str(ranch_id) not in auth.effective_permissions:
+            raise PermissionDenied()
         context = data["capture_context"]
         operation_kind, fingerprint = sync_identity(data)
         with transaction.atomic():
             from apps.accounts.services import _advisory_lock
+            from apps.ranches.services import lock_ranch
             _advisory_lock('business-operation', f'{request.user.pk}:{data["operation_id"]}')
+            ranch = lock_ranch(ranch_id)
+            auth, _ = lock_delivery_identity(request, auth.pk, request.user.pk)
+            now = timezone.now()
             existing = Operacion.objects.select_for_update().filter(author=request.user, operation_id=data["operation_id"]).first()
             if existing:
                 if not matches_sync_operation(existing, data):
                     raise IdempotencyConflict()
-                return receipt_response(existing, 200 if terminal_status(existing) < 400 else terminal_status(existing), request)
+                return receipt_response(existing, terminal_status(existing), request,
+                                        restricted=authorization_is_restricted(auth, data['ranch_id']))
             if data['kind'] in ('TREATMENT_CREATE', 'TREATMENT_BATCH_CREATE'):
                 clinical_fields = {'retiro_carne_dias', 'retiro_leche_dias'} & data['payload'].keys()
                 if clinical_fields:
                     raise ValidationError({field: 'La validación profesional de retiros requiere la ruta en línea.'
                                            for field in sorted(clinical_fields)})
-            ranch_id = data["ranch_id"]
-            if str(ranch_id) not in auth.effective_permissions:
-                raise PermissionDenied()
             kind = data["kind"]
             permission = KIND_PERMISSION[kind]
             snapshot_permissions = auth.effective_permissions.get(str(ranch_id), [])
-            if permission.value not in snapshot_permissions:
+            snapshot = auth.context_snapshot.get(str(ranch_id), {})
+            if (permission.value not in snapshot_permissions or
+                    (snapshot and KIND_INPUT[kind][2] not in snapshot.get('sections', []))):
                 raise PermissionDenied("El permiso no estaba incluido en la autorización offline.")
+            if (kind == 'BIRTH_CREATE' and data.get('declared_evidence')
+                    and (PermissionCode.BIRTH_ATTACH_EVIDENCE.value not in snapshot_permissions
+                         or 'BIRTHS' not in snapshot.get('sections', []))):
+                raise PermissionDenied('La autorización no incluía el permiso de adjuntar evidencia al parto.')
             declared = context.get('declared_at')
             reference = auth.server_reference_at
             interval = capture_interval(auth, context)
@@ -149,28 +164,38 @@ class OperationsView(APIView):
                 check_historical_cutoffs(auth, ranch_id, interval)
             except PermissionDenied:
                 cutoff_error = {'code': 'PERMISSION_DENIED', 'http_status': 403}
-            try:
-                from apps.core.models import Ranch
-                ranch = Ranch.objects.get(pk=ranch_id)
-            except Ranch.DoesNotExist:
-                raise PermissionDenied()
-            validate_references(data, auth)
             access = evaluate_access(request.user, Scope(ScopeKind.RANCH, ranch_id), permission,
                 section=KIND_INPUT[kind][2], session=request.acting_session, now=now,
                 accreditation_reader=DatabaseAccreditationReader())
+            restricted = authorization_is_restricted(auth, ranch_id)
+            links = queue_links(data)
+            safe_error, http_status = cutoff_error, 403 if cutoff_error else 202
+            if cutoff_error is None and access.allowed and not restricted:
+                if links and dependency_rejected(request.user, ranch_id, links):
+                    safe_error = {'code': 'VALIDATION_ERROR', 'http_status': 400, 'details': [
+                        {'field': 'depends_on_operation_ids', 'code': 'INVALID_VALUE',
+                         'message': 'Se rechazó una captura necesaria para esta operación.'}]}
+                    http_status = 400
+                else:
+                    validate_references(data, auth)
             review_data = {'kind': kind, 'ranch_id': str(ranch_id),
                 'resource_id': str(data['resource_id']) if data['resource_id'] else None,
                 'fecha_efectiva': data['fecha_efectiva'].isoformat(), 'payload': data['payload']}
-            op, safe_error, http_status = None, cutoff_error, 403 if cutoff_error else 202
+            if safe_error is None:
+                from apps.core.domain import json_data
+                review_data['capture_context'] = json_data(context)
+            op = None
             conflict_detail = None
             review_reasons = []
-            if safe_error is None and may_apply(auth, ranch_id, interval, access, now):
+            if (safe_error is None and not restricted and may_apply(auth, ranch_id, interval, access, now)
+                    and not crosses_birth_cutoff(kind, ranch, interval)):
                 try:
                     # A known business rejection rolls back facts before its durable receipt.
                     with transaction.atomic():
                         from .conflicts import prepare_capture
                         execution = prepare_capture(request.user, data)
-                        result, http_status = apply_capture(request, execution)
+                        captured = interval[0] + (interval[1] - interval[0]) / 2
+                        result, http_status = apply_capture(request, execution, captured_at=captured)
                         op = Operacion.objects.get(author=request.user, operation_id=data['operation_id'])
                         # A disjoint-field merge rebases execution only; retain
                         # the exact submitted identity for every later replay.
@@ -183,19 +208,13 @@ class OperationsView(APIView):
                         op.save(update_fields=['status', 'response_data', 'base_version', 'normalized_fingerprint'])
                 except APIException as exc:
                     conflict_detail = getattr(exc, 'conflict', None)
-                    if exc.status_code >= 500 or exc.status_code == 401:
+                    if exc.status_code not in (400, 403, 404, 409):
                         raise
                     if exc.status_code == 403:
                         review_reasons.append('access_changed_during_delivery')
                         http_status = 202
                     else:
                         http_status = 409 if exc.status_code == 409 else 400
-                        code = getattr(exc, 'default_code', '')
-                        if exc.status_code == 400:
-                            code = 'VALIDATION_ERROR'
-                        elif exc.status_code == 404:
-                            code = 'VALIDATION_ERROR'
-                        safe_error = {'code': code, 'http_status': http_status}
                         durable = getattr(exc, 'operation', None)
                         if durable is not None and durable.safe_error:
                             # A birth wrapper may already have classified the
@@ -203,10 +222,11 @@ class OperationsView(APIView):
                             # Retain its public code instead of the subclass's
                             # generic default_code (for example folio conflict).
                             safe_error = dict(durable.safe_error)
-                            safe_error['http_status'] = http_status
-                        if exc.status_code == 400:
-                            from apps.core.exceptions import validation_issues
-                            safe_error['details'] = list(validation_issues(exc.detail))
+                        else:
+                            exception = ValidationError() if exc.status_code == 404 else exc
+                            error_response = api_exception_handler(exception, {'request': request})
+                            safe_error = error_response.data['error']
+                        safe_error = {**safe_error, 'http_status': http_status}
             else:
                 review_reasons.append('historical_or_uncertain_capture')
             if interval is None:
@@ -222,8 +242,11 @@ class OperationsView(APIView):
                             status=('CONFLICT' if http_status == 409 else 'REJECTED') if safe_error else 'UNDER_REVIEW',
                             received_at=timezone.now(), base_version=data['base_version'],
                             resource_id=data['resource_id'], offline_authorization=auth, safe_error=safe_error,
-                            response_data={'review_data': review_data, 'conflict': conflict_detail})
+                            response_data={'review_data': review_data if cutoff_error is None else None,
+                                           'conflict': conflict_detail})
                     op.device_id, op.offline_authorization = request.auth.device_id, auth
+                    op.queue_links = links
+                    op.declared_evidence = data.get('declared_evidence', [])
                     from .idempotency import business_evidence_pending
                     op.pending_evidence = business_evidence_pending(op)
                     if op.pending_evidence and op.status == 'CONFIRMED':
@@ -233,9 +256,8 @@ class OperationsView(APIView):
                     op.boot_context_id, op.time_confidence = context.get('boot_context_id'), context.get('time_confidence')
                     op.save(update_fields=['device_id', 'offline_authorization', 'declared_client_at',
                         'server_reference_at', 'monotonic_elapsed_ms', 'boot_context_id', 'time_confidence',
-                        'pending_evidence', 'status'])
-                    from .restricted import delivery_is_restricted
-                    if delivery_is_restricted(op):
+                        'pending_evidence', 'queue_links', 'declared_evidence', 'status', 'updated_at'])
+                    if restricted:
                         review_reasons.extend(('restricted_channel', 'purge_local_copy_after_durable_receipt'))
                     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion='CREATE',
                         actor=request.user, operacion=op, despues={'operation_id': str(op.operation_id),
@@ -243,12 +265,14 @@ class OperationsView(APIView):
                             'resource_id': review_data['resource_id'], 'fecha_efectiva': review_data['fecha_efectiva'],
                             'status': op.status, 'review_reasons': review_reasons}, version_despues=1)
             except IntegrityError:
+                if op is not None:
+                    raise
                 existing = Operacion.objects.filter(author=request.user, operation_id=data['operation_id']).first()
                 if existing is None:
                     raise
                 if not matches_sync_operation(existing, data):
                     raise IdempotencyConflict()
-                return receipt_response(existing, terminal_status(existing), request)
+                return receipt_response(existing, terminal_status(existing), request, restricted=restricted)
         return receipt_response(op, http_status, request)
 
 
@@ -263,6 +287,51 @@ class OperationReceiptView(APIView):
         if op is None:
             raise Http404
         return receipt_response(op, 200, request)
+
+
+class HistoricalReviewListView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request):
+        from apps.core.domain import UUID4Field
+        from apps.core.pagination import StrictPageNumberPagination
+        from .idempotency import ONLINE_KINDS
+        from .reviews import require_reviewer, review_summary
+        field = UUID4Field()
+        self.query_param_validators = {'ranch_id': field.run_validation}
+        ranch_id = field.run_validation(request.query_params.get('ranch_id'))
+        allowed = []
+        for kind in KIND_INPUT:
+            try:
+                require_reviewer(request.user, ranch_id, kind)
+            except (PermissionDenied, Http404):
+                continue
+            except APIException as exc:
+                if exc.status_code == 404:
+                    continue
+                raise
+            allowed.append(ONLINE_KINDS[kind])
+        if not allowed:
+            raise Http404
+        candidates = Operacion.objects.filter(ranch_id=ranch_id, offline_authorization__isnull=False,
+            status='UNDER_REVIEW', kind__in=allowed, response_data__review_data__kind__isnull=False,
+            reviewed_capture_at__isnull=True).select_related('author').order_by('received_at', 'pk')
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(candidates, request, view=self)
+        return paginator.get_paginated_response([review_summary(row) for row in page])
+
+
+class HistoricalReviewResolveView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, review_id):
+        from .reviews import ReviewDecision, resolve_review
+        incoming = ReviewDecision(data=request.data)
+        incoming.is_valid(raise_exception=True)
+        return Response({'success': True, 'data': resolve_review(request, review_id, incoming.validated_data),
+                         'meta': {}})
 
 
 class ConflictListView(APIView):
@@ -287,4 +356,5 @@ class ConflictResolveView(APIView):
         from .conflicts import ResolutionInput, resolve_conflict
         incoming = ResolutionInput(data=request.data)
         incoming.is_valid(raise_exception=True)
-        return Response({'success': True, 'data': resolve_conflict(request, operation_id, incoming.validated_data)})
+        return Response({'success': True, 'data': resolve_conflict(request, operation_id, incoming.validated_data),
+                         'meta': {}})

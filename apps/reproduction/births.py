@@ -1,5 +1,7 @@
 """Parto y crías por la ruta del producto: una transacción y un resultado durable (API-021)."""
+from zoneinfo import ZoneInfo
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 from apps.accounts.access_policy import PermissionCode
@@ -9,7 +11,7 @@ from apps.animals.models import EstanciaAnimal, Faltante
 from apps.core.domain import (
     actor_stay, metadata, json_data, ranch_today, require_access, require_responsible, evidence_for,
 )
-from apps.core.exceptions import IdempotencyConflict
+from apps.core.exceptions import IdempotencyConflict, StateConflict
 from apps.ranches.services import lock_ranch, confirm_operation, audit_snapshot, base_data
 from apps.synchronization.models import Operacion
 from apps.synchronization.services import fingerprint_payload
@@ -36,6 +38,39 @@ DECLARABLE_MISSING = {
 }
 
 
+def offspring_without_birth_evidence(birth_ids):
+    from apps.animals.models import Animal
+    from apps.storage.models import EvidenceLink
+    linked = EvidenceLink.objects.filter(birth_id=OuterRef('birth_id'), ranch_id=OuterRef('birth__ranch_id'),
+        file__ranch_id=OuterRef('birth__ranch_id'), purpose='BIRTH', file__purpose='BIRTH',
+        file__status='AVAILABLE', unlinked_at__isnull=True)
+    available = Animal.evidence.through.objects.filter(
+        animal_id=OuterRef('animal_id'), evidencefile__purpose='BIRTH', evidencefile__status='AVAILABLE',
+        evidencefile__ranch_id=OuterRef('birth__ranch_id'), evidencefile__links__isnull=True)
+    return CriaParto.objects.filter(birth_id__in=birth_ids).exclude(animal__registry_status='ANNULLED').filter(
+        ~Exists(linked), ~Exists(available))
+
+
+def capture_evidence(actor, ranch_id, file_ids, *, import_unit_id=None, review_id=None):
+    files = evidence_for(ranch_id, file_ids, ['BIRTH'])
+    if any(file.uploader_id != actor.pk for file in files):
+        raise ValidationError({'evidence_ids': 'La evidencia no pertenece a la captura autorizada.'})
+    if files:
+        from apps.imports.models import ImportBirthEvidence
+
+        staged = ImportBirthEvidence.objects.filter(file_id__in=file_ids)
+        authorized = staged.filter(unit__simulation__ranch_id=ranch_id, unit__simulation__actor=actor)
+        if import_unit_id is not None:
+            authorized = authorized.filter(unit_id=import_unit_id, unit__status='VALID', unit__result_resource_id__isnull=True)
+        elif review_id is not None:
+            authorized = authorized.filter(unit__status='NEEDS_REVIEW', unit__result_resource_id=review_id)
+        else:
+            authorized = authorized.none()
+        if staged.exclude(pk__in=authorized.values('pk')).exists():
+            raise ValidationError({'evidence_ids': 'La evidencia está asignada a otra captura.'})
+    return files
+
+
 def receipt_for(operation):
     """Acuse de ADR-005: la base común, sin el expediente.
 
@@ -43,27 +78,21 @@ def receipt_for(operation):
     El estado dice cómo está hoy esa entrega: en revisión, confirmada o confirmada con la
     evidencia del parto todavía pendiente (alguna de sus crías no tiene evidencia de parto).
     """
-    if operation.status in ('REJECTED', 'CONFLICT'):
-        status = operation.status
-    elif operation.kind == 'BIRTH_REVIEW':
+    status = operation.status
+    resource_id, resource_version = operation.resource_id, operation.resource_version
+    birth_id = None
+    if operation.kind == 'BIRTH_REVIEW':
         review = BirthReview.objects.filter(pk=operation.resource_id).first()
         status = review.status if review else 'UNDER_REVIEW'
         if review and review.admitted_birth_id:
-            children = CriaParto.objects.filter(birth_id=review.admitted_birth_id)
-            status = 'EVIDENCE_PENDING' if children.exclude(
-                animal__evidence__purpose='BIRTH', animal__evidence__status='AVAILABLE').exists() else 'CONFIRMED'
-    else:
-        children = CriaParto.objects.filter(birth_id=operation.resource_id)
-        complete = children.exists() and not children.exclude(
-            animal__evidence__purpose='BIRTH', animal__evidence__status='AVAILABLE').exists()
-        status = 'CONFIRMED' if complete else 'EVIDENCE_PENDING'
-    resource_id, resource_version = operation.resource_id, operation.resource_version
-    if operation.kind == 'BIRTH_REVIEW':
-        review = BirthReview.objects.filter(pk=operation.resource_id).select_related('admitted_birth', 'first_birth').first()
-        if review and review.admitted_birth_id:
-            resource_id, resource_version = review.admitted_birth_id, review.admitted_birth.version
+            birth_id = resource_id = review.admitted_birth_id
+            resource_version = (operation.response_data or {}).get('version', 1)
         elif review and review.decision == 'LINK_DUPLICATE' and review.first_birth_id:
-            resource_id, resource_version = review.first_birth_id, review.first_birth.version
+            resource_id, resource_version = review.first_birth_id, review.first_version_reviewed
+    elif status in ('CONFIRMED', 'EVIDENCE_PENDING'):
+        birth_id = resource_id
+    if birth_id is not None:
+        status = 'EVIDENCE_PENDING' if offspring_without_birth_evidence([birth_id]).exists() else 'CONFIRMED'
     return {
         'operation_id': str(operation.operation_id), 'status': status,
         'received_at': instant(operation.received_at),
@@ -94,11 +123,18 @@ def _visible(actor, ranch_id, body):
     return {**body, 'crias': [permitted_detail(actor, ranch_id, child, visibility) for child in body['crias']]}
 
 
-def _replay(actor, previous, ranch, fingerprint):
+def _replay(actor, previous, ranch, fingerprint, values):
     """Mismo `operation_id`: devuelve el resultado guardado sin volver a ejecutar ni a validar."""
-    if (previous.kind not in BIRTH_KINDS or previous.ranch_id != ranch.pk
-            or previous.normalized_fingerprint != fingerprint or previous.response_data is None):
+    if previous.kind not in BIRTH_KINDS or previous.ranch_id != ranch.pk or previous.response_data is None:
         raise IdempotencyConflict()
+    if previous.normalized_fingerprint != fingerprint:
+        from apps.synchronization.idempotency import matches_sync_operation
+        if not matches_sync_operation(previous, {
+                'operation_id': values['operation_id'], 'ranch_id': ranch.pk, 'kind': 'BIRTH_CREATE',
+                'base_version': None, 'resource_id': values['madre_id'],
+                'payload': json_data({key: value for key, value in values.items() if key != 'operation_id'}),
+        }):
+            raise IdempotencyConflict()
     if previous.status in ('REJECTED', 'CONFLICT'):
         raise DurableBirthError(previous)
     if previous.kind == 'BIRTH_REVIEW':
@@ -108,13 +144,17 @@ def _replay(actor, previous, ranch, fingerprint):
     return _visible(actor, ranch.pk, previous.response_data), BIRTH_KINDS[previous.kind], receipt_for(previous)
 
 
-def _missing_data(animal):
+def _missing_data(animal, declared):
+    positions = {'peso_nacimiento_kg' if item['field'] in WEIGHT_FIELDS else item['field']: index
+                 for index, item in enumerate(declared)}
+    rows = animal.faltantes.select_related('responsable').order_by('recorded_at', 'pk')
+    rows = sorted(rows, key=lambda item: positions.get(PUBLIC_MISSING_FIELD.get(item.field, item.field), len(positions)))
     return [{
         'field': PUBLIC_MISSING_FIELD.get(item.field, item.field), 'motivo': item.motivo,
         'responsable_id': str(item.responsable.public_id),
         'status': item.status, 'recorded_at': instant(item.recorded_at),
         'resolved_at': instant(item.resolved_at), 'resolution_reason': item.resolution_reason or None,
-    } for item in animal.faltantes.select_related('responsable').order_by('recorded_at', 'pk')]
+    } for item in rows]
 
 
 def birth_data(actor, ranch, birth, values):
@@ -129,10 +169,11 @@ def birth_data(actor, ranch, birth, values):
     offspring = []
     for child in children:
         stay = stays[child.animal_id]
+        declared = values['crias'][order[str(child.client_ref)]].get('faltantes', ())
         offspring.append({
             **animal_data(stay, cut),
             'created_at': instant(child.animal.created_at), 'updated_at': instant(child.animal.updated_at),
-            'fecha_ingreso': stay.entry_date, 'faltantes': _missing_data(child.animal),
+            'fecha_ingreso': stay.entry_date, 'faltantes': _missing_data(child.animal, declared),
             'evidence_ids': sorted(str(pk) for pk in child.animal.evidence.values_list('pk', flat=True)),
         })
     return json_data({
@@ -147,8 +188,18 @@ def birth_data(actor, ranch, birth, values):
     })
 
 
+def validate_mother(ranch, mother, day):
+    if mother.sex != 'FEMALE' or day > ranch_today(ranch):
+        raise ValidationError({'madre_id': 'La madre o la fecha no corresponde al parto.'})
+    if (mother.registry_status in ('ANNULLED', 'UNDER_REVIEW')
+            or (mother.birth_date and mother.birth_date > day)
+            or CriaParto.objects.filter(animal=mother, birth_condition='STILLBORN').exists()
+            or mother.facts.filter(kind='DEATH', annulled=False, effective_date__lte=day).exists()):
+        raise StateConflict()
+
+
 @transaction.atomic
-def _submit(actor, ranch_id, values, device_id, request_id):
+def _submit(actor, ranch_id, values, device_id, request_id, *, captured_at=None, import_unit_id=None):
     """Devuelve `(data, estado HTTP, acuse)`. Todo lo que escribe se confirma o se revierte junto."""
     _advisory_lock('birth-submit', f'{actor.pk}:{values["operation_id"]}')
     ranch = lock_ranch(ranch_id)
@@ -160,6 +211,8 @@ def _submit(actor, ranch_id, values, device_id, request_id):
     fingerprint = fingerprint_payload(normalized)
     previous = Operacion.objects.filter(author=actor, operation_id=values['operation_id']).first()
     if previous is not None:
+        if previous.ranch_id != ranch.pk:
+            raise IdempotencyConflict()
         # API-028 shares the operation registry with the online route. A historical
         # delivery already received for review must never execute the birth twice.
         if getattr(previous, 'offline_authorization_id', None):
@@ -169,26 +222,28 @@ def _submit(actor, ranch_id, values, device_id, request_id):
                 if previous.status in ('REJECTED', 'CONFLICT'):
                     raise DurableBirthError(previous)
                 return pending, delivery_status(previous), dict(pending)
-        return _replay(actor, previous, ranch, fingerprint)
+        return _replay(actor, previous, ranch, fingerprint, values)
+    return process_birth(actor, ranch, values, device_id, request_id, captured_at=captured_at, import_unit_id=import_unit_id)
+
+
+def process_birth(actor, ranch, values, device_id, request_id, *, authority=None,
+                  resolve_responsible=require_responsible, pending_operation=None, captured_at=None, import_unit_id=None):
+    """Called inside the authorized, ranch-locked write or historical review transaction."""
+    ranch_id = ranch.pk
+    normalized = json_data({k: v for k, v in values.items() if k != 'operation_id'})
     _advisory_lock('parentage-graph', 'global')
-    stay = actor_stay(actor, ranch_id, values['madre_id'], PermissionCode.BIRTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='BIRTHS')
-    if stay.animal.sex != 'FEMALE' or values['fecha_efectiva'] > ranch_today(ranch):
-        raise ValidationError({'madre_id': 'La madre o la fecha no corresponde al parto.'})
-    if (stay.animal.registry_status in ('ANNULLED', 'UNDER_REVIEW')
-            or (stay.animal.birth_date and stay.animal.birth_date > values['fecha_efectiva'])
-            or CriaParto.objects.filter(animal=stay.animal, birth_condition='STILLBORN').exists()
-            or stay.animal.facts.filter(kind='DEATH', annulled=False,
-                effective_date__lte=values['fecha_efectiva']).exists()):
-        from apps.core.exceptions import StateConflict
-        raise StateConflict()
-    responsible = require_responsible(ranch_id, values['responsable_id'])
-    files = evidence_for(ranch_id, values.get('evidence_ids', []), ['BIRTH'])
-    today = ranch_today(ranch)
+    stay = actor_stay(authority or actor, ranch_id, values['madre_id'], PermissionCode.BIRTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='BIRTHS')
+    validate_mother(ranch, stay.animal, values['fecha_efectiva'])
+    responsible = resolve_responsible(ranch_id, values['responsable_id'])
+    files = capture_evidence(actor, ranch_id, values.get('evidence_ids', []), import_unit_id=import_unit_id)
+    capture_day = captured_at.astimezone(ZoneInfo(ranch.timezone)).date() if captured_at else ranch_today(ranch)
+    if values['fecha_efectiva'] > capture_day:
+        raise ValidationError({'fecha_efectiva': 'El parto no podía haber ocurrido al capturar.'})
     from apps.associations.services import q_viva
     affiliated = Afiliacion.objects.filter(ranch=ranch).filter(q_viva(timezone.now())).exists()
     from .duplicates import find_first
     first_birth, first_review, basis = find_first(ranch, stay.animal, values['fecha_efectiva'], values.get('gestacion_id'))
-    institutional = affiliated and (values['fecha_efectiva'].replace(day=1) != today.replace(day=1) or not values.get('gestacion_id'))
+    institutional = affiliated and (values['fecha_efectiva'].replace(day=1) != capture_day.replace(day=1) or not values.get('gestacion_id'))
     reason = 'POSSIBLE_DUPLICATE' if basis else ('INSTITUTIONAL_REVIEW' if institutional else None)
     if reason:
         if values.get('reservation_id'):
@@ -197,15 +252,22 @@ def _submit(actor, ranch_id, values, device_id, request_id):
         review = BirthReview.objects.create(**metadata(actor), ranch=ranch, mother=stay.animal, reason=reason, payload=normalized,
             first_birth=first_birth, first_review=first_review, match_basis=basis, institutional_review=institutional)
         body = {'id': str(review.pk), 'version': review.version, 'status': 'UNDER_REVIEW', 'motivo_revision': reason}
-        op = confirm_operation(actor, ranch, 'BIRTH_REVIEW', values, fingerprint, review, body)
+        if pending_operation is None:
+            op = confirm_operation(actor, ranch, 'BIRTH_REVIEW', values, fingerprint_payload(normalized), review, body)
+        else:
+            op = pending_operation
+            op.kind, op.resource_id, op.resource_version = 'BIRTH_REVIEW', review.pk, review.version
+            op.save(update_fields=['kind', 'resource_id', 'resource_version', 'updated_at'])
         audit_snapshot(review, 'CREATE', actor, ranch, op, request_id, {'status': review.status, 'reason': reason})
         return body, 202, receipt_for(op)
     body, birth, op = register_birth(actor, ranch, stay.animal, values, device_id, responsible, files,
-        operation_id=values['operation_id'], reservation_id=values.get('reservation_id'))
-    return _visible(actor, ranch.pk, body), 201, receipt_for(op)
+        operation_id=values['operation_id'], reservation_id=values.get('reservation_id'),
+        resolve_responsible=resolve_responsible, pending_operation=pending_operation, authority=authority)
+    return _visible(authority or actor, ranch.pk, body), 201, receipt_for(op)
 
 
-def register_birth(actor, ranch, mother, values, device_id, responsible, files, *, operation_id, reservation_id=None):
+def register_birth(actor, ranch, mother, values, device_id, responsible, files, *, operation_id, reservation_id=None,
+                   resolve_responsible=require_responsible, pending_operation=None, authority=None):
     """Single atomic admission path for initial capture and authorized review resolution."""
     ranch_id = ranch.pk
     fingerprint = fingerprint_payload(json_data({k: v for k, v in values.items() if k != 'operation_id'}))
@@ -215,7 +277,7 @@ def register_birth(actor, ranch, mother, values, device_id, responsible, files, 
         check_catalogs(child)
         missing, fields = [], set()
         for item in child.get('faltantes', []):
-            person = require_responsible(ranch_id, item['responsable_id'])
+            person = resolve_responsible(ranch_id, item['responsable_id'])
             missing.append({**item, 'responsable_id': person.pk})
             # Un faltante declarado se guarda o se rechaza: no se acepta para después perderlo.
             field = 'peso_nacimiento_kg' if item['field'] in WEIGHT_FIELDS else item['field']
@@ -238,7 +300,7 @@ def register_birth(actor, ranch, mother, values, device_id, responsible, files, 
     try:
         birth_id, version, op = create_birth_atomic(author=actor, device_id=device_id, ranch=ranch, mother=mother,
             payload=payload, operation_id=operation_id, reservation_id=reservation_id,
-            fingerprint=fingerprint)
+            fingerprint=fingerprint, pending_operation=pending_operation, authority=authority)
     except BirthDomainError as exc:
         from apps.core.exceptions import AnimalFolioConflict, StateConflict
         if exc.code == 'ANIMAL_FOLIO_CONFLICT':
@@ -250,6 +312,10 @@ def register_birth(actor, ranch, mother, values, device_id, responsible, files, 
         from apps.core.domain import domain_error
         domain_error(exc)
     birth = Parto.objects.select_related('responsible').get(pk=birth_id)
+    if files:
+        from apps.storage.models import EvidenceLink
+        EvidenceLink.objects.bulk_create([EvidenceLink(**metadata(actor), file=file, ranch=ranch,
+            purpose='BIRTH', birth=birth, linked_at=op.received_at) for file in files])
     for child in birth.crias.select_related('animal'):
         child.animal.evidence.add(*files)
         for field, motive, person in declared.get(str(child.client_ref), []):
@@ -273,7 +339,7 @@ class DurableBirthError(APIException):
         super().__init__(detail=operation.safe_error['message'], code=self.default_code)
 
 
-def submit(actor, ranch_id, values, device_id, request_id):
+def submit(actor, ranch_id, values, device_id, request_id, *, captured_at=None, import_unit_id=None):
     """Keep known failures durable; unexpected failures still roll back all writes.
 
     The inner savepoint contains the whole birth. Only after its rollback can an
@@ -285,7 +351,8 @@ def submit(actor, ranch_id, values, device_id, request_id):
         ranch = lock_ranch(ranch_id)
         require_access(actor, ranch_id, PermissionCode.BIRTH_CAPTURE, section='BIRTHS')
         try:
-            return _submit(actor, ranch_id, values, device_id, request_id)
+            return _submit(actor, ranch_id, values, device_id, request_id,
+                           captured_at=captured_at, import_unit_id=import_unit_id)
         except DurableBirthError:
             raise
         except APIException as exc:
@@ -313,6 +380,7 @@ def submit(actor, ranch_id, values, device_id, request_id):
             from apps.auditing.services import ContextoAuditoria, ambito_rancho
             ContextoAuditoria(ambito=ambito_rancho(ranch), actor=actor, accion='CREATE',
                 operacion=rejected, request_id=request_id).registrar(rejected,
+                    antes=None, version_antes=None,
                     despues={'kind': rejected.kind, 'status': rejected.status, 'error_code': safe['code']},
                     version_despues=rejected.version)
     # Raise outside this transaction: the HTTP error must not undo its receipt.

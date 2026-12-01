@@ -176,10 +176,25 @@ PROFILE_CATALOG['1.1'] = {
 _technical_permissions = PROFILE_CATALOG['1.0']['EVALUATOR_TECH'].max_permissions - {
     PermissionCode.REPRODUCTION_VALIDATE_APTITUDE,
 }
+PROFILE_CATALOG['1.1']['WORKER'] = ProfileVersion('1.1', PROFILE_CATALOG['1.0']['WORKER'].max_permissions | {
+    PermissionCode.ANIMAL_EDIT_DIRECT, PermissionCode.CORRECTION_REQUEST,
+}, False)
 PROFILE_CATALOG['1.0']['EVALUATOR_TECH'] = ProfileVersion('1.0', frozenset(_technical_permissions), True)
 PROFILE_CATALOG['1.1']['EVALUATOR_TECH'] = ProfileVersion('1.1', frozenset(_technical_permissions | {
     PermissionCode.AFFILIATION_RESOLVE, PermissionCode.CORRECTION_RESOLVE,
+    PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
 }), True)
+_administrative_permissions = PROFILE_CATALOG['1.0']['ASSOCIATION_ADMIN'].max_permissions
+PROFILE_CATALOG['1.1']['ASSOCIATION_ADMIN'] = ProfileVersion('1.1', _administrative_permissions | {
+    PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ, PermissionCode.BIRTH_READ,
+    PermissionCode.HEALTH_READ, PermissionCode.FINANCE_READ, PermissionCode.FINANCE_VIEW,
+}, False)
+
+_OPTIONAL_SHARED_PERMISSIONS = {
+    PermissionCode.FINANCE_VIEW: 'FINANCE',
+    PermissionCode.FINANCE_READ: 'FINANCE',
+    PermissionCode.HEALTH_READ: 'HEALTH',
+}
 
 
 # Restricted/amplified examples demonstrate versioned ceilings; 1.1 never grants
@@ -374,7 +389,7 @@ def evaluate_access(
         if association_id is not None:
             afiliaciones = afiliaciones.filter(association_id=association_id)
         activa = afiliaciones.filter(
-            status__in=("ACTIVE", "WITHDRAWAL_PENDING"),
+            status__in=("ACTIVE", "WITHDRAWAL_PENDING"), active_from__lte=now,
         ).filter(
             Q(withdrawal_due_at__isnull=True) | Q(withdrawal_due_at__gt=now),
         ).first()
@@ -420,6 +435,7 @@ def evaluate_access(
                     user=actor,
                     scope_type="ASSOCIATION",
                     status="ACTIVE",
+                    association__status="ACTIVE",
                 ).order_by("pk")
                 if offline_capture is not None or vinculo_is_active(candidate, now)
             ]
@@ -455,7 +471,9 @@ def evaluate_access(
                 if has_ended_affiliation:
                     return _decision(False, 403, "PERMISSION_DENIED", "affiliation_ended")
     elif scope.kind is ScopeKind.ASSOCIATION:
-        vinculos = Vinculo.objects.filter(user=actor, scope_type="ASSOCIATION", association_id=scope.id)
+        association_statuses = ("ACTIVE", "SUSPENDED") if permission is PermissionCode.AFFILIATION_RESOLVE else ("ACTIVE",)
+        vinculos = Vinculo.objects.filter(user=actor, scope_type="ASSOCIATION", association_id=scope.id,
+                                          association__status__in=association_statuses)
         vinculo = next((v for v in vinculos if vinculo_is_active(v, now)), None)
         afiliacion = None
     else:
@@ -511,6 +529,7 @@ def evaluate_access(
                     scope_type="ASSOCIATION",
                     profile=ProfileCode.ASSOCIATION_VET.value,
                     status="ACTIVE",
+                    association__status="ACTIVE",
                 ).order_by("pk")
                 if vinculo_is_active(candidate, now)
                 and candidate.delegated_ranches.filter(pk=ranch_id).exists()
@@ -561,7 +580,9 @@ def evaluate_access(
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_delegated", effective, vinculo.access_revision)
 
         base_sections = {"IDENTIFICATION", "INVENTORY", "BIRTHS", "FILIATION", "PROCEDURES"}
-        allowed_sections = base_sections | set((afiliacion.shared_sections or []) if afiliacion else [])
+        allowed_sections = base_sections
+        if afiliacion is not None and afiliacion.status != "WITHDRAWAL_PENDING":
+            allowed_sections |= set(afiliacion.shared_sections or [])
 
         if archive_requested:
             period_contains_event = (
@@ -576,11 +597,12 @@ def evaluate_access(
                 return _decision(False, 404, "NOT_FOUND", "affiliation_ended", effective, vinculo.access_revision)
             return _decision(True, 200, None, "frozen_archive_allowed", effective, vinculo.access_revision)
 
-        if vinculo.profile in (ProfileCode.ASSOCIATION_VET.value, ProfileCode.EVALUATOR_TECH.value):
+        if vinculo.scope_type == "ASSOCIATION" or vinculo.profile == ProfileCode.ASSOCIATION_VET.value:
             if afiliacion is None:
                 return _decision(False, 404, "NOT_FOUND", "affiliation_not_active", effective, vinculo.access_revision)
             if afiliacion.status in ("ACTIVE", "WITHDRAWAL_PENDING"):
-                if section is not None and section not in allowed_sections:
+                required_sections = {section, _OPTIONAL_SHARED_PERMISSIONS.get(permission)} - {None}
+                if not required_sections <= allowed_sections:
                     return _decision(False, 404, "NOT_FOUND", "section_not_shared", effective, vinculo.access_revision)
 
         if afiliacion is not None and afiliacion.status == "ENDED" and (

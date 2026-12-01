@@ -65,8 +65,11 @@ class PrivacyTreatmentRecord(models.Model):
     """Immutable disposition identity; replay counters are the only mutable fields."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     privacy_request = models.OneToOneField(
-        PrivacyRequest, on_delete=models.PROTECT, related_name='treatment_record',
+        PrivacyRequest, on_delete=models.PROTECT, related_name='treatment_record', null=True,
     )
+    # A restored database may predate the request itself. Keep its signed technical
+    # disposition recoverable without reconstructing personal data or a fictitious request.
+    recovery_data = models.JSONField(default=dict, editable=False)
     target_user_id = models.UUIDField(db_index=True)
     treatment_kind = models.CharField(max_length=32)
     applied_at = models.DateTimeField(default=timezone.now, editable=False)
@@ -79,7 +82,7 @@ class PrivacyTreatmentRecord(models.Model):
     def save(self, *args, **kwargs):
         if not self._state.adding:
             original = type(self).objects.get(pk=self.pk)
-            immutable = ('privacy_request_id', 'target_user_id', 'treatment_kind', 'applied_at', 'digest_sha256')
+            immutable = ('privacy_request_id', 'recovery_data', 'target_user_id', 'treatment_kind', 'applied_at', 'digest_sha256')
             if any(getattr(original, name) != getattr(self, name) for name in immutable):
                 raise ValueError('La disposición de privacidad es inmutable.')
         super().save(*args, **kwargs)

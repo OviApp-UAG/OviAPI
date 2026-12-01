@@ -3,6 +3,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from apps.animals.models import Corral, Medicion
@@ -49,6 +50,8 @@ class ReviewedConcurrencyTests(APITestCase):
         self.assertEqual(repeated.status_code, 200, repeated.data)
         self.assertEqual(repeated.data['data'], accepted.data['data'])
         self.assertEqual(CorralAssignment.objects.count(), 1)
+        resolution = Operacion.objects.get(author=self.user, operation_id=values['operation_id'])
+        self.assertEqual(resolution.queue_links, {'supersedes_operation_id': data['operation_id']})
 
     def test_disjoint_version_change_merges_only_with_complete_audit_history(self):
         corral, data = self.corral_capture()
@@ -120,6 +123,68 @@ class ReviewedBatchTests(APITestCase):
         self.assertEqual(response.data['data']['rejected'], 1)
         self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 1)
 
+    def test_out_of_order_dependency_waits_then_replays_without_duplicate(self):
+        first = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        second = self.envelope('WEIGHT_CREATE', self.event(peso_kg=26))
+        second['depends_on_operation_ids'] = [first['operation_id']]
+        response = self.client.post('/api/v1/sync/batches/', {'operations': [second, first]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        result = response.data['data']
+        self.assertEqual([row['status'] for row in result['results']], ['WAITING', 'CONFIRMED'])
+        self.assertEqual(result['waiting'], 1)
+        self.assertFalse(result['is_complete'])
+        self.assertFalse(Operacion.objects.filter(author=self.user, operation_id=second['operation_id']).exists())
+        self.assertEqual(self.send(second).status_code, 201)
+        self.assertEqual(self.send(second).status_code, 201)
+        changed = self.send({**second, 'depends_on_operation_ids': []})
+        self.assertEqual(changed.status_code, 409, changed.data)
+        self.assertEqual(changed.data['error']['code'], 'IDEMPOTENCY_CONFLICT')
+        self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 2)
+
+    def test_rejected_dependency_has_durable_rejection_and_correction_has_new_identity(self):
+        previous = Operacion.objects.create(author=self.user, ranch=self.ranch,
+            device_id=self.session.device_id, operation_id=uuid4(), kind='WEIGHT_CREATE',
+            normalized_fingerprint='f'*64, status='REJECTED', received_at=self.auth.issued_at)
+        original = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        original['depends_on_operation_ids'] = [str(previous.operation_id)]
+        rejected = self.send(original)
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        self.assertEqual(rejected.data['meta']['receipt']['status'], 'REJECTED')
+        self.assertEqual(self.send(original).data['meta']['receipt'], rejected.data['meta']['receipt'])
+        correction = self.envelope('WEIGHT_CREATE', self.event(peso_kg=26))
+        correction['supersedes_operation_id'] = original['operation_id']
+        self.assertEqual(self.send(correction).status_code, 201)
+        self.assertEqual(self.send(correction).status_code, 201)
+        self.assertEqual(Operacion.objects.get(operation_id=correction['operation_id']).queue_links,
+                         {'supersedes_operation_id': original['operation_id']})
+        self.assertEqual(Operacion.objects.get(operation_id=original['operation_id']).status, 'REJECTED')
+        self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 1)
+
+    def test_foreign_predecessor_is_indistinguishable_from_unknown(self):
+        previous = Operacion.objects.create(author=self.other, ranch=self.ranch, operation_id=uuid4(),
+            kind='WEIGHT_CREATE', normalized_fingerprint='a'*64, status='CONFIRMED',
+            received_at=self.auth.issued_at, response_data={})
+        capture = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        for key in (previous.operation_id, uuid4()):
+            response = self.send({**capture, 'depends_on_operation_ids': [str(key)]})
+            self.assertEqual(response.status_code, 409, response.data)
+            self.assertEqual(response.data['error']['code'], 'STATE_CONFLICT')
+            self.assertNotIn('receipt', response.data['meta'])
+        self.assertFalse(Operacion.objects.filter(author=self.user).exists())
+
+    def test_pending_photo_preserves_applied_animal_dependency_but_not_file_dependency(self):
+        self.animal.registry_status = 'EVIDENCE_PENDING'
+        self.animal.save(update_fields=['registry_status'])
+        capture = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        for kind, status, expected in (('FILE_UPLOAD', 'RECEIVED', 409),
+                                       ('ANIMAL_PURCHASE', 'EVIDENCE_PENDING', 201)):
+            previous = Operacion.objects.create(author=self.user, ranch=self.ranch, operation_id=uuid4(),
+                kind=kind, resource_id=self.animal.pk, normalized_fingerprint='a'*64,
+                status=status, received_at=self.auth.issued_at, response_data={})
+            result = self.send({**capture, 'depends_on_operation_ids': [str(previous.operation_id)]})
+            self.assertEqual(result.status_code, expected, result.data)
+        self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 1)
+
 
 @override_settings(ALLOWED_HOSTS=['testserver'])
 class ReviewedRestrictedDeliveryTests(APITestCase):
@@ -129,6 +194,18 @@ class ReviewedRestrictedDeliveryTests(APITestCase):
     envelope = OfflineDispatchTests.envelope
     event = OfflineDispatchTests.event
     send = OfflineDispatchTests.send
+
+    def test_historical_replay_with_another_authorization_returns_only_private_receipt(self):
+        current = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        self.assertEqual(self.send(current).status_code, 201)
+        other_auth = self.authorize()
+        other_auth.revoked_at = timezone.now()
+        other_auth.save(update_fields=['revoked_at'])
+        result = self.send({**current, 'authorization_id': str(other_auth.pk)})
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assertTrue(result.data['data']['restricted_channel'])
+        self.assertNotIn('resource_id', result.data['data'])
+        self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 1)
 
     def test_revoked_capture_before_cutoff_receives_durable_private_acknowledgement(self):
         data = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
@@ -142,7 +219,7 @@ class ReviewedRestrictedDeliveryTests(APITestCase):
         self.assertNotIn(str(self.ranch.pk), str(response.data))
         self.assertFalse(Medicion.objects.filter(animal=self.animal, type='WEIGHT').exists())
         repeated = self.send(data)
-        self.assertEqual(repeated.status_code, 200, repeated.data)
+        self.assertEqual(repeated.status_code, 202, repeated.data)
         self.assertEqual(repeated.data['data'], response.data['data'])
 
     def test_capture_after_cutoff_is_rejected_durably_without_applying_weight(self):
@@ -156,6 +233,20 @@ class ReviewedRestrictedDeliveryTests(APITestCase):
         self.assertEqual(response.data['meta']['receipt']['status'], 'REJECTED')
         self.assertFalse(Medicion.objects.filter(animal=self.animal, type='WEIGHT').exists())
         self.assertEqual(Operacion.objects.get(author=self.user, operation_id=data['operation_id']).status, 'REJECTED')
+
+    def test_restricted_intake_does_not_disclose_whether_resource_exists(self):
+        existing = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        unknown = {**existing, 'operation_id': str(uuid4()), 'resource_id': str(uuid4())}
+        self.link.status = 'REVOKED'
+        self.link.valid_until = timezone.now()
+        self.link.save(update_fields=['status', 'valid_until'])
+        for data in (existing, unknown):
+            response = self.send(data)
+            self.assertEqual(response.status_code, 202, response.data)
+            self.assertEqual(response.data['data']['status'], 'UNDER_REVIEW')
+            self.assertTrue(response.data['data']['purge_local_copy'])
+            self.assertNotIn('resource_id', response.data['data'])
+        self.assertFalse(Medicion.objects.filter(animal=self.animal, type='WEIGHT').exists())
 
     def test_global_suspension_cannot_deliver_or_inspect_receipts(self):
         data = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))

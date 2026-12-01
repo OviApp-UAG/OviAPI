@@ -16,24 +16,26 @@ from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 from rest_framework.exceptions import ErrorDetail, NotAuthenticated, NotFound, PermissionDenied, ValidationError
 from rest_framework.settings import api_settings
 
-from apps.accounts.access_policy import PermissionCode, evaluate_access
+from apps.accounts.access_policy import PermissionCode, ProfileCode, evaluate_access, vinculo_is_active
 from apps.accounts.credentials import DatabaseAccreditationReader
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
 from apps.accounts.serializers import instant
 from apps.accounts.services import _advisory_lock
 from apps.animals.models import Animal, FolioEstancia, Medicion
 from apps.associations.models import Afiliacion
+from apps.core.models import Vinculo
 from apps.auditing.services import ContextoAuditoria, ambito_rancho
-from apps.core.domain import evidence_for, json_data, require_responsible
+from apps.core.domain import json_data, require_responsible
 from apps.core.exceptions import ERRORS, ISSUES, StateConflict, VersionConflict
 from apps.ranches.services import (
-    CURRENT_AFFILIATIONS, base_data, confirm_operation, lock_ranch, operation_replay, require_ranch_access,
+    base_data, confirm_operation, lock_ranch, operation_replay, require_ranch_access,
 )
+from apps.storage.models import EvidenceLink
 from apps.synchronization.models import Operacion
 
 from .models import CriaParto, Parto
@@ -77,12 +79,9 @@ def find_first(ranch, mother, effective_date, pregnancy_id):
         if candidates is None:
             continue
         birth = candidates[0].first()
-        if birth is not None:
-            return birth, None, basis
-    for basis, candidates in (('PREGNANCY', by_pregnancy), ('MOTHER_DATE', by_date)):
-        if candidates is None:
-            continue
         review = candidates[1].first()
+        if birth is not None and (review is None or birth.created_at <= review.created_at):
+            return birth, None, basis
         if review is not None:
             return None, review, basis
     return None, None, ''
@@ -103,19 +102,41 @@ def authorize(actor, ranch_id, *, capturer_id=None, section='BIRTHS'):
     if current is None or not current['is_active'] or current['status'] != 'ACTIVE':
         raise NotAuthenticated()
     from apps.associations.services import q_viva
-    if not Afiliacion.objects.filter(ranch_id=ranch_id).filter(q_viva(timezone.now())).exists():
+    now = timezone.now()
+    affiliation = Afiliacion.objects.filter(ranch_id=ranch_id).filter(q_viva(now)).first()
+    if affiliation is None:
         require_ranch_access(actor, ranch_id, PermissionCode.ANIMAL_EDIT_DIRECT, owner=True)
-        return
-    decision = evaluate_access(
-        actor, Scope(ScopeKind.RANCH, ranch_id), PermissionCode.CORRECTION_RESOLVE, section=section,
-        requester_id=capturer_id, accreditation_reader=DatabaseAccreditationReader(),
-    )
-    if not decision.allowed:
-        if decision.http_status == 404:
-            raise NotFound()
-        if decision.http_status == 401:
-            raise NotAuthenticated()
+        return None
+    if capturer_id == actor.pk:
         raise PermissionDenied()
+    profiles = (ProfileCode.ASSOCIATION_ADMIN.value, ProfileCode.EVALUATOR_TECH.value)
+    links = Vinculo.objects.filter(user=actor, scope_type='ASSOCIATION',
+        association_id=affiliation.association_id, profile__in=profiles)
+    allowed_sections = {'IDENTIFICATION', 'INVENTORY', 'BIRTHS', 'FILIATION', 'PROCEDURES'} | set(affiliation.shared_sections)
+    for link in links:
+        if not vinculo_is_active(link, now):
+            continue
+        if (link.profile == ProfileCode.EVALUATOR_TECH.value
+                and not link.delegated_ranches.filter(pk=ranch_id).exists()):
+            continue
+        decision = evaluate_access(actor, Scope(ScopeKind.ASSOCIATION, affiliation.association_id),
+            PermissionCode.CORRECTION_RESOLVE, now=now,
+            accreditation_reader=_RanchAccreditation(ranch_id))
+        if decision.allowed and section in allowed_sections:
+            return affiliation
+    visibility = evaluate_access(actor, Scope(ScopeKind.RANCH, ranch_id), PermissionCode.CORRECTION_RESOLVE,
+        section=section, now=now, accreditation_reader=DatabaseAccreditationReader())
+    if visibility.http_status == 404:
+        raise NotFound()
+    raise PermissionDenied()
+
+
+class _RanchAccreditation:
+    def __init__(self, ranch_id):
+        self.scope = Scope(ScopeKind.RANCH, ranch_id)
+
+    def is_verified(self, actor, scope):
+        return DatabaseAccreditationReader().is_verified(actor, self.scope)
 
 
 # --- Lectura -----------------------------------------------------------------------------
@@ -133,7 +154,7 @@ def _instant_of(day, value):
         return None
 
 
-def _capture_data(review, receipt=None):
+def capture_data(review, receipt=None):
     payload = review.payload if isinstance(review.payload, dict) else {}
     return {
         **({'receipt': receipt} if receipt is not None else {}),
@@ -161,7 +182,8 @@ class _Page:
         self.reviews = BirthReview.objects.select_related('created_by').in_bulk(
             {review.first_review_id for review in reviews if review.first_review_id})
         self.children = defaultdict(list)
-        children = list(CriaParto.objects.filter(birth_id__in=births).select_related('animal').order_by('created_at', 'pk'))
+        children = list(CriaParto.objects.filter(birth_id__in=births).exclude(animal__registry_status='ANNULLED')
+                        .select_related('animal').order_by('created_at', 'pk'))
         for child in children:
             self.children[child.birth_id].append(child)
         animals = [child.animal_id for child in children]
@@ -170,26 +192,37 @@ class _Page:
         for folio in FolioEstancia.objects.filter(
                 ranch_id__in=ranches, estancia__animal_id__in=animals,
         ).exclude(status='ANNULLED').select_related('estancia').order_by('valid_from', 'pk'):
-            self.folios.setdefault(folio.estancia.animal_id, folio.folio)
-        for weight in Medicion.objects.filter(animal_id__in=animals, type='WEIGHT').order_by('effective_date', 'created_at', 'pk'):
-            self.weights.setdefault(weight.animal_id, weight)
-        for animal_id, file_id in Animal.evidence.through.objects.filter(animal_id__in=animals).values_list('animal_id', 'evidencefile_id'):
-            self.evidence[animal_id].add(str(file_id))
+            self.folios.setdefault((folio.estancia.animal_id, folio.ranch_id), folio.folio)
+        for weight in Medicion.objects.filter(animal_id__in=animals, type='WEIGHT', stay__ranch_id__in=ranches,
+                effective_date__in={birth.effective_date for birth in births.values()}).select_related('stay').order_by('created_at', 'pk'):
+            self.weights.setdefault((weight.animal_id, weight.stay.ranch_id, weight.effective_date), weight.value)
+        for birth_id, file_id in EvidenceLink.objects.filter(birth_id__in=births, purpose='BIRTH',
+                file__purpose='BIRTH', file__status='AVAILABLE', unlinked_at__isnull=True,
+                ranch_id=F('birth__ranch_id'), file__ranch_id=F('ranch_id')).values_list('birth_id', 'file_id'):
+            self.evidence[birth_id].add(str(file_id))
+        # Older uploads can be associated directly with the newborn via the M2M.
+        original = {child.animal_id: births[child.birth_id] for child in children}
+        for animal_id, ranch_id, file_id in Animal.evidence.through.objects.filter(animal_id__in=animals,
+                evidencefile__purpose='BIRTH', evidencefile__status='AVAILABLE', evidencefile__ranch_id__in=ranches,
+                evidencefile__links__isnull=True).values_list('animal_id', 'evidencefile__ranch_id', 'evidencefile_id'):
+            birth = original[animal_id]
+            if birth.ranch_id == ranch_id:
+                self.evidence[birth.pk].add(str(file_id))
         # Acuse de cada captura: su operación, su parto admitido y si a este le falta evidencia.
-        self.captures = {resource: (operation, received) for resource, operation, received in Operacion.objects.filter(
+        self.captures = {resource: (operation, received, error) for resource, operation, received, error in Operacion.objects.filter(
             kind='BIRTH_REVIEW', resource_id__in=[review.pk for review in reviews],
-        ).values_list('resource_id', 'operation_id', 'received_at')}
+        ).values_list('resource_id', 'operation_id', 'received_at', 'safe_error')}
         self.admitted = Parto.objects.in_bulk({review.admitted_birth_id for review in reviews if review.admitted_birth_id})
-        offspring = CriaParto.objects.filter(birth_id__in=self.admitted)
-        with_offspring = set(offspring.values_list('birth_id', flat=True))
-        without_evidence = set(offspring.exclude(animal__evidence__purpose='BIRTH').values_list('birth_id', flat=True))
+        from .births import offspring_without_birth_evidence
+        with_offspring = set(CriaParto.objects.filter(birth_id__in=self.admitted).values_list('birth_id', flat=True))
+        without_evidence = set(offspring_without_birth_evidence(self.admitted).values_list('birth_id', flat=True))
         self.evidence_pending = (set(self.admitted) - with_offspring) | without_evidence
 
     def first(self, review):
         if review.first_birth_id:
             return self._birth(self.births[review.first_birth_id])
         first = self.reviews[review.first_review_id]
-        return {'tipo': 'REVIEW', **base_data(first), **_capture_data(first)}
+        return {'tipo': 'REVIEW', **base_data(first), **capture_data(first)}
 
     def receipt(self, review):
         """Acuse vigente de la captura (ADR-005; DOC-002 §1.6.2, «Acuse»). El recurso es el
@@ -201,32 +234,38 @@ class _Page:
             status = 'EVIDENCE_PENDING' if resource.pk in self.evidence_pending else 'CONFIRMED'
         elif review.decision == 'LINK_DUPLICATE' and review.first_birth_id:
             resource = self.births[review.first_birth_id]
-        operation_id, received = self.captures.get(review.pk, (None, review.created_at))
+        operation_id, received, error = self.captures.get(review.pk, (None, review.created_at, None))
+        resource_version = resource.version
+        if review.admitted_birth_id:
+            resource_version = 1
+        elif review.decision == 'LINK_DUPLICATE' and review.first_birth_id:
+            resource_version = review.first_version_reviewed
         return {
             'operation_id': operation_id, 'status': status, 'received_at': instant(received),
-            'resource_id': resource.pk, 'resource_version': resource.version,
-            **({'error': DUPLICATE_ERROR} if status == 'REJECTED' else {}),
+            'resource_id': resource.pk, 'resource_version': resource_version,
+            **({'error': {key: value for key, value in (error or DUPLICATE_ERROR).items() if key != 'http_status'}}
+               if status == 'REJECTED' else {}),
         }
 
     def _birth(self, birth):
         children = self.children[birth.pk]
         offspring = []
         for child in children:
-            weight = self.weights.get(child.animal_id)
             offspring.append({
-                'animal_id': child.animal_id, 'client_ref': child.client_ref, 'folio': self.folios.get(child.animal_id),
+                'animal_id': child.animal_id, 'client_ref': child.client_ref,
+                'folio': self.folios.get((child.animal_id, birth.ranch_id)),
                 'sexo': 'UNDETERMINED' if child.animal.sex == 'UNKNOWN' else child.animal.sex,
                 'condicion_nacimiento': child.birth_condition,
                 'raza_codigo': child.animal.breed_code, 'color_codigo': child.animal.color_code,
                 # Solo el peso del día del parto es peso al nacimiento.
-                'peso_nacimiento_kg': weight.value if weight is not None and weight.effective_date == birth.effective_date else None,
+                'peso_nacimiento_kg': self.weights.get((child.animal_id, birth.ranch_id, birth.effective_date)),
             })
         return {
             'tipo': 'BIRTH', **base_data(birth), 'status': birth.status,
             'actor_id': birth.created_by.public_id if birth.created_by_id else None,
             'fecha_efectiva': birth.effective_date, 'instante_efectivo': instant(birth.effective_time),
             'gestacion_id': birth.pregnancy_id, 'responsable_id': birth.responsible.public_id,
-            'evidence_ids': sorted(set().union(*(self.evidence[child.animal_id] for child in children))),
+            'evidence_ids': sorted(self.evidence[birth.pk]),
             'crias': offspring,
         }
 
@@ -238,7 +277,7 @@ def reviews_data(reviews):
     return [json_data({
         **base_data(review), 'ranch_id': review.ranch_id, 'madre_id': review.mother_id,
         'status': PUBLIC_STATUS[review.decision], 'coincidencia': review.match_basis,
-        'captura': _capture_data(review, page.receipt(review)),
+        'captura': capture_data(review, page.receipt(review)),
         'primer_envio': page.first(review),
         'resolucion': None if not review.decision else {
             'decision': review.decision, 'motivo': review.resolution_reason,
@@ -286,7 +325,10 @@ def resolve_institutional(actor, ranch_id, review_id, values, device_id, request
     review = BirthReview.objects.select_for_update().filter(pk=review_id, ranch=ranch).first()
     if review is None:
         raise NotFound()
-    authorize(actor, ranch_id, capturer_id=review.created_by_id)
+    affiliation = authorize(actor, ranch_id, capturer_id=review.created_by_id)
+    if affiliation is not None and (review.created_at < affiliation.active_from
+            or review.reason == 'AFFILIATION_ENDED_OWNER_REVIEW'):
+        raise NotFound()
     if replay is not None:
         return replay
     if review.status != 'UNDER_REVIEW' or review.version != values['base_version']:
@@ -303,7 +345,7 @@ def resolve_institutional(actor, ranch_id, review_id, values, device_id, request
     before, version_before = _snapshot(review), review.version
     body = None
     if values['decision'] == 'APPROVE':
-        body, birth, _ = _admit(review, ranch, device_id)
+        body, birth, _ = _admit(review, ranch, device_id, capture, actor)
         review.status, review.admitted_birth, review.institutional_review = 'CONFIRMED', birth, False
         capture.status, capture.safe_error = 'CONFIRMED', None
     else:
@@ -321,6 +363,8 @@ def resolve_institutional(actor, ranch_id, review_id, values, device_id, request
     result = json_data({'id': review.pk, 'version': review.version, 'status': review.status,
         'decision': values['decision'], 'motivo': values['motivo'], 'receipt': receipt_for(capture)})
     operation = confirm_operation(actor, ranch, 'BIRTH_INSTITUTIONAL_RESOLVE', values, fingerprint, review, result)
+    from apps.imports.birth_evidence import settle_birth_review
+    settle_birth_review(review, actor, operation, request_id, values['motivo'])
     ContextoAuditoria(ambito=ambito_rancho(ranch), actor=actor, accion='RESOLVE', motivo=values['motivo'],
         operacion=operation, request_id=request_id, resolution_id=review.pk).registrar(
             review, antes=before, despues=_snapshot(review), version_antes=version_before, version_despues=review.version)
@@ -330,9 +374,9 @@ def resolve_institutional(actor, ranch_id, review_id, values, device_id, request
 # --- Resolución --------------------------------------------------------------------------
 
 
-def _admit(review, ranch, device_id):
+def _admit(review, ranch, device_id, capture, authority):
     """Guarda como parto la captura conservada, con su autor y por el mismo paso que la ruta."""
-    from .births import register_birth
+    from .births import capture_evidence, register_birth, validate_mother
     from .serializers import BirthInput
     _advisory_lock('parentage-graph', 'global')
     mother = Animal.objects.select_for_update().get(pk=review.mother_id)
@@ -342,12 +386,17 @@ def _admit(review, ranch, device_id):
         parsed.is_valid(raise_exception=True)
         values = parsed.validated_data
         # Las mismas comprobaciones que al capturar, hechas hoy (ADR-004).
-        responsible = require_responsible(ranch.pk, values['responsable_id'])
-        files = evidence_for(ranch.pk, values.get('evidence_ids', []), ['BIRTH'])
+        validate_mother(ranch, mother, values['fecha_efectiva'])
+        resolve_person = require_responsible
+        if capture is not None and capture.reviewed_capture_at is not None:
+            from apps.synchronization.reviews import historical_responsible
+            resolve_person = historical_responsible(capture, capture.reviewed_capture_at)
+        responsible = resolve_person(ranch.pk, values['responsable_id'])
+        files = capture_evidence(review.created_by, ranch.pk, values.get('evidence_ids', []), review_id=review.pk)
         # La reserva, si la hubo, se consumió al recibir la captura. El dispositivo es el de
         # quien admite: la operación del alta nace en esta petición.
         return register_birth(review.created_by, ranch, mother, values, device_id, responsible, files,
-                              operation_id=values['operation_id'])
+                            operation_id=values['operation_id'], resolve_responsible=resolve_person, authority=authority)
     except ValidationError as exc:
         # La captura ya no puede guardarse tal como se recibió (catálogo, responsable,
         # evidencia o estancia de la madre). Los campos son de la captura, no de esta petición.
@@ -371,11 +420,11 @@ def resolve(actor, ranch_id, review_id, values, device_id, request_id):
     review = BirthReview.objects.select_for_update().filter(SUSPECTED, pk=review_id, ranch=ranch).first()
     # ADR-004: la autoridad se comprueba con el rancho bloqueado, también antes de repetir un
     # resultado (ADR-005), y aquí ya se sabe quién hizo la captura.
-    authorize(actor, ranch_id, capturer_id=review.created_by_id if review is not None else None)
+    affiliation = authorize(actor, ranch_id, capturer_id=review.created_by_id if review is not None else None)
+    if review is None or (affiliation is not None and review.created_at < affiliation.active_from):
+        raise NotFound()
     if replay is not None:
         return replay
-    if review is None:
-        raise NotFound()
     if review.decision:
         raise StateConflict()  # Una resolución no se reabre.
     if review.version != values['base_version']:
@@ -396,7 +445,7 @@ def resolve(actor, ranch_id, review_id, values, device_id, request_id):
         # decisión sobre duplicidad no la aprueba.
         review.reason = 'INSTITUTIONAL_REVIEW'
     else:
-        body, birth, _ = _admit(review, ranch, device_id)
+        body, birth, _ = _admit(review, ranch, device_id, capture, actor)
         review.status, review.admitted_birth = 'CONFIRMED', birth
     review.decision = values['decision']
     review.resolution_reason = values['motivo']
@@ -413,12 +462,16 @@ def resolve(actor, ranch_id, review_id, values, device_id, request_id):
         # el rechazo. El estado del acuse se lee de la revisión (`_Page.receipt`).
         if review.status == 'REJECTED':
             capture.status, capture.safe_error = 'REJECTED', {**DUPLICATE_ERROR, 'http_status': 400}
+        elif review.status == 'CONFIRMED':
+            capture.status, capture.safe_error = 'CONFIRMED', None
         capture.response_data = body if body is not None else _capture_body(review)
         capture.resource_version = review.version
         capture.save(update_fields=['status', 'safe_error', 'response_data', 'resource_version', 'updated_at'])
 
     result = reviews_data([review])[0]
     operation = confirm_operation(actor, ranch, RESOLVE_KIND, values, fingerprint, review, result)
+    from apps.imports.birth_evidence import settle_birth_review
+    settle_birth_review(review, actor, operation, request_id, values['motivo'])
     ContextoAuditoria(
         ambito=ambito_rancho(ranch), actor=actor, accion='RESOLVE', motivo=values['motivo'],
         operacion=operation, request_id=request_id, resolution_id=review.pk,
