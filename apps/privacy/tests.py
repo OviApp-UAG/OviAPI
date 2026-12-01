@@ -184,3 +184,34 @@ class PrivacyRequestAPITests(TestCase):
         treatment.refresh_from_db()
         self.assertEqual(treatment.reapplied_count, 2)
 
+
+
+    def test_partial_disposition_only_removes_approved_fields_and_reapplies_after_restore(self):
+        created = self.client.post(API, self.payload(request_type='DISSOCIATION'), format='json')
+        identity = created.data['data']['id']
+        response = self.gov_client.post(API + f'{identity}/resolve/', {
+            'operation_id': str(uuid4()), 'base_version': 1, 'decision': 'PARTIALLY_APPROVED',
+            'motivo': 'Suprimir únicamente el correo documentado.', 'fields': ['email'],
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.owner.refresh_from_db()
+        self.assertEqual(self.owner.status, 'ACTIVE')
+        self.assertEqual(self.owner.nombre, 'Titular de prueba')
+        self.assertEqual(self.owner.email, '')
+        User.objects.filter(pk=self.owner.pk).update(email='restored@example.test')
+        reapply_privacy_treatments()
+        self.owner.refresh_from_db()
+        self.assertEqual(self.owner.email, '')
+        self.assertEqual(self.owner.status, 'ACTIVE')
+
+    def test_support_requires_accreditation_reference_for_inaccessible_subject(self):
+        User.objects.filter(pk=self.owner.pk).update(is_active=False, status='SUSPENDED')
+        values = self.payload(subject_id=str(self.owner.public_id))
+        denied = self.gov_client.post(API, values, format='json')
+        self.assertEqual(denied.status_code, 403)
+        values['verification_reference'] = 'Expediente protegido de identidad QA-001'
+        accepted = self.gov_client.post(API, values, format='json')
+        self.assertEqual(accepted.status_code, 201, accepted.data)
+        row = PrivacyRequest.objects.get(pk=accepted.data['data']['id'])
+        self.assertEqual(row.submitted_by_id, self.governor.pk)
+        self.assertEqual(row.verification_reference, values['verification_reference'])

@@ -8,6 +8,8 @@ from apps.accounts.parsers import SafeJSONParser
 from apps.core.pagination import StrictPageNumberPagination
 from apps.core.responses import request_id_for
 
+from apps.accounts.models import User
+
 from .models import PrivacyRequest
 from .serializers import CreatePrivacyRequestSerializer, ResolvePrivacyRequestSerializer
 from .services import can_govern, create_request, receipt, request_data, resolve_request, visible_request
@@ -33,8 +35,17 @@ class PrivacyRequestCollectionView(PrivacyAPIView):
     def post(self, request):
         serializer = CreatePrivacyRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        values = serializer.validated_data
+        subject = request.user
+        if 'subject_id' in values:
+            if not can_govern(request.user) or not values.get('verification_reference'):
+                raise PermissionDenied()
+            from rest_framework.exceptions import NotFound
+            subject = User.objects.filter(public_id=values['subject_id']).first()
+            if subject is None:
+                raise NotFound()
         data, receipt_data, created = create_request(
-            requester=request.user, values=serializer.validated_data,
+            requester=subject, actor=request.user, values=values,
             request_id=request_id_for(request),
         )
         return Response({
@@ -62,4 +73,3 @@ class PrivacyRequestResolveView(PrivacyAPIView):
             'success': True, 'data': data,
             'meta': {'request_id': request_id_for(request), 'receipt': receipt_data},
         })
-

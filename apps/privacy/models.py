@@ -44,6 +44,9 @@ class PrivacyRequest(models.Model):
     resolution_fingerprint = models.CharField(max_length=64, blank=True, default='')
     decision = models.CharField(max_length=24, choices=DECISIONS, blank=True, default='')
     resolution_motivo = models.CharField(max_length=1000, blank=True, default='')
+    resolution_data = models.JSONField(default=dict)
+    verification_reference = models.CharField(max_length=500, blank=True, default='')
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name='submitted_privacy_requests')
     exception_validated = models.BooleanField(default=False)
     resolved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
@@ -83,4 +86,3 @@ class PrivacyTreatmentRecord(models.Model):
 
     def delete(self, *args, **kwargs):
         raise ValueError('La disposición de privacidad es inmutable.')
-

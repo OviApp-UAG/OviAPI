@@ -53,6 +53,8 @@ def disassociate_account(*, user_id, actor, reason, request_id=None):
         "status": user.status, "is_active": user.is_active,
     }
     user.nombre = "Usuario disociado"
+    user.first_name = ""
+    user.last_name = ""
     user.email = ""
     user.phone = None
     user.phone_verified = False
@@ -65,7 +67,7 @@ def disassociate_account(*, user_id, actor, reason, request_id=None):
     user.closed_at = user.closed_at or current
     user.version += 1
     user.save(update_fields=[
-        "nombre", "email", "phone", "phone_verified", "phone_verified_at",
+        "nombre", "first_name", "last_name", "email", "phone", "phone_verified", "phone_verified_at",
         "email_verified", "email_verified_at", "password", "status", "is_active",
         "closed_at", "version", "updated_at",
     ])
@@ -90,6 +92,8 @@ def disassociate_account(*, user_id, actor, reason, request_id=None):
                  "status": user.status, "is_active": user.is_active},
         sensibles={"nombre", "email", "phone", "credentials"},
     )
+    from .models import DesafioVerificacion
+    DesafioVerificacion.objects.filter(user=user, status='PENDING').update(status='SUPERSEDED')
     return user
 
 
