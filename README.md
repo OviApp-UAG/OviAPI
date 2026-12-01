@@ -1394,6 +1394,117 @@ API-010 sigue siendo una implementación parcial. El issue #14 permanece abierto
   rollback y conflictos de versión. La validación multiproceso con Gunicorn
   `gthread` sigue pendiente de GitHub Actions.
 
+### API-014 · Listado institucional de miembros (issue #21)
+
+`GET /api/v1/associations/{association_id}/members/` lista vínculos de la
+asociación solicitada. Admite `profile`, `status` y la paginación común
+(`page`, `page_size`, `ordering`). Reutiliza los modelos `Association` y
+`Vinculo`, la sesión JWT de API-006 y los permisos versionados de API-009.
+Requiere un vínculo vigente de administrador con permiso de lectura de
+miembros. Los perfiles se publican con los códigos del catálogo existente y
+la respuesta incluye el UUID público de la cuenta, sin contactos ni
+credenciales. El ámbito se aplica antes de contar y paginar.
+
+Las pruebas de integración en `apps/associations/test_members.py` usan sesiones
+centrales persistentes y JWT. Cubren autorización, cuentas y vínculos inactivos,
+aislamiento entre asociaciones, filtros, paginación, listado vacío y
+minimización de datos. También ejercitan la aceptación de API-012 para verificar
+que la incorporación institucional del veterinario no sustituye la invitación
+del dueño ni la acreditación vigente.
+
+**Correcciones de la revisión técnica**
+
+- **P2, consistencia de autorización.** El listado bloquea solo el vínculo activo
+  del actor en la asociación, la misma fila que bloquean las mutaciones de API-009.
+  Tras adquirir el bloqueo, evalúa perfil, estado, vigencia y permiso con una
+  referencia temporal común. Materializa la página antes de liberar la fila.
+  Si la revocación confirma primero, el listado se deniega. Si el listado bloquea
+  primero, la revocación puede confirmar después de materializar la página.
+  La prueba determinista usa dos conexiones, la revocación real de API-009 y
+  `pg_blocking_pids()` para comprobar la espera antes de verificar el `404`.
+  El bloqueo del vínculo no serializa cambios independientes de cuenta,
+  sesión o asociación.
+- **P2, vigencia.** Los vínculos revocados, vencidos o futuros devuelven
+  `permissions: []` y conservan estado, fechas y concesiones persistidas.
+- **P2, JSON inválido.** El listado y el evaluador de API-009 comparten la
+  normalización defensiva. Las estructuras inválidas no conceden permisos y
+  la proyección no reescribe las concesiones guardadas.
+- **P3, cobertura de filtros.** Las pruebas verifican perfil y estado por
+  separado y combinados, con páginas, conteos y aislamiento entre asociaciones.
+- **P3, privacidad del error.** Las pruebas comparan los cuerpos de los `404`
+  salvo `request_id`, incluso con un filtro inválido sobre un ámbito ajeno.
+
+**Validación reportada en PostgreSQL sobre una rama aislada de Neon**
+
+| Etapa | Pruebas aprobadas | Duración |
+|---|---:|---:|
+| Histórica, API-014 antes de las correcciones | 13 | 20.423 s |
+| Histórica, regresiones de ranchos y API-009 | 39 | 151.745 s |
+| Posterior, `apps.associations.test_members` | 16 | 43.067 s |
+| Posterior, `apps.ranches.test_api` y `apps.accounts.test_access_policy` | 39 | 152.445 s |
+| Posterior, suite completa de Django | 583 | 1919.881 s |
+
+La validación histórica suma 52 pruebas. La posterior suma 55 pruebas
+específicas y de regresión. La suite completa se ejecutó con
+`python manage.py test --verbosity 2 --noinput` y terminó en `OK`, con
+0 fallidas y 0 omitidas. Django eliminó la base temporal `test_neondb`.
+Las 583 pruebas son evidencia histórica de la base `1546ba4`.
+
+**Validación posterior a la integración de testing**
+
+El commit `c4bb2e8db89f5ec92518fa352a66881ce90b8f82` integra la base
+`b365419`, incluido el PR #74 de API-010. En PostgreSQL aislado de Neon se
+ejecutaron y aprobaron 254 pruebas en 1462.257 s, con 0 fallos, 0 errores y
+0 omisiones. La limpieza de `test_neondb` terminó sin errores reportados.
+El comando de esa ejecución no está confirmado, por lo que el resultado se
+registra sin atribuirlo a módulos específicos.
+
+La suite completa de Django sobre `b365419` aprobó 615 pruebas en
+1996.533 s, con 0 fallos, 0 errores y 0 omisiones. La limpieza de
+`test_neondb` terminó sin errores reportados. La configuración de la
+ejecución fue `CONTACT_VERIFICATION_REQUIRED=true`,
+`OVIAPI_RUN_POSTGRES_VERSION_TESTS=1` y `PYTHON_DOTENV_DISABLED=1`.
+
+Una interrupción de conectividad con Neon invalidó como evidencia concluyente
+la corrida anterior de 221 pruebas con 56 errores. Se recuperó la conexión y
+se identificó la base temporal residual antes de repetir la validación.
+Los resultados de las distintas ejecuciones se registran por separado.
+
+**P2 residual de API-009.** El escritor de concesiones de permisos aún calcula
+los permisos del delegador por separado. Queda pendiente que reutilice la
+normalización defensiva y que se verifique su comportamiento con JSON inválido.
+
+La revisión de API-014 completa las invitaciones internas institucionales, asignaciones
+persistidas de técnicos/veterinarios y revocación HTTP. Las escrituras devuelven acuses
+idempotentes con ámbito de asociación, sin usar un rancho ficticio. La migración
+`core.0013_institutional_members` agrega `InstitutionalInvitation`, las asignaciones
+`Vinculo.delegated_ranches` y el ámbito de asociación de `Operacion`; al integrar ramas
+con migraciones 0013 hermanas deben conservarse sus dependencias y orden completo.
+
+| Ruta | Resultado |
+|---|---|
+| POST `associations/{id}/member-invitations/` | Invitación interna por teléfono; vigencia 7 días |
+| GET `invitations/` | Incluye invitaciones institucionales propias verificadas |
+| POST `invitations/{id}/accept/` o `reject/` | Aceptación explícita con versión y operación estable |
+| PATCH `associations/{id}/members/{member}/assignments/` | Ranchos del ámbito institucional, motivo y versión |
+| POST `associations/{id}/members/{member}/revoke/` | Retira solo vínculo institucional, conserva cuenta e historia |
+
+La emisión y aceptación intersectan permisos del perfil con la concesión vigente del
+administrador; retirar una facultad invalida la invitación que todavía la solicita.
+La aceptación vuelve a validar emisor, teléfono, asociación, perfil y ranchos. Incorporar
+un veterinario nunca crea su vínculo de rancho: sigue necesitando invitación del dueño,
+acreditación y asignación institucional. Los cambios de asignación incrementan
+`access_revision`; la política común consulta las asignaciones persistidas.
+
+El catálogo 1.1 agrega facultades de resolución al técnico solo con concesión explícita.
+Una restricción elimina validación clínica del técnico también en 1.0. Los vínculos
+anteriores no ganan facultades de resolución automáticamente. El escritor de permisos
+usa la misma normalización defensiva de JSON que el evaluador.
+
+Se escribieron regresiones de invitación/aceptación, retiro de facultades del emisor,
+ámbito, ausencia de acceso automático al rancho y reintento de revocación. No se ejecutó
+ninguna prueba durante esta revisión; la suite la ejecutará el usuario.
+
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.

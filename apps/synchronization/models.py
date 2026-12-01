@@ -19,7 +19,8 @@ class Operacion(BaseRegistro):
     operation_id = models.UUIDField()
     author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="operaciones")
     device_id = models.UUIDField(null=True, blank=True)
-    ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="operaciones")
+    ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="operaciones", null=True, blank=True)
+    association = models.ForeignKey("core.Association", on_delete=models.PROTECT, null=True, blank=True)
     kind = models.CharField(max_length=40)
     normalized_fingerprint = models.CharField(max_length=64)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="RECEIVED")
@@ -33,6 +34,7 @@ class Operacion(BaseRegistro):
     class Meta:
         app_label = 'core'
         constraints = [
+            models.CheckConstraint(condition=(Q(ranch__isnull=False, association__isnull=True) | Q(ranch__isnull=True, association__isnull=False)), name="operation_exact_scope"),
             models.CheckConstraint(condition=~Q(normalized_fingerprint=""), name="operation_fingerprint_not_empty"),
             models.CheckConstraint(
                 condition=Q(device_id__isnull=False) | Q(response_data__isnull=False),

@@ -159,6 +159,21 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
     }
 }
 
+# Version 1.1 adds review authority only with an explicit individual grant.
+# Institutional technicians never acquire clinical validation by their profile.
+PROFILE_CATALOG['1.1'] = {
+    code: ProfileVersion('1.1', definition.max_permissions, definition.requires_professional_accreditation)
+    for code, definition in PROFILE_CATALOG['1.0'].items()
+}
+_technical_permissions = PROFILE_CATALOG['1.0']['EVALUATOR_TECH'].max_permissions - {
+    PermissionCode.REPRODUCTION_VALIDATE_APTITUDE,
+}
+PROFILE_CATALOG['1.0']['EVALUATOR_TECH'] = ProfileVersion('1.0', frozenset(_technical_permissions), True)
+PROFILE_CATALOG['1.1']['EVALUATOR_TECH'] = ProfileVersion('1.1', frozenset(_technical_permissions | {
+    PermissionCode.AFFILIATION_RESOLVE, PermissionCode.CORRECTION_RESOLVE,
+}), True)
+
+
 # Restricted/amplified examples demonstrate versioned ceilings; 1.1 never grants
 # by itself because vinculo.permissions remains a separate mandatory grant set.
 
@@ -268,7 +283,20 @@ def _catalog_profile(profile_code: str, profile_version: str, catalog):
     return _profile_for(profile_code, profile_version, catalog)
 
 
-def _vinculo_is_active(vinculo, now):
+def effective_vinculo_permissions(vinculo, catalog=None):
+    profile = _catalog_profile(vinculo.profile, getattr(vinculo, "profile_version", "1.0"), catalog)
+    return _effective_profile_permissions(profile, getattr(vinculo, "permissions", None))
+
+
+def _effective_profile_permissions(profile, permissions):
+    if profile is None or not isinstance(permissions, list):
+        return frozenset()
+    if any(not isinstance(value, str) for value in permissions):
+        return frozenset()
+    return frozenset(permission for permission in profile.max_permissions if permission.value in permissions)
+
+
+def vinculo_is_active(vinculo, now):
     if vinculo is None or getattr(vinculo, "status", None) != "ACTIVE":
         return False
     valid_from = getattr(vinculo, "valid_from", None)
@@ -303,6 +331,7 @@ def evaluate_access(
     requester_id=None,
     target_vinculo_id=None,
     delegated_ranch_ids=None,
+    required_profile: ProfileCode | None = None,
     offline_capture: OfflineCaptureContext | None = None,
     accreditation_reader: AccreditationReader | None = None,
     catalog=None,
@@ -372,7 +401,7 @@ def evaluate_access(
                 if starts_after_valid_from and overlaps_validity_window:
                     vinculo = candidate
                     break
-            elif _vinculo_is_active(candidate, now):
+            elif vinculo_is_active(candidate, now):
                 vinculo = candidate
                 break
 
@@ -384,7 +413,7 @@ def evaluate_access(
                     scope_type="ASSOCIATION",
                     status="ACTIVE",
                 ).order_by("pk")
-                if offline_capture is not None or _vinculo_is_active(candidate, now)
+                if offline_capture is not None or vinculo_is_active(candidate, now)
             ]
             if archive_requested and event_effective_at is not None:
                 for candidate in institutional:
@@ -419,7 +448,7 @@ def evaluate_access(
                     return _decision(False, 403, "PERMISSION_DENIED", "affiliation_ended")
     elif scope.kind is ScopeKind.ASSOCIATION:
         vinculos = Vinculo.objects.filter(user=actor, scope_type="ASSOCIATION", association_id=scope.id)
-        vinculo = next((v for v in vinculos if _vinculo_is_active(v, now)), None)
+        vinculo = next((v for v in vinculos if vinculo_is_active(v, now)), None)
         afiliacion = None
     else:
         vinculo = None
@@ -432,18 +461,10 @@ def evaluate_access(
     if profile is None:
         return _decision(False, 403, "PERMISSION_DENIED", "unknown_profile", revision=vinculo.access_revision)
 
-    granted = set(getattr(vinculo, "permissions", []) or [])
-    normalized_granted = set()
-    for granted_permission in granted:
-        if isinstance(granted_permission, PermissionCode):
-            normalized_granted.add(granted_permission)
-        else:
-            try:
-                normalized_granted.add(PermissionCode(granted_permission))
-            except (ValueError, TypeError):
-                pass
-    granted = normalized_granted
-    effective = profile.max_permissions & granted
+    if required_profile is not None and vinculo.profile != required_profile.value:
+        return _decision(False, 403, "PERMISSION_DENIED", "profile_not_allowed", revision=vinculo.access_revision)
+
+    effective = _effective_profile_permissions(profile, getattr(vinculo, "permissions", None))
     if not isinstance(permission, PermissionCode):
         try:
             permission = PermissionCode(permission)
@@ -471,7 +492,7 @@ def evaluate_access(
                     ranch_id=ranch_id,
                     profile=ProfileCode.ASSOCIATION_VET.value,
                     status="ACTIVE",
-                ) if _vinculo_is_active(candidate, now)
+                ) if vinculo_is_active(candidate, now)
             ), None)
             if direct is None:
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_reachable", effective, vinculo.access_revision)
@@ -483,7 +504,8 @@ def evaluate_access(
                     profile=ProfileCode.ASSOCIATION_VET.value,
                     status="ACTIVE",
                 ).order_by("pk")
-                if _vinculo_is_active(candidate, now)
+                if vinculo_is_active(candidate, now)
+                and candidate.delegated_ranches.filter(pk=ranch_id).exists()
             ]
             for candidate in institutional_candidates:
                 active_affiliation, historical_affiliation = afiliaciones_para(
@@ -524,7 +546,9 @@ def evaluate_access(
             return _decision(False, 404, "NOT_FOUND", "affiliation_ended", effective, vinculo.access_revision)
 
         if vinculo.profile == ProfileCode.EVALUATOR_TECH.value:
-            delegated = set(delegated_ranch_ids or [])
+            delegated = set(vinculo.delegated_ranches.values_list('id', flat=True))
+            if delegated_ranch_ids is not None:
+                delegated &= set(delegated_ranch_ids)
             if ranch_id not in delegated:
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_delegated", effective, vinculo.access_revision)
 
@@ -696,7 +720,7 @@ def _grant_vinculo_permissions_atomic(
             and candidate.status == "ACTIVE"
             and actor.is_active
             and getattr(actor, "status", "ACTIVE") == "ACTIVE"
-            and _vinculo_is_active(candidate, now)
+            and vinculo_is_active(candidate, now)
         )
 
     scoped_delegators = [candidate for candidate in actor_vinculos if matches_target_scope(candidate)]
@@ -724,18 +748,14 @@ def _grant_vinculo_permissions_atomic(
     ranch_id = getattr(target_vinculo, "ranch_id", None)
     association_id = getattr(target_vinculo, "association_id", None)
     scope = Scope(ScopeKind.RANCH, ranch_id) if target_vinculo.scope_type == "RANCH" else Scope(ScopeKind.ASSOCIATION, association_id)
-    if delegator is None or not _vinculo_is_active(delegator, now):
+    if delegator is None or not vinculo_is_active(delegator, now):
         _raise_denied(403, "PERMISSION_DENIED")
 
     delegator_profile = _catalog_profile(delegator.profile, getattr(delegator, "profile_version", "1.0"), catalog)
     if delegator_profile is None:
         _raise_denied(403, "PERMISSION_DENIED")
 
-    effective_delegator_permissions = delegator_profile.max_permissions & set(
-        p if isinstance(p, PermissionCode) else PermissionCode(p)
-        for p in (delegator.permissions or [])
-        if str(p) in {x.value for x in PermissionCode} or isinstance(p, PermissionCode)
-    )
+    effective_delegator_permissions = effective_vinculo_permissions(delegator, catalog)
 
     target_profile = target_vinculo.profile
     if target_profile == ProfileCode.WORKER.value:
@@ -793,13 +813,8 @@ def _grant_vinculo_permissions_atomic(
 
 
 def get_permission_from_vinculo(vinculo, permission: PermissionCode, catalog=None):
-    profile = _catalog_profile(vinculo.profile, getattr(vinculo, "profile_version", "1.0"), catalog)
-    if profile is None:
-        return False
-    return permission in profile.max_permissions and permission in set(
-        p if isinstance(p, PermissionCode) else PermissionCode(p)
-        for p in (vinculo.permissions or [])
-    )
+    return permission in effective_vinculo_permissions(vinculo, catalog)
+
 
 
 def revoke_vinculo(
@@ -863,7 +878,7 @@ def _revoke_vinculo_atomic(
             and link.ranch_id == target_vinculo.ranch_id
             and link.profile == ProfileCode.OWNER.value
             and link.principal
-            and _vinculo_is_active(link, now)
+            and vinculo_is_active(link, now)
         ), None)
         if owner_link is None:
             _raise_denied(403, "PERMISSION_DENIED")

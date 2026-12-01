@@ -159,15 +159,30 @@ class RanchInvitationsView(InvitationListView):
 
 class OwnInvitationsView(InvitationListView):
     def get(self, request):
-        return self.invitation_page(ranches.inbox(request.user))
+        from apps.associations.member_models import InstitutionalInvitation
+        from apps.associations.members import invitation_data as institutional_data
+        from apps.core.pagination import StrictPageNumberPagination
+        own = list(ranches.inbox(request.user))
+        institutional = InstitutionalInvitation.objects.none()
+        if request.user.phone_verified and request.user.phone:
+            institutional = InstitutionalInvitation.objects.filter(phone=request.user.phone)
+        now = timezone.now()
+        records = [(row.created_at, row.pk, ranches.invitation_data(row, now, request.user)) for row in own]
+        records.extend((row.created_at, row.pk, institutional_data(row)) for row in institutional)
+        status = request.query_params.get('status')
+        if status:
+            records = [row for row in records if row[2]['status'] == status]
+        records.sort(key=lambda row: (row[0], row[1]), reverse=request.query_params.get('ordering', '-created_at').startswith('-'))
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(records, request, view=self)
+        return paginator.get_paginated_response([row[2] for row in page])
 
 
 class PermissionProfilesView(RanchAPIView):
     def get(self, request):
         if request.query_params:
             raise ValidationError({'query': 'Esta consulta no admite filtros.'})
-        public = {**ranches.PROFILE_PUBLIC, 'EVALUATOR_TECH': 'EVALUATOR'}
-        return Response([{'code': public.get(code, code), 'version': version,
+        return Response([{'code': ranches.PROFILE_PUBLIC.get(code, code), 'version': version,
                           'permissions': sorted(permission.value for permission in profile.max_permissions),
                           'requires_professional_accreditation': profile.requires_professional_accreditation}
                          for version, profiles in ranches.PROFILE_CATALOG.items() for code, profile in profiles.items()])
@@ -178,6 +193,13 @@ class InvitationActionView(RanchAPIView):
     serializer = inputs.VersionedOperation
 
     def post(self, request, invitation_id, ranch_id=None):
+        if ranch_id is None and self.action in ('ACCEPT', 'REJECT'):
+            from apps.associations.member_models import InstitutionalInvitation
+            if InstitutionalInvitation.objects.filter(pk=invitation_id).exists():
+                from apps.associations.members import change_invitation
+                from apps.associations.member_views import mutation_response
+                return mutation_response(change_invitation(request.user, invitation_id,
+                    self.input(self.serializer), self.action))
         return Response(ranches.change_invitation(
             request.user, invitation_id, self.action, self.input(self.serializer),
             request_id_for(request), ranch_id=ranch_id,

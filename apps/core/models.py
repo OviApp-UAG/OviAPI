@@ -27,3 +27,5 @@ from apps.health.models import HealthProduct, HealthApplication, WithdrawalAlert
 from apps.nutrition.models import IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation
 from apps.storage.models import EvidenceFile
 from apps.animals.movement_models import TransferProposal, TransferProposalMember
+
+from apps.associations.member_models import InstitutionalInvitation
