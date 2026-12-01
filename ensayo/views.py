@@ -30,6 +30,7 @@ from apps.core.models import (
     Animal, Auditoria, AuditoriaInmutable, CriaParto, FolioEstancia, Medicion, Operacion, Parto, Ranch, Vinculo,
 )
 from apps.core.responses import request_id_for
+from apps.reproduction.reservation_models import BirthReservation, BirthReview
 from apps.reproduction.services import BirthDomainError, create_birth_atomic
 from apps.core.versioning import BaseVersionField, update_versioned
 
@@ -359,6 +360,11 @@ class ConteosView(VistaEnsayo):
         if madre is not None:
             datos['partos_madre'] = Parto.objects.filter(mother_id=madre).count()
             datos['crias_madre'] = CriaParto.objects.filter(birth__mother_id=madre).count()
+            # API-021: capturas del mismo parto que quedaron en revisión, sin animales.
+            datos['revisiones_madre'] = BirthReview.objects.filter(mother_id=madre).count()
+        reserva = uuid_o_none(parametros.get('reserva'))
+        if reserva is not None:
+            datos['reserva_estado'] = BirthReservation.objects.filter(pk=reserva).values_list('status', flat=True).first()
         if parametros.get('folio'):
             filas = FolioEstancia.objects.filter(
                 folio_normalizado=parametros['folio'].strip().upper(),

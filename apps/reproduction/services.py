@@ -227,19 +227,25 @@ def _raise_integrity_error(exc):
     raise PersistenceError("No fue posible confirmar la operación.") from exc
 
 def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None, reservation_id=None,
-                        request_fingerprint=None):
-    """Confirma parto, crías, estancias, folios y mediciones como una sola unidad."""
+                        fingerprint=None):
+    """Confirma parto, crías, estancias, folios y mediciones como una sola unidad.
+
+    ``fingerprint`` es la huella del contenido que envió el cliente, cuando quien llama ya la
+    calculó (API-021). Sin ella se usa la huella de ``payload``; ese ``payload`` puede traer
+    datos que resolvió el servidor (responsable, custodio), que cambian sin que cambie la
+    captura, así que una ruta del producto debe pasar la suya.
+    """
     payload = _normalized_birth_payload(payload)
     _validate_birth_payload(payload)
-    complete_intent = {
-        "payload": payload,
-        "mother_id": str(mother.pk),
-        "ranch_id": str(ranch.pk),
-    }
-    if reservation_id is not None:
-        complete_intent['reservation_id'] = str(reservation_id)
-    legacy_fingerprint = fingerprint_payload(complete_intent)
-    fingerprint = request_fingerprint or legacy_fingerprint
+    if fingerprint is None:
+        complete_intent = {
+            "payload": payload,
+            "mother_id": str(mother.pk),
+            "ranch_id": str(ranch.pk),
+        }
+        if reservation_id is not None:
+            complete_intent['reservation_id'] = str(reservation_id)
+        fingerprint = fingerprint_payload(complete_intent)
 
     with transaction.atomic():
         operation, created = Operacion.objects.get_or_create(
@@ -264,7 +270,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
         if not created:
             if existing.author_id != author.pk:
                 raise IdempotencyConflictError("La operación pertenece a otra cuenta.")
-            if existing.normalized_fingerprint not in (fingerprint, legacy_fingerprint):
+            if existing.normalized_fingerprint != fingerprint:
                 raise IdempotencyConflictError("La operación fue reutilizada con contenido diferente.", [{"field": None, "code": "ALREADY_EXISTS", "message": "La operación conserva su primer resultado."}])
             if existing.resource_id is not None:
                 return existing.resource_id, existing.resource_version, existing
