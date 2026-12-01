@@ -31,21 +31,26 @@ def _requires_review(operation):
 
 def resolve_operation_concurrency(
     operation, *, current_version, current_values, intervening_operations=(), business_validator=None,
+    apply=None,
 ):
     """Resolve a versioned operation envelope without assuming a domain model/dispatcher.
 
     ``current_values`` and the intervening operations are supplied by the eventual domain
-    dispatcher while it holds the resource lock. The service only persists a safe result on
-    Operacion; it never writes a domain resource itself.
+    dispatcher while it holds the resource lock. ``apply`` executes the validated
+    domain mutation and returns its resource. Without that callback the proposal
+    remains in review: editing an envelope cannot confirm a business mutation.
     """
     from django.db import transaction
 
     if operation.resource_id is None or operation.base_version is None:
         # Standalone create events append to history; they never replace a prior event.
         if operation.kind.upper().endswith("_CREATE") and not _is_protected(operation):
-            operation.resource_version = 1
-            operation.status = "UNDER_REVIEW" if _requires_review(operation) else "CONFIRMED"
-            operation.save(update_fields=("resource_version", "status", "updated_at"))
+            with transaction.atomic():
+                resource = apply(_payload(operation)) if apply is not None and not _requires_review(operation) else None
+                operation.resource_version = resource.version if resource is not None else None
+                operation.resource_id = resource.pk if resource is not None else operation.resource_id
+                operation.status = "CONFIRMED" if resource is not None else "UNDER_REVIEW"
+                operation.save(update_fields=("resource_id", "resource_version", "status", "updated_at"))
         return operation
 
     proposed = _payload(operation)
@@ -78,15 +83,17 @@ def resolve_operation_concurrency(
             return _mark_conflict(operation, current_version, base_version, [], current_values,
                                   proposed, "BUSINESS_RULE")
     with transaction.atomic():
-        operation.resource_version = current_version + 1
-        operation.status = "UNDER_REVIEW" if _requires_review(operation) else "CONFIRMED"
+        resource = apply(merged) if apply is not None and not _requires_review(operation) else None
+        operation.resource_version = resource.version if resource is not None else None
+        operation.resource_id = resource.pk if resource is not None else operation.resource_id
+        operation.status = "CONFIRMED" if resource is not None else "UNDER_REVIEW"
         response = dict(operation.response_data or {})
         review = dict(response.get("review_data") or {})
         review["payload"] = merged
         response.update({"status": operation.status, "resource_id": str(operation.resource_id),
                          "resource_version": operation.resource_version, "review_data": review})
         operation.response_data = response
-        operation.save(update_fields=("resource_version", "status", "response_data", "updated_at"))
+        operation.save(update_fields=("resource_id", "resource_version", "status", "response_data", "updated_at"))
     return operation
 
 
