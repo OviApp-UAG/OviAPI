@@ -21,6 +21,7 @@ from apps.health.models import HealthApplication, HealthProduct
 from apps.storage import almacen_memoria
 from apps.storage.models import EvidenceLink
 from apps.storage.test_evidencias import huella, jpeg
+from apps.synchronization.models import Operacion
 
 from .models import ImportBirthEvidence, ImportSimulation, ImportTemplateOrigin
 from .workbook import CAPTURE_SHEETS, SHEETS
@@ -46,7 +47,7 @@ class ImportAPITests(TestCase):
         }
         ImportTemplateOrigin.objects.create(ranch=self.ranch, origin=self.origin, context=self.metadata)
         self.client = APIClient()
-        authenticate_client(self.client, self.owner)
+        self.session = authenticate_client(self.client, self.owner)
         self.url = f"/api/v1/ranches/{self.ranch.pk}/imports/"
 
     def workbook(self, rows=None, *, formula=False, sheets=SHEETS):
@@ -75,6 +76,11 @@ class ImportAPITests(TestCase):
     def animal_row(self, external="QA-AN-1", folio="QA-A-001"):
         return [None, external, folio, "FEMALE", "PELIBUEY", "BLANCO", "COMPRA", date(2026, 11, 3),
             None, 1, 0, date(2026, 11, 3), None, None, None, None, None, None, None, str(self.owner.public_id), "PROVISIONAL"]
+
+    def grant_birth_import_permissions(self):
+        link = Vinculo.objects.get(user=self.owner, ranch=self.ranch)
+        link.permissions += ["animal.read", "birth.read", "birth.capture", "birth.attach_evidence"]
+        link.save(update_fields=["permissions"])
 
     def test_simulation_has_row_errors_indivisible_birth_and_no_product_writes(self):
         rows = {
@@ -110,6 +116,7 @@ class ImportAPITests(TestCase):
         self.assertEqual(Medicion.objects.count(), 0)
 
     def test_mixed_birth_uses_explicit_conditions_and_keeps_legacy_ambiguous_units_in_review(self):
+        self.grant_birth_import_permissions()
         today = ranch_today(self.ranch)
         mother = Animal.objects.create(sex="FEMALE", breed_code="PELIBUEY", color_code="BLANCO",
             registry_status="COMPLETE", birth_date=date(today.year - 2, 1, 1), registered_at=timezone.now())
@@ -143,6 +150,8 @@ class ImportAPITests(TestCase):
         self.assertEqual(confirmed.status_code, 200, confirmed.content)
         self.assertEqual(confirmed.json()["data"]["units"][0]["status"], "APPLIED", confirmed.content)
         birth = Parto.objects.get()
+        operation = Operacion.objects.get(kind='BIRTH_CREATE', resource_id=birth.pk)
+        self.assertEqual(operation.device_id, self.session.device_id)
         from .models import ImportAppliedIdentity
         from .workbook import stable_key
         for ref, condition in (("LIVE-CHILD", "STILLBORN"), ("STILL-CHILD", "LIVE")):
@@ -158,6 +167,7 @@ class ImportAPITests(TestCase):
         self._exercise_staged_birth(historical_review=True)
 
     def _exercise_staged_birth(self, *, historical_review):
+        self.grant_birth_import_permissions()
         almacen_memoria.AlmacenMemoria.reiniciar()
         today = ranch_today(self.ranch)
         mother = Animal.objects.create(sex="FEMALE", breed_code="PELIBUEY", color_code="BLANCO",

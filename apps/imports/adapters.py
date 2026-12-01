@@ -327,7 +327,7 @@ def record_birth_children(simulation, unit, operation_id, birth_id):
             raise StateConflict()
 
 
-def apply_additional_unit(actor, simulation, unit, request_id):
+def apply_additional_unit(actor, simulation, unit, request_id, *, device_id):
     from apps.accounts.access_policy import PermissionCode
     from apps.core.domain import write_operation
     operation_id = stable_id(simulation.ranch_id, unit.unit_key)
@@ -346,7 +346,7 @@ def apply_additional_unit(actor, simulation, unit, request_id):
             if evidence_id is None:
                 raise ValidationError({"evidencia_ref": "La evidencia necesita un vínculo verificable con la captura de este parto."})
         values = birth_row_values(payload, operation_id, actor, partial(resolve_animal, simulation), evidence_id=evidence_id)
-        result = submit(actor, simulation.ranch_id, values, None, request_id, import_unit_id=unit.pk if evidence_id else None)
+        result = submit(actor, simulation.ranch_id, values, device_id, request_id, import_unit_id=unit.pk if evidence_id else None)
         body, status = result[:2]
         if status == 202:
             unit.status = "NEEDS_REVIEW"

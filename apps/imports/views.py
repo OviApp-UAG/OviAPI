@@ -17,7 +17,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.access_policy import PermissionCode
 from apps.animals.models import EstanciaAnimal, FolioEstancia
-from apps.core.domain import require_access, write_operation
+from apps.core.domain import require_access, session_device, write_operation
 from apps.core.exceptions import IdempotencyConflict, VersionConflict
 from apps.accounts.services import _advisory_lock
 from apps.core.pagination import StrictPageNumberPagination
@@ -292,7 +292,7 @@ class ImportUnitsView(APIView):
         return paginator.get_paginated_response(data)
 
 
-def _apply_unit(actor, simulation, unit, request_id):
+def _apply_unit(actor, simulation, unit, request_id, device_id=None):
     payload = unit.payload
     original = original_export_result(actor, simulation, unit)
     if original is not None:
@@ -352,7 +352,7 @@ def _apply_unit(actor, simulation, unit, request_id):
             "MEASUREMENT_CAPTURE", str(animal_id), request_id,
             lambda ranch: create_weight(actor, ranch, animal_id, values), section="INVENTORY")
         return uuid.UUID(result["id"])
-    return apply_additional_unit(actor, simulation, unit, request_id)
+    return apply_additional_unit(actor, simulation, unit, request_id, device_id=device_id)
 
 
 def _visible_confirmation(actor, simulation, result):
@@ -495,7 +495,8 @@ class ImportConfirmView(APIView):
                 try:
                     with transaction.atomic():
                         require_access(request.user, ranch.pk, PermissionCode.DATA_IMPORT)
-                        resource_id = _apply_unit(request.user, simulation, unit, request_id_for(request))
+                        device_id = session_device(request) if unit.unit_type == 'BIRTH_UNIT' else None
+                        resource_id = _apply_unit(request.user, simulation, unit, request_id_for(request), device_id)
                         ImportAppliedIdentity.objects.create(ranch=ranch, origin=simulation.source_origin, unit_key=unit.unit_key, result_resource_id=resource_id, content_fingerprint=payload_fingerprint(unit.payload))
                         if unit.status == "VALID":
                             unit.status = "APPLIED"
