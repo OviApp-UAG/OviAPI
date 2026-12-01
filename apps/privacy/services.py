@@ -108,9 +108,9 @@ def can_govern(user):
     ))
 
 
-def visible_request(*, user, request_id):
+def visible_request(*, user, request_id, owner_only=False):
     query = PrivacyRequest.objects.select_related('requester', 'resolved_by')
-    if not can_govern(user):
+    if owner_only or not can_govern(user):
         query = query.filter(requester=user)
     row = query.filter(pk=request_id).first()
     if row is None:

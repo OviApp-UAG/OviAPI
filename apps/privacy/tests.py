@@ -49,6 +49,31 @@ class PrivacyRequestAPITests(TestCase):
             'motivo': 'Solicito conocer mis datos conservados.', **changes,
         }
 
+    def test_personal_scope_remains_private_for_privacy_governor(self):
+        foreign = self.client.post(API + '?scope=own', self.payload(), format='json')
+        own = self.gov_client.post(API + '?scope=own', self.payload(), format='json')
+        self.assertEqual(foreign.status_code, 201, foreign.data)
+        self.assertEqual(own.status_code, 201, own.data)
+        foreign_id, own_id = foreign.data['data']['id'], own.data['data']['id']
+
+        personal = self.gov_client.get(API + '?scope=own&page=1&page_size=1')
+        self.assertEqual(personal.status_code, 200, personal.data)
+        self.assertEqual([row['id'] for row in personal.data['data']], [own_id])
+        self.assertEqual(personal.data['meta']['pagination']['total_items'], 1)
+        self.assertEqual(self.gov_client.get(API + f'{foreign_id}/?scope=own').status_code, 404)
+        self.assertEqual(self.gov_client.get(API + f'{own_id}/?scope=own').status_code, 200)
+        self.assertEqual(self.client.get(API + f'{own_id}/?scope=own').status_code, 404)
+        self.assertEqual(self.gov_client.get(API + '?scope=all').status_code, 400)
+
+        governed = self.gov_client.get(API)
+        self.assertCountEqual([row['id'] for row in governed.data['data']], [own_id, foreign_id])
+        self.assertEqual(self.gov_client.get(API + f'{foreign_id}/').status_code, 200)
+        denied = self.gov_client.post(API + '?scope=own', self.payload(
+            subject_id=str(self.owner.public_id), verification_reference='Referencia de acreditación QA',
+        ), format='json')
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(PrivacyRequest.objects.count(), 2)
+
     def test_receipt_idempotency_contact_claim_is_not_identity_and_foreign_detail_is_hidden(self):
         payload = self.payload(request_type='CANCELLATION', contact_claim='new-contact@example.test')
         created = self.client.post(API, payload, format='json')
