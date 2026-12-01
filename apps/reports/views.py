@@ -1,4 +1,6 @@
 from datetime import date
+
+from django.db import transaction
 from uuid import UUID
 
 from rest_framework.exceptions import NotFound, ValidationError
@@ -32,8 +34,9 @@ def _uuid(value, field):
 
 
 class IndicatorsView(RanchAPIView):
+    @transaction.atomic
     def get(self, request, ranch_id):
-        allowed_keys = {'fecha_desde', 'fecha_hasta', 'fecha_corte', 'cohorte_id', 'codigos'}
+        allowed_keys = {'fecha_desde', 'fecha_hasta', 'fecha_corte', 'cohorte_id', 'codigos', 'formula_id', 'formula_version', 'animal_ids'}
         if set(request.query_params.keys()) - allowed_keys:
             raise ValidationError({'query': 'Parámetro desconocido.'})
         if any(len(request.query_params.getlist(key)) != 1 or not request.query_params.get(key) for key in request.query_params):
@@ -41,7 +44,7 @@ class IndicatorsView(RanchAPIView):
 
         # Membership and scope are checked before loading ranch data.
         require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY')
-        ranch = Ranch.objects.filter(pk=ranch_id).first()
+        ranch = Ranch.objects.select_for_update().filter(pk=ranch_id).first()
         if ranch is None:
             raise NotFound()
 
@@ -75,10 +78,28 @@ class IndicatorsView(RanchAPIView):
                     raise
             codes = [item.code for item in INDICATORS if has_finance or not item.financial]
 
-        results = calculate(ranch, start, end, cut, codes, cohort)
+        budget = None
+        budget_keys = {'formula_id', 'formula_version', 'animal_ids'}
+        supplied = budget_keys.intersection(request.query_params)
+        if supplied:
+            if supplied != budget_keys:
+                raise ValidationError({'query': 'El presupuesto requiere fórmula, versión y animales.'})
+            version = request.query_params['formula_version']
+            if not version.isascii() or not version.isdecimal() or int(version) < 1 or len(version) > 9:
+                raise ValidationError({'formula_version': 'Se requiere una versión entera positiva.'})
+            ids = [_uuid(value, 'animal_ids') for value in request.query_params['animal_ids'].split(',')]
+            if not ids or len(set(ids)) != len(ids) or len(ids) > 5000:
+                raise ValidationError({'animal_ids': 'Selecciona de 1 a 5000 identidades sin repetir.'})
+            budget = {'formula_id': _uuid(request.query_params['formula_id'], 'formula_id'),
+                      'formula_version': int(version), 'animal_ids': ids}
+        # Recheck authorization after taking the same ranch lock used by writers.
+        require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY')
+        if any(BY_CODE[code].financial for code in codes):
+            require_access(request.user, ranch_id, PermissionCode.FINANCE_READ, section='FINANCE')
+        results = calculate(ranch, start, end, cut, codes, cohort, budget)
         source = source_version(ranch, cut, start, end)
         key = __import__('hashlib').sha256('|'.join([
-            ','.join(codes), str(start or ''), str(end or ''), str(cut), str(cohort or ''),
+            ','.join(codes), str(start or ''), str(end or ''), str(cut), str(cohort or ''), str(budget or ''),
         ]).encode()).hexdigest()
         results = version_and_store(ranch, key, source, results)
         return Response(results)

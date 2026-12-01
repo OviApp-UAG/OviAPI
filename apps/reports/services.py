@@ -4,14 +4,16 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
+from django.apps import apps
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Sum
 
 from apps.animals.domain_models import AnimalFact
 from apps.animals.models import Animal, EstanciaAnimal, Medicion
 from apps.core.domain import ranch_today
 from apps.reproduction.models import CriaParto, EventoReproductivo, Gestacion, Parto
 from apps.ranches.models import Ranch
+from apps.nutrition.models import FormulaVersion, FormulaComponent, IngredientVersion
 from .catalog import BY_CODE, CALCULATION_VERSION
 from .models import IndicatorSnapshot
 
@@ -48,6 +50,19 @@ def source_version(ranch, cut, start, end):
         'weights': _records(weights, ['id', 'version', 'updated_at', 'animal_id', 'effective_date', 'value']),
         'period': [start, end, cut],
     }
+    try:
+        payments = apps.get_model('core', 'FinancialPayment').objects.filter(entry__ranch=ranch, fecha_pago__lte=cut)
+        if start:
+            payments = payments.filter(fecha_pago__gte=start)
+        if end:
+            payments = payments.filter(fecha_pago__lte=end)
+        sources['payments'] = _records(payments, ['id', 'entry_id', 'fecha_pago', 'importe_mxn', 'entry__tipo'])
+    except LookupError:
+        sources['payments'] = None
+    sources['formulas'] = _records(FormulaVersion.objects.filter(ranch=ranch),
+        ['id', 'identity', 'revision', 'updated_at', 'daily_kg', 'base', 'valid_from', 'valid_until'])
+    sources['components'] = _records(FormulaComponent.objects.filter(formula__ranch=ranch),
+        ['id', 'formula_id', 'ingredient_id', 'fraction', 'ingredient__price', 'ingredient__dry_fraction'])
     return _digest(sources)
 
 
@@ -102,7 +117,7 @@ def _cohort_births(ranch, start, end, cut, cohort_id):
     return births
 
 
-def calculate(ranch, start, end, cut, codes, cohort_id=None):
+def calculate(ranch, start, end, cut, codes, cohort_id=None, budget=None):
     if cohort_id is None:
         expanded = []
         for code in codes:
@@ -113,7 +128,7 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
                 campaign_ids = list(campaigns.values_list('cohort_id', flat=True).distinct())
                 if campaign_ids:
                     for identity in campaign_ids:
-                        expanded.extend(calculate(ranch, start, end, cut, [code], identity))
+                        expanded.extend(calculate(ranch, start, end, cut, [code], identity, budget))
                 else:
                     expanded.append(_indicator(BY_CODE[code], 0, 0, cohort_id=None, start=start, end=end, cut=cut,
                         coverage=_coverage(0, 0), explanation='No hay una campaña reproductiva identificada en la ventana solicitada.'))
@@ -125,22 +140,22 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
                 campaign_ids = list(campaigns.values_list('cohort_id', flat=True).distinct())
                 if campaign_ids:
                     for identity in campaign_ids:
-                        expanded.extend(calculate(ranch, start, end, cut, [code], identity))
+                        expanded.extend(calculate(ranch, start, end, cut, [code], identity, budget))
                 else:
-                    expanded.extend(calculate(ranch, start, end, cut, [code], UUID(int=0, version=4)))
+                    expanded.extend(calculate(ranch, start, end, cut, [code], UUID(int=0, version=4), budget))
             elif code in {'PROLIFICIDAD', 'MORTINATALIDAD', 'MORTALIDAD_PREDESTETE', 'TASA_DESTETE_COHORTE'}:
                 birth_query = _cohort_births(ranch, start, end, cut, None)
                 cohort_ids = list(birth_query.values_list('id', flat=True))
                 if not cohort_ids:
-                    expanded.extend(calculate(ranch, start, end, cut, [code], UUID(int=0, version=4)))
+                    expanded.extend(calculate(ranch, start, end, cut, [code], UUID(int=0, version=4), budget))
                 for identity in cohort_ids:
-                    expanded.extend(calculate(ranch, start, end, cut, [code], identity))
+                    expanded.extend(calculate(ranch, start, end, cut, [code], identity, budget))
         # Non-cohort formulas are evaluated once after cohort formulas are expanded.
         cohort_codes = {'PRENEZ_POR_CAMPANA', 'PARTO_GESTACION_CONFIRMADA', 'PROLIFICIDAD', 'MORTINATALIDAD',
                         'MORTALIDAD_PREDESTETE', 'TASA_DESTETE_COHORTE'}
         non_cohort_codes = [code for code in codes if code not in cohort_codes]
         if non_cohort_codes:
-            expanded.extend(calculate(ranch, start, end, cut, non_cohort_codes, UUID(int=0, version=4)))
+            expanded.extend(calculate(ranch, start, end, cut, non_cohort_codes, UUID(int=0, version=4), budget))
             for item in expanded:
                 if item['cohorte_id'] == str(UUID(int=0, version=4)):
                     item['cohorte_id'] = None
@@ -161,7 +176,7 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
         if code == 'INVENTARIO_VIVO_CORTE':
             living = set()
             for stay in cutoff_stays:
-                state_facts = list(stay.animal.facts.filter(annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'))
+                state_facts = list(stay.facts.filter(annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'))
                 dead = any(fact.kind in ['DEATH', 'EXIT'] for fact in state_facts)
                 missing = False
                 for fact in state_facts:
@@ -181,11 +196,15 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
             if end: gestations = gestations.filter(Q(breeding_event__effective_date__lte=end) | Q(breeding_event__isnull=True, created_at__date__lte=end))
             if cohort_id: gestations = gestations.filter(cohort_id=cohort_id)
             gestation_rows = list(gestations.select_related('diagnosis_event'))
-            total = len(gestation_rows)
-            confirmed = sum(1 for item in gestation_rows if item.status in ['CONFIRMED', 'ENDED_BY_BIRTH']
-                            and (item.diagnosis_event is None or item.diagnosis_event.effective_date <= cut))
-            diagnosed = sum(1 for item in gestation_rows if item.status not in ['NO_DIAGNOSIS', 'EXPOSED']
-                            and (item.diagnosis_event is None or item.diagnosis_event.effective_date <= cut))
+            # The population is unique females, not repeated episodes for the same ewe.
+            exposed_ids = {item.mother_id for item in gestation_rows}
+            total = len(exposed_ids)
+            confirmed_ids = {item.mother_id for item in gestation_rows
+                if item.status in ['CONFIRMED', 'ENDED_BY_BIRTH', 'ENDED_BY_LOSS']
+                and item.diagnosis_event is not None and item.diagnosis_event.effective_date <= cut}
+            diagnosed_ids = {item.mother_id for item in gestation_rows
+                if item.diagnosis_event is not None and item.diagnosis_event.effective_date <= cut}
+            confirmed, diagnosed = len(confirmed_ids), len(diagnosed_ids)
             row = _indicator(definition, confirmed, total, cohort_id=cohort_id, start=start, end=end, cut=cut,
                              coverage=_coverage(diagnosed, total), provisional='Hay hembras expuestas sin diagnóstico al corte.' if diagnosed < total else None,
                              explanation='Hay hembras expuestas sin diagnóstico al corte.' if diagnosed < total else None, multiplier=100)
@@ -242,11 +261,14 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
             for stay in cutoff_stays:
                 entered = stay.entry_date <= (end or cut)
                 not_exited_before = stay.exit_date is None or stay.exit_date >= (start or date.min)
-                if entered and not_exited_before:
+                stillborn = CriaParto.objects.filter(animal_id=stay.animal_id, birth_condition='STILLBORN').exclude(birth__status='ANNULLED').exists()
+                dead_before = stay.facts.filter(kind='DEATH', annulled=False, effective_date__lt=start or date.min).exists()
+                if entered and not_exited_before and not stillborn and not dead_before:
                     at_risk.add(stay.animal_id)
             if cohort_id:
                 member_ids = set(children.values_list('animal_id', flat=True))
                 at_risk &= member_ids
+            numerator = period.filter(animal_id__in=at_risk).values('animal_id').distinct().count()
             row = _indicator(definition, numerator, len(at_risk), cohort_id=cohort_id, start=start, end=end, cut=cut,
                              coverage=_coverage(len(at_risk), len(at_risk)), multiplier=100)
         elif code == 'GANANCIA_DIARIA_PESO':
@@ -254,7 +276,7 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
             if start: weights = [m for m in weights if m.effective_date >= start]
             if end: weights = [m for m in weights if m.effective_date <= end]
             if cohort_id:
-                member_ids = set(children.filter(birth_id=cohort_id).values_list('animal_id', flat=True))
+                member_ids = set(children.values_list('animal_id', flat=True))
                 weights = [m for m in weights if m.animal_id in member_ids]
             by_animal = {}
             for measurement in weights:
@@ -269,10 +291,30 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
                 day_total += days
                 observed += 1
             row = _indicator(definition, gain_total, day_total, cohort_id=cohort_id, start=start, end=end, cut=cut,
-                             coverage=_coverage(observed, len(by_animal)), explanation='Se requieren dos pesos con fechas reales diferentes por animal.' if day_total == 0 else None)
-        elif code in ('SALDO_CAJA_PERIODO', 'COSTO_ALIMENTARIO_PREVISTO'):
-            row = _indicator(definition, 0, 0, cohort_id=cohort_id, start=start, end=end, cut=cut,
-                             coverage=_coverage(0, 0), explanation='La base de datos no contiene todavía registros financieros verificables para este indicador.')
+                             coverage=_coverage(observed, len(by_animal)), explanation='Se requieren dos pesos con fechas reales diferentes por animal.' if day_total == 0 else ('Ganancia negativa: revisar las mediciones sin convertirlas en cero.' if gain_total < 0 else None))
+        elif code == 'SALDO_CAJA_PERIODO':
+            try:
+                Payment = apps.get_model('core', 'FinancialPayment')
+            except LookupError:
+                Payment = None
+            if Payment is None:
+                row = _indicator(definition, 0, 0, cohort_id=cohort_id, start=start, end=end, cut=cut,
+                    explanation='El módulo de pagos no está disponible.')
+            else:
+                payments = Payment.objects.filter(entry__ranch=ranch, fecha_pago__lte=min(end or cut, cut))
+                if start:
+                    payments = payments.filter(fecha_pago__gte=start)
+                income = payments.filter(entry__tipo='INCOME').aggregate(total=Sum('importe_mxn'))['total'] or Decimal('0')
+                expense = payments.filter(entry__tipo='EXPENSE').aggregate(total=Sum('importe_mxn'))['total'] or Decimal('0')
+                row = _indicator(definition, income - expense, 1, cohort_id=cohort_id, start=start, end=end, cut=cut,
+                    coverage=_coverage(payments.count(), payments.count()), explanation='Cobros menos pagos reales en MXN; no es utilidad neta.')
+        elif code == 'COSTO_ALIMENTARIO_PREVISTO':
+            estimate, assumptions, missing = planned_feed_budget(ranch, start, end, cut, budget)
+            row = _indicator(definition, estimate or 0, 0 if estimate is None else 1,
+                cohort_id=cohort_id, start=start, end=end, cut=cut,
+                explanation='; '.join(missing) if missing else 'Presupuesto planificado; no representa consumo observado ni genera un asiento.')
+            row['supuestos'] = assumptions
+            row['faltantes'] = missing
         if row:
             # Any open requested window remains provisional unless already not calculable.
             if row['quality'] == 'FINAL' and end is not None and cut < end:
@@ -280,6 +322,51 @@ def calculate(ranch, start, end, cut, codes, cohort_id=None):
                 row['explanation'] = 'La ventana solicitada aún no ha llegado a su fecha final de seguimiento.'
             result.append(row)
     return result
+
+
+
+def planned_feed_budget(ranch, start, end, cut, budget):
+    from rest_framework.exceptions import NotFound
+    assumptions = dict(budget or {})
+    if not budget or start is None or end is None:
+        return None, assumptions, ['Se requieren fechas, fórmula/version y animales explícitos para un presupuesto.']
+    formula = FormulaVersion.objects.filter(ranch=ranch, identity=budget['formula_id'],
+        revision=budget['formula_version']).prefetch_related('components__ingredient').first()
+    if formula is None:
+        raise NotFound()
+    ids = budget['animal_ids']
+    stays = EstanciaAnimal.objects.filter(ranch=ranch, animal_id__in=ids, entry_date__lte=start).exclude(status='ANNULLED').filter(Q(exit_date__isnull=True) | Q(exit_date__gte=end))
+    if set(stays.values_list('animal_id', flat=True)) != set(ids):
+        raise NotFound()
+    missing = []
+    components = list(formula.components.all())
+    if formula.daily_kg is None:
+        missing.append('Falta cantidad diaria de la fórmula.')
+    if not components or sum((component.fraction for component in components), Decimal(0)) != 1:
+        missing.append('Fórmula incompleta: las fracciones deben sumar uno.')
+    if (formula.valid_from and formula.valid_from > start) or (formula.valid_until and formula.valid_until < end):
+        missing.append('La fórmula no es vigente durante todo el periodo.')
+    unit_cost = Decimal(0)
+    for component in components:
+        ingredient = component.ingredient
+        if ingredient.price is None:
+            missing.append(f'Falta precio del ingrediente {ingredient.identity}, versión {ingredient.revision}.')
+            continue
+        fraction = component.fraction
+        if formula.base == 'MS':
+            if not ingredient.dry_fraction:
+                missing.append(f'Falta materia seca del ingrediente {ingredient.identity}.')
+                continue
+            fraction /= ingredient.dry_fraction
+        unit_cost += fraction * ingredient.price
+    days = (end - start).days + 1
+    assumptions = {'formula_id': str(formula.identity), 'formula_version': formula.revision,
+        'animal_ids': [str(identity) for identity in ids], 'cantidad_animales': len(ids),
+        'dias': days, 'base': formula.base, 'cantidad_diaria_kg': _json_number(formula.daily_kg),
+        'precio_mxn_kg': _json_number(unit_cost) if not missing else None, 'is_observed_consumption': False}
+    if missing:
+        return None, assumptions, missing
+    return formula.daily_kg * unit_cost * days * len(ids), assumptions, []
 
 
 def version_and_store(ranch, query_key, source_data_version, results):
