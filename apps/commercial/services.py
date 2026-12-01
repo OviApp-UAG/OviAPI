@@ -372,6 +372,9 @@ def edit(actor, ranch, offer_id, values):
     offer = _locked(ranch, offer_id, values)
     if offer.status not in EDITABLE_STATUSES:
         raise StateConflict()
+    if 'ANIMAL_NOT_AVAILABLE' in availability.unavailable_reasons(load(offer.pk)):
+        # El borrador de un animal que murió o salió se conserva, pero ya no se edita.
+        raise StateConflict()
     before = _audit_data(offer)
     _apply_fields(offer, values)
     photos = _photos(ranch, values['photo_ids']) if 'photo_ids' in values else None

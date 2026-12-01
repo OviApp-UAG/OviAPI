@@ -517,6 +517,9 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
         row = Offer.objects.get(pk=draft['id'])
         self.assertEqual((row.status, row.closure_kind), ('DRAFT', ''))
         self.assertEqual(self.step(draft, 'publish', self.confirmation(), 409)['error']['code'], 'STATE_CONFLICT')
+        edit = self.send('patch', f'{self.offers}{draft["id"]}/', {'base_version': draft['version'], 'municipio': 'Tala'}, 409)
+        self.assertEqual(edit['error']['code'], 'STATE_CONFLICT')
+        self.assertEqual(Offer.objects.get(pk=draft['id']).version, draft['version'])
 
     def test_paused_offer_also_closes_when_the_animal_dies(self):
         self.step(self.offer, 'pause', {'motivo': 'Se revisa el precio con el dueño'})
@@ -531,6 +534,7 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
             {'base_version': 1, 'decision': 'CLOSED', 'fecha_efectiva': self.today,
              'responsable_id': str(self.owner.public_id), 'motivo': 'Se da por perdido tras la búsqueda'}, 200)
         self.assertEqual(self.closed(), ('CLOSED', 'EXIT', None))
+        self.assertEqual(Offer.objects.get().closure_reason, availability.CLOSURE_REASONS['MISSING_CLOSED'])
         self.assert_withdrawn()
 
     def test_pending_transfer_keeps_the_offer_but_blocks_a_new_reservation(self):
@@ -596,7 +600,8 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
         def both():
             row = availability.with_availability(Offer.objects.select_related('animal', 'stay')).get(pk=self.offer['id'])
             stay = EstanciaAnimal.objects.select_related('animal', 'ranch').get(pk=self.stay.pk)
-            projected = state_input(stay, ranch_today(self.ranch))['estado_inventario'] in availability.AVAILABLE_INVENTORY
+            # Una transferencia pendiente no retira la oferta ya publicada.
+            projected = state_input(stay, ranch_today(self.ranch))['estado_inventario'] in ('ACTIVE', 'TRANSFER_PENDING')
             return 'ANIMAL_NOT_AVAILABLE' not in availability.unavailable_reasons(row), projected
         self.assertEqual(both(), (True, True))
         Animal.objects.filter(pk=self.animal.pk).update(registry_status='ANNULLED')
@@ -651,7 +656,7 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
         mine = self.client.get(f'/api/v1/offers/{self.offer["id"]}/').json()['data']
         self.assertEqual(mine['no_disponible_por'], ['AUDIENCE'])
         with transaction.atomic():
-            availability.on_audience_ended(self.ranch.pk, self.association.pk, self.owner)
+            availability.on_audience_ended(self.affiliation, self.owner)
         self.assertEqual(self.closed(), ('CLOSED', 'PERMISSION_WITHDRAWN', None))
 
     def test_published_data_is_not_replaced_by_later_changes(self):

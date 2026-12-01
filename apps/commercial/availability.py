@@ -34,15 +34,13 @@ PUBLISH_PERMISSION = PermissionCode.MOVEMENT_CONFIRM
 #: la baja detiene nuevas comparticiones (REGLAS §2.4): publicar exige afiliación ``ACTIVE``.
 CURRENT_AFFILIATIONS = ('ACTIVE', 'WITHDRAWAL_PENDING')
 PUBLISHABLE_AFFILIATION = 'ACTIVE'
-#: Estados del inventario con los que una oferta ya publicada sigue visible. Publicar y
-#: reservar exigen ``ACTIVE``.
-AVAILABLE_INVENTORY = ('ACTIVE', 'TRANSFER_PENDING')
 
 CLOSURE_REASONS = {
     'SALE': 'Cierre automático: se confirmó la venta del animal.',
     'DEATH': 'Cierre automático: se registró la muerte del animal.',
     'SLAUGHTER': 'Cierre automático: se registró el sacrificio del animal.',
     'EXIT': 'Cierre automático: se confirmó la salida del animal del rancho.',
+    'MISSING_CLOSED': 'Cierre automático: se cerró el extravío del animal sin recuperarlo.',
     'PERMISSION_WITHDRAWN': 'Cierre automático: se retiró el permiso que sostenía la publicación.',
 }
 #: Tipo de cierre según el motivo de la salida externa (apps.health.services.external_exit).
@@ -108,13 +106,13 @@ def unavailable_reasons(offer):
     return reasons
 
 
-def _close(offers, kind, actor, *, movement=None):
+def _close(offers, kind, actor, *, movement=None, reason=None):
     closed, now = [], timezone.now()
     for offer in offers.select_for_update(of=('self',)).exclude(status='CLOSED').order_by('pk'):
         before = {'status': offer.status}
         offer.status = 'CLOSED'
         offer.closed_at, offer.closed_by = now, actor
-        offer.closure_kind, offer.closure_reason = kind, CLOSURE_REASONS[kind]
+        offer.closure_kind, offer.closure_reason = kind, reason or CLOSURE_REASONS[kind]
         offer.movement = movement if kind == 'SALE' else None
         offer.version += 1
         offer.updated_by = actor
@@ -142,6 +140,12 @@ def on_animal_unavailable(stay, kind, actor, *, movement=None):
     return _close(Offer.objects.filter(stay=stay).exclude(status='DRAFT'), kind, actor, movement=movement)
 
 
+def on_missing_closed(stay, actor):
+    """Extravío cerrado sin recuperar: una salida confirmada (REGLAS §7.3) con su propio motivo."""
+    return _close(Offer.objects.filter(stay=stay).exclude(status='DRAFT'), 'EXIT', actor,
+                  reason=CLOSURE_REASONS['MISSING_CLOSED'])
+
+
 def on_exit(stay, exit_reason, actor, movement):
     return on_animal_unavailable(stay, EXIT_CLOSURES.get(exit_reason, 'EXIT'), actor, movement=movement)
 
@@ -152,7 +156,7 @@ def on_permission_withdrawn(ranch_id, user, actor):
                   'PERMISSION_WITHDRAWN', actor)
 
 
-def on_audience_ended(ranch_id, association_id, actor):
-    """Fin de la afiliación: la audiencia confirmada deja de existir para ese rancho."""
-    return _close(Offer.objects.filter(ranch_id=ranch_id, association_id=association_id).exclude(status='DRAFT'),
+def on_audience_ended(affiliation, actor):
+    """Fin de una afiliación: se cierran las ofertas publicadas con esa misma afiliación."""
+    return _close(Offer.objects.filter(affiliation=affiliation).exclude(status='DRAFT'),
                   'PERMISSION_WITHDRAWN', actor)

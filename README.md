@@ -976,11 +976,11 @@ aunque ningún cliente pulse cerrar:
 | Venta externa (`R/external-exits/`) | `apps.health.services.external_exit` | `SALE`, enlazada al movimiento |
 | Sacrificio | `external_exit` | `SLAUGHTER` |
 | Donación u otra salida | `external_exit` | `EXIT` |
-| Extravío cerrado (`resolve/` con `CLOSED`) | `apps.health.services.resolve_missing` | `EXIT` |
+| Extravío cerrado (`resolve/` con `CLOSED`) | `apps.health.services.resolve_missing` | `EXIT`, con motivo propio |
 
 El cierre alcanza publicadas, reservadas y pausadas de esa estancia. Un borrador
 no tiene transición a `CLOSED`: se queda como borrador que ya no puede
-publicarse. El cierre lo aplica el servidor; su auditoría (`CLOSE`, con el tipo
+publicarse ni editarse (`409 STATE_CONFLICT`). El cierre lo aplica el servidor; su auditoría (`CLOSE`, con el tipo
 de cierre) nombra a la persona que registró el hecho y no lleva la operación de
 ese hecho, que se confirma después. Si el cierre falla, el hecho se revierte. Un
 cierre manual con `movement_id` exige una salida por venta vigente de esa misma
@@ -1004,7 +1004,7 @@ Así el retiro de un permiso surte efecto en la siguiente petición y no se desh
 solo: devolver el permiso o afiliarse otra vez no vuelve a mostrar la oferta; el
 dueño tiene que pausarla y confirmar de nuevo la publicación. Para dejar el
 cierre escrito existen `on_permission_withdrawn(ranch_id, user, actor)` y
-`on_audience_ended(ranch_id, association_id, actor)` en
+`on_audience_ended(afiliacion, actor)` en
 `apps/commercial/availability.py`, que cierran con tipo `PERMISSION_WITHDRAWN`.
 
 ### Límites y pendientes
@@ -1057,7 +1057,7 @@ cierre escrito existen `on_permission_withdrawn(ranch_id, user, actor)` y
    (REGLAS §7.3) y la oferta se cierra con tipo `EXIT`.
 5. Borrador: el diagrama no tiene `DRAFT → CLOSED`, así que un borrador no se
    descarta a mano ni lo cierra el servidor; si el animal muere o sale queda
-   como borrador no publicable.
+   como borrador que no se publica ni se edita.
 6. Pausa, reserva y cierre: el contrato pide «dueño/publicador habilitado»; el
    caso de uso CU-14 deja pausar y reservar al delegado comercial. Se siguió el
    contrato.
