@@ -120,6 +120,76 @@ La verificación reproducible es `python tools/verificar.py --concurrencia hilos
 con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
 queda acreditado por una ejecución con hilos en Windows.
 
+## API-027 · Posibles duplicados de parto
+
+[OviAPI #57](https://github.com/OviApp-UAG/OviAPI/issues/57) aplica REGLAS 3.5 sobre la ruta real de partos y agrega las rutas `duplicate-reviews` de DOC-002 §1.6.6. El comportamiento y los límites están en el README, «API-027 · Posibles duplicados de parto».
+
+```powershell
+python manage.py test apps.reproduction.test_duplicados --noinput
+```
+
+Las pruebas usan las vistas reales, sesiones reales (`authenticate_client`) y PostgreSQL. Los datos son sintéticos.
+
+| Comprobación | Casos | Esperado |
+|---|---|---|
+| Segundo envío del mismo parto | A-11, RF-06, RF-16 | 202 `UNDER_REVIEW` / `POSSIBLE_DUPLICATE`; ninguna fila nueva de parto, cría, animal, estancia o folio; `inventory/` devuelve los mismos vivos |
+| Bases de coincidencia | REGLAS 3.5 | Misma gestación con otra fecha: posible duplicado (`PREGNANCY`). Misma madre y fecha sin gestación: `MOTHER_DATE`. Otra fecha sin gestación, otra madre o primer parto anulado: parto nuevo |
+| Primer envío todavía en revisión | REGLAS 3.2, 3.5 | En un rancho afiliado sin gestación, la segunda captura apunta a la primera, que espera a la asociación; ninguna crea animales |
+| Lista de posibles duplicados | RF-19, ADR-003, ADR-008 | Propuesta, primer envío, instantes y acuse con la forma de ADR-005; filtro por estado; parámetro, orden o página inválidos 400 (nunca 500); la consulta no escribe y hace el mismo número de consultas con 1 revisión que con 8 de 4 primeros envíos |
+| `LINK_DUPLICATE` | A-11, RF-19, ADR-005 | El primer parto conserva versión y crías; la captura queda `REJECTED` y su acuse apunta al primer parto; 1 evento `RESOLVE` con motivo, responsable y versiones 1 → 2; repetir la captura devuelve `400` con `ALREADY_EXISTS` sin escribir |
+| `ADMIT_DISTINCT` | A-11, RF-06, ADR-005 | 1 parto y 2 crías nuevos a nombre de quien capturó; `BIRTH_CREATED` de esa cuenta y `RESOLVE` de quien resolvió; repetir la captura devuelve `201` con ese parto, sin otra alta |
+| `ADMIT_DISTINCT` con revisión institucional pendiente | REGLAS 3.2/3.3 | No crea parto; la captura sigue `UNDER_REVIEW` con `INSTITUTIONAL_REVIEW` |
+| Repetición de la resolución | ADR-005, RNF-07 | Mismo `operation_id`: mismo resultado y cero filas nuevas; con otro contenido, `409 IDEMPOTENCY_CONFLICT`; otra operación sobre una revisión resuelta, `409 STATE_CONFLICT` |
+| Versiones revisadas | RF-19, ADR-005, DOC-002 §1.6.1 | Con `first_resource_version` o `base_version` que ya cambiaron, `409 VERSION_CONFLICT` y nada cambia |
+| Captura que ya no puede admitirse | RF-06, ADR-004 | Folio ocupado `409 ANIMAL_FOLIO_CONFLICT`; gestación con parto, catálogo retirado o responsable que ya no está vigente `409 STATE_CONFLICT`; la revisión sigue pendiente |
+| Autoridad | REGLAS 3.5, ADR-004 | Independiente: dueño 200, trabajadora 403, cuenta ajena 404, sin sesión 401. Afiliado: administración de la asociación 200, dueño 403, otra asociación 404, quien capturó 403. Salida pendiente sigue siendo afiliado; afiliación terminada, no |
+| Entrada estricta | ADR-002, ADR-008 | Motivo corto o nulo, decisión fuera del catálogo, versión no entera, campo desconocido o dato faltante: 400 sin escribir |
+| Reversión | RNF-07, RNF-08 | Si la auditoría falla después de crear el parto admitido: 500 y ninguna fila nueva; la revisión y el acuse quedan como estaban |
+| Restricciones de la base | DOC-003 §1.7.13 | PostgreSQL rechaza estado o decisión desconocidos, dos primeros envíos, una decisión sin responsable, fecha, motivo y versión, una captura confirmada sin parto y un duplicado enlazado con parto propio |
+| Paso de datos de la migración | — | Una revisión previa recibe su primer parto y su marca institucional sin cambiar de versión; una captura ilegible se queda igual |
+| Seis capturas simultáneas del mismo parto | A-11, RNF-07, SRS §1.3.1 | Con una conexión real por petición: exactamente 1 × 201 y 5 × 202; 1 parto, 1 cría y 5 revisiones que apuntan a ese parto |
+| Resoluciones simultáneas | RF-19, RNF-07 | Seis decisiones distintas a la vez: 1 × 200 y 5 × `409 STATE_CONFLICT`, 1 evento `RESOLVE`. La misma resolución seis veces a la vez: 6 × 200 iguales, 1 parto admitido. Una resolución y cuatro capturas nuevas a la vez en el mismo rancho: 200 y 4 × 202, sin interbloqueo |
+
+### Cómo se sabe que estas pruebas detectan fallos
+
+El 2026-12-01 se quitó un control a la vez en el árbol de trabajo (cada archivo se restauró al terminar su corrida) y se corrió `manage.py test apps.reproduction.test_duplicados` en Windows 11 con Python 3.13.7 y PostgreSQL 17.12. Los 24 casos terminaron con código 1; con todos los controles en su lugar, las 41 pruebas pasan.
+
+| Control quitado | Lo detectó |
+|---|---|
+| Detección: no se busca el primer envío | Código 1 (fallas: 36): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_admitir_con_un_folio_ya_ocupado_no_cambia_nada_y_despues_se_puede_enlazar` y 34 más |
+| Detección: no se compara la gestación | Código 1 (fallas: 2): `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no`, `test_la_misma_gestacion_con_otra_fecha_tambien_es_posible_duplicado` |
+| Detección: una captura en revisión no cuenta como primer envío | Código 1 (fallas: 2): `test_enlazar_a_una_captura_en_revision_no_inventa_un_parto`, `test_sin_gestacion_el_primer_envio_es_la_captura_que_espera_a_la_asociacion` |
+| Detección: un parto anulado cuenta como primer envío | Código 1 (fallas: 1): `test_un_parto_anulado_no_es_primer_envio` |
+| Captura: la revisión no guarda la necesidad institucional | Código 1 (fallas: 1): `test_sin_gestacion_el_primer_envio_es_la_captura_que_espera_a_la_asociacion` |
+| Autoridad: en afiliados decide el dueño (se ignora la afiliación) | Código 1 (fallas: 4, errores: 2): `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no`, `test_enlazar_a_una_captura_en_revision_no_inventa_un_parto` y 4 más |
+| Autoridad: no se exige ser dueño en un rancho independiente | Código 1 (fallas: 1): `test_solo_el_dueno_ve_y_resuelve_en_un_rancho_independiente` |
+| Autoridad: quien capturó puede resolver su captura | Código 1 (fallas: 1): `test_quien_capturo_no_resuelve_su_propia_captura_aunque_sea_de_la_asociacion` |
+| Lista: no se comprueba la autoridad | Código 1 (fallas: 4): `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no`, `test_salida_pendiente_sigue_siendo_afiliado_y_afiliacion_terminada_ya_no` y 1 más |
+| Resolución: no se comprueba la versión del primer envío | Código 1 (errores: 1): `test_si_el_primer_parto_cambio_hay_que_revisar_su_version_actual` |
+| Resolución: una revisión resuelta se puede volver a decidir | Código 1 (fallas: 2): `test_resoluciones_simultaneas_distintas_solo_aplican_una`, `test_una_resolucion_no_se_reabre` |
+| Resolución: admite revisiones que no son posible duplicado | Código 1 (errores: 1): `test_una_captura_solo_institucional_no_aparece_ni_se_resuelve_como_duplicado` |
+| Resolución: no se limita al rancho de la ruta | Código 1 (fallas: 1): `test_la_revision_de_otro_rancho_o_inexistente_no_se_encuentra` |
+| Resolución: admitir aprueba también la excepción institucional | Código 1 (fallas: 1): `test_sin_gestacion_el_primer_envio_es_la_captura_que_espera_a_la_asociacion` |
+| Resolución: el parto admitido queda a nombre de otra cuenta (el dueño) | Código 1 (fallas: 1): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora` |
+| Resolución: el acuse de la captura no cambia | Código 1 (fallas: 3): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura` y 1 más |
+| Resolución: no se comprueba la versión de la revisión (base_version) | Código 1 (errores: 1): `test_si_la_revision_cambio_hay_que_revisar_su_version_actual` |
+| Resolución: al admitir no se vuelve a comprobar al responsable | Código 1 (errores: 1): `test_admitir_vuelve_a_comprobar_al_responsable_de_la_captura` |
+| Resolución: el rechazo no deja su error en el acuse guardado | Código 1 (fallas: 1): `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura` |
+| Lista: el orden del cliente llega sin traducir a la consulta | Código 1 (errores: 1): `test_la_lista_filtra_por_estado_y_rechaza_parametros_desconocidos` |
+| Lista: el acuse no trae la identidad de la operación | Código 1 (fallas: 4): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura` y 2 más |
+| Resolución: sin auditoría | Código 1 (fallas: 5, errores: 1): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no` y 4 más |
+| Repetición: la captura enlazada vuelve a responder 202 | Código 1 (fallas: 1, errores: 1): `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura`, `test_repetir_la_captura_enlazada_devuelve_el_rechazo_sin_ejecutar_nada` |
+| Repetición: la captura admitida sigue respondiendo 202 | Código 1 (fallas: 1): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora` |
+
+Quitar el bloqueo del rancho de `resolve` no se probó por separado: la fila de la revisión también se bloquea (`select_for_update`) y por sí sola ya impide dos decisiones.
+
+### Qué no cubre
+
+- **La consolidación de dos fichas del mismo animal (A-14) no se implementó**: depende de las solicitudes de corrección de API-025 y API-026 (ver «Casos pendientes»).
+- Estas comprobaciones corren en la suite de pruebas, con hilos y una conexión por petición, no bajo el servidor del ensayo de concurrencia. La ruta real de partos entra al ensayo con API-021, que trae su autenticación y sus datos sintéticos; no se duplicaron aquí.
+- La autoridad del técnico evaluador no se prueba porque hoy no puede llegar a estas rutas (README, «Límites y pendientes»).
+- `meta.receipt` y la consulta del acuse por `sync/operations/` no existen en `testing`; el acuse se comprueba en la fila `Operacion` de la captura, en `captura.receipt` y al repetir el envío.
+
 ## Ensayo de concurrencia
 
 ```powershell
@@ -305,6 +375,9 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Mantenimiento excepcional y disociación de la auditoría (REGLAS 7.1) | No hay vía para saltarse los disparadores; requerirá un procedimiento propio con su rastro |
 | Roles de base de datos separados (migración y ejecución) | El rol de ejecución no debe ser superusuario, ni dueño de `core_auditoria` ni de sus funciones, ni tener `TRUNCATE` sobre tablas que la referencien o que ella referencie. Tarea de OPS; el ensayo lo informa |
 | Hecho y auditoría en bloques atómicos distintos | `set_rollback` solo alcanza el bloque en curso: si alguien aísla la auditoría en un `atomic()` interno y captura el error, el hecho se confirma sin rastro. Regla de uso fijada con una prueba, no garantía técnica |
+| A-14: consolidar dos fichas del mismo animal (tercer criterio de API-027) | DOC-002 la define como solicitud `ANIMAL_CONSOLIDATION` de `correction-requests`; esas rutas y su resolución son de API-025 y API-026 y no existen |
+| A-11 bajo el servidor del ensayo, con `duplicate-reviews` | El ensayo no entra a la ruta real de partos: su autenticación y sus datos sintéticos llegan con API-021. API-027 lo comprueba en la suite con una conexión real por petición |
+| Resolución de duplicados por el técnico evaluador | El catálogo 1.0 de API-009 no le concede `correction.resolve` y las rutas de dominio no reciben su ámbito delegado |
 
 ## Defectos encontrados en otros componentes
 

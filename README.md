@@ -987,6 +987,148 @@ API-010 sigue siendo una implementación parcial. El issue #14 permanece abierto
   rollback y conflictos de versión. La validación multiproceso con Gunicorn
   `gthread` sigue pendiente de GitHub Actions.
 
+### API-027 · Posibles duplicados de parto
+
+[OviAPI #57](https://github.com/OviApp-UAG/OviAPI/issues/57) aplica REGLAS 3.5
+(RF-06, RF-16, RF-19, RNF-07; escenario A-11): dos teléfonos sin red pueden
+guardar el mismo parto con operaciones distintas. El primero que llega se
+conserva; el segundo queda en revisión con su contenido, sin crías en el
+inventario, hasta que lo decide quien tiene autoridad.
+
+**Detección** (`apps.reproduction.duplicates.find_first`, dentro de
+`POST ranches/{ranch_id}/births/`, con el rancho bloqueado):
+
+- Otra operación de la misma madre y rancho con la **misma gestación** es un
+  posible duplicado aunque diga otra fecha. Antes respondía `409 STATE_CONFLICT`.
+- Sin gestación, o si ningún envío anterior usó esa gestación, se compara la
+  **fecha efectiva**: una hembra no pare dos veces el mismo día.
+- El primer envío es el parto guardado más antiguo que coincide. Si todavía no
+  hay parto (rancho afiliado sin gestación o fuera del mes: las dos capturas
+  esperan a la asociación), el primer envío es la captura en revisión más antigua.
+- Un parto anulado no cuenta. Folios, horas y evidencia no deciden: se muestran
+  a quien revisa.
+- La respuesta sigue siendo `202` con `status: UNDER_REVIEW` y
+  `motivo_revision: POSSIBLE_DUPLICATE`. Cambio respecto de `testing`: en un
+  rancho afiliado el posible duplicado tiene prioridad sobre
+  `INSTITUTIONAL_REVIEW`; la necesidad institucional se guarda aparte
+  (`revision_institucional`) y no se pierde.
+
+**Rutas** (DOC-002 §1.6.6), bajo `/api/v1/`:
+
+| Ruta | Comportamiento |
+|---|---|
+| GET `ranches/{ranch_id}/duplicate-reviews/` | Capturas que coinciden con un envío anterior. Filtro `status`: `UNDER_REVIEW`, `LINKED_DUPLICATE` o `ADMITTED_DISTINCT`; paginación y `ordering` (`created_at`) de ADR-003. No escribe nada |
+| POST `ranches/{ranch_id}/duplicate-reviews/{id}/resolve/` | `operation_id`, `base_version` (la de la revisión, DOC-002 §1.6.1), `decision` (`LINK_DUPLICATE` o `ADMIT_DISTINCT`), `first_resource_version` (la del primer envío) y `motivo` (10 a 1,000 caracteres). Responde 200 con la revisión resuelta |
+
+Cada revisión trae lo que RF-19 pide ver: `captura` (la propuesta: fecha,
+instante, gestación, responsable, evidencias y crías con folio, sexo, condición,
+raza, color y peso), `primer_envio` (`tipo: BIRTH` con sus crías guardadas, o
+`tipo: REVIEW`), `coincidencia` (`PREGNANCY` o `MOTHER_DATE`), el instante de
+registro de ambos (`created_at`), `resolucion` (decisión, motivo, quién, cuándo
+y versión revisada) y `captura.receipt`, el acuse vigente de la captura con la
+forma de ADR-005 (`operation_id`, `status`, `received_at`, `resource_id`,
+`resource_version` y, si se rechazó, `error`).
+
+**Quién resuelve** (`duplicates.authorize`, dentro de la transacción y con el
+rancho bloqueado; ADR-004):
+
+- Rancho afiliado (afiliación `ACTIVE` o `WITHDRAWAL_PENDING`): quien tiene
+  `correction.resolve` por la asociación, nunca quien hizo la captura. El dueño
+  recibe 403; otra asociación, 404.
+- Rancho independiente: un dueño (perfil `OWNER`) con `animal.edit_direct`. Un
+  trabajador recibe 403.
+- Cuenta la afiliación del día en que se resuelve.
+
+**Qué hace cada decisión.** Todo ocurre en una transacción: decisión, alta (si
+la hay), acuse de la captura, operación de quien resuelve y auditoría `RESOLVE`
+con su motivo. Si algo falla, no queda nada.
+
+| Decisión | Efecto | Captura | Repetir el `POST births/` original |
+|---|---|---|---|
+| `LINK_DUPLICATE` | La captura queda enlazada al primer envío. No se crea ni se borra nada; el primer parto conserva su versión | `REJECTED`; el acuse apunta al primer parto | `400 VALIDATION_ERROR` con la incidencia `ALREADY_EXISTS` |
+| `ADMIT_DISTINCT` | Se guarda el parto de la captura, con sus crías, por el mismo paso que la ruta (`births.register_birth`). El autor del parto es quien lo capturó; la decisión es de quien resolvió | `CONFIRMED`, o `EVIDENCE_PENDING` si falta la foto; el acuse apunta al parto nuevo | `201` con el parto guardado, sin otra alta |
+| `ADMIT_DISTINCT` cuando además falta la revisión institucional | No se crea el parto: decidir sobre duplicidad no aprueba la excepción de 3.2/3.3. La captura pasa a `motivo_revision: INSTITUTIONAL_REVIEW` | Sigue `UNDER_REVIEW` | `202` con el motivo actualizado |
+
+Errores: `409 VERSION_CONFLICT` si la revisión o el primer envío ya no tienen
+la versión enviada; `409 STATE_CONFLICT` si la revisión ya se resolvió (no se reabre), si
+la gestación ya tiene parto confirmado o si la captura ya no puede guardarse
+como se recibió, porque al admitir se repiten hoy las comprobaciones de la
+captura (catálogo, responsable vigente, evidencia y estancia de la madre);
+`409 ANIMAL_FOLIO_CONFLICT` si un folio de la captura ya está ocupado;
+`409 IDEMPOTENCY_CONFLICT` si se reutiliza el `operation_id` con otro contenido.
+Repetir la misma resolución devuelve el mismo resultado y no la aplica otra vez.
+
+**Migración.** `core.0013_revision_duplicados_parto` agrega a `BirthReview` el
+primer envío, la base de la coincidencia, la marca institucional, la resolución
+y el parto admitido, con restricciones que impiden estados incoherentes (una
+decisión sin responsable, motivo y versión; una captura confirmada sin parto; un
+duplicado enlazado con parto propio). Su paso de datos anota las revisiones que
+ya existían: la marca institucional y, si lo hay, el primer parto recibido. No
+cambia su motivo, estado ni versión.
+
+**Cómo se prueba.** `apps/reproduction/test_duplicados.py` usa las vistas
+reales, sesiones reales y PostgreSQL:
+
+```powershell
+python manage.py test apps.reproduction.test_duplicados --noinput
+```
+
+Cubre A-11 (el segundo envío no agrega animales ni cambia `inventory/`), las
+dos bases de coincidencia, la lista y su número fijo de consultas, las dos
+decisiones con su acuse y su auditoría, repetición, versión cambiada, folio
+ocupado, autoridad en ranchos independientes y afiliados, entrada estricta,
+reversión completa si falla la auditoría, las restricciones de la base, el paso
+de datos de la migración y, con una conexión real por petición, seis capturas
+simultáneas del mismo parto (un parto y cinco revisiones) y resoluciones
+simultáneas (se aplica una). Las cifras de cada corrida están en
+[docs/VERIFICACIONES.md](docs/VERIFICACIONES.md#api-027--posibles-duplicados-de-parto).
+
+**Límites y pendientes.**
+
+- **Consolidación de dos fichas del mismo animal (A-14, tercer criterio del
+  issue): no está en esta entrega.** DOC-002 la define como solicitud
+  `ANIMAL_CONSOLIDATION` de `correction-requests`, que pertenece a API-025 y
+  API-026; no existen en `testing`. Esta entrega no crea fichas repetidas (un
+  duplicado enlazado nunca crea animales), pero tampoco las remedia: si alguien
+  admite como distinto un parto que era el mismo, las fichas sobrantes solo
+  podrán anularse o consolidarse cuando existan esas rutas.
+- `LINK_DUPLICATE` enlaza los dos envíos a nivel de parto. No declara qué cría
+  de la captura corresponde a cuál del primer parto.
+- El técnico evaluador no puede resolver todavía: el catálogo 1.0 de API-009 no
+  le da `correction.resolve` y su ámbito delegado no llega a estas rutas. Hoy
+  resuelve la administración de la asociación.
+- Las capturas que solo esperan la revisión institucional siguen sin ruta de
+  resolución (API-024 a API-026). `find_first` queda disponible para que esa
+  ruta vuelva a comprobar duplicados al admitir.
+- `meta.receipt` en `births/` y `GET sync/operations/{operation_id}/` no existen
+  en `testing` (API-021 y API-028). El resultado guardado de la captura sí cambia
+  con la decisión y se ve en `captura.receipt` y al repetir el envío, pero su
+  estado se lee de la revisión: `Operacion.status` no tiene `UNDER_REVIEW` ni
+  `EVIDENCE_PENDING` (una captura recibida para revisión ya se guardaba como
+  `CONFIRMED`) y solo cambia a `REJECTED`, con su error, al enlazarla. Esa
+  operación conserva `resource_id` = la revisión. Al integrar API-021, su
+  `receipt_for` y su `_replay` deben leer el estado de la revisión
+  (`duplicates.capture_result`), y su versión del alta va dentro de
+  `births.register_birth`.
+- El parto admitido se guarda con una `Operacion` `BIRTH_CREATE` propia, con
+  identificador generado por el servidor, a nombre de quien capturó y con el
+  dispositivo de quien resolvió. La de la captura ya tiene su recepción y su
+  resultado, y `create_birth_atomic` necesita una operación para el alta. La
+  auditoría `BIRTH_CREATED` nombra a quien capturó (autor del hecho) y la
+  `RESOLVE`, a quien decidió.
+- El acuse de un duplicado enlazado se guarda como `REJECTED` con un error de
+  validación (ADR-005: `REJECTED` ↔ 400). La alternativa `CONFLICT` con 409 es
+  una decisión de contrato pendiente.
+- No se agregaron comprobaciones al ensayo de concurrencia bajo el servidor: la
+  autenticación y los datos de ensayo para la ruta real de partos llegan con
+  API-021. La concurrencia se prueba con conexiones reales en la suite.
+- El estado `ADMITTED_DISTINCT` describe la decisión sobre duplicidad; la
+  captura puede seguir `UNDER_REVIEW` por la revisión institucional
+  (`captura.status`).
+- Una revisión anterior a la migración cuyo primer parto ya esté anulado queda
+  sin primer envío y no aparece en la lista.
+- No hay avisos ni plazos de atención para quien revisa (RF-19, 3.4).
+
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.
