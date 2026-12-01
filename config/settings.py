@@ -56,6 +56,7 @@ INSTALLED_APPS = [
     'rest_framework',
     'apps.accounts.apps.AccountsConfig',
     'apps.core.apps.CoreConfig',
+    'apps.privacy.apps.PrivacyConfig',
 ]
 
 MIDDLEWARE = [
