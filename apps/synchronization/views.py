@@ -339,9 +339,16 @@ class ConflictListView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request):
+        from apps.core.domain import UUID4Field
         from apps.core.pagination import StrictPageNumberPagination
         from .conflicts import conflict_data, may_read
+
+        field = UUID4Field()
+        self.query_param_validators = {'ranch_id': field.run_validation}
+        ranch_filter = request.query_params.get('ranch_id')
         candidates = Operacion.objects.filter(status='CONFLICT').order_by('-received_at', 'pk')
+        if ranch_filter is not None:
+            candidates = candidates.filter(ranch_id=field.run_validation(ranch_filter))
         allowed = [row.pk for row in candidates if may_read(request, row)]
         paginator = StrictPageNumberPagination()
         page = paginator.paginate_queryset(candidates.filter(pk__in=allowed), request, view=self)

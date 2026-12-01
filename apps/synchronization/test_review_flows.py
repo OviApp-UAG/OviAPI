@@ -9,6 +9,7 @@ from rest_framework.test import APITestCase
 from apps.animals.models import Corral, Medicion
 from apps.animals.capture_models import CorralAssignment
 from apps.auditing.services import ambito_rancho, registrar_auditoria
+from apps.ranches.models import Ranch, Vinculo
 from .models import Operacion
 from .test_dispatch import OfflineDispatchTests
 
@@ -26,6 +27,27 @@ class ReviewedConcurrencyTests(APITestCase):
         corral = Corral.objects.create(ranch=self.ranch, name='Reviewed corral')
         data = self.envelope('CORRAL_ASSIGNMENT', self.event(corral_id=str(corral.pk)), base_version=1)
         return corral, data
+
+    def test_conflict_list_can_be_scoped_before_paginating(self):
+        visible_other = Ranch.objects.create(name='Otro rancho autorizado', country='MX', state='Jalisco',
+            municipality='QA', locality='QA', descriptive_location='Ensayo', official_owner=self.user)
+        private_other = Ranch.objects.create(name='Rancho ajeno', country='MX', state='Jalisco',
+            municipality='QA', locality='QA', descriptive_location='Ensayo', official_owner=self.other)
+        Vinculo.objects.create(user=self.user, ranch=visible_other, scope_type='RANCH', profile='OWNER',
+            valid_from=timezone.now() - timedelta(days=1), permissions=['animal.read'])
+        for ranch in (self.ranch, visible_other, private_other):
+            Operacion.objects.create(author=self.other, ranch=ranch, operation_id=uuid4(), kind='CORRAL_ASSIGNMENT',
+                normalized_fingerprint='f' * 64, status='CONFLICT', received_at=self.auth.issued_at, response_data={})
+
+        path = '/api/v1/sync/conflicts/'
+        scoped = self.client.get(path, {'ranch_id': str(self.ranch.pk), 'page_size': 1})
+        self.assertEqual(scoped.status_code, 200, scoped.data)
+        self.assertEqual([item['ranch_id'] for item in scoped.data['data']], [str(self.ranch.pk)])
+        self.assertEqual(scoped.data['meta']['pagination']['total_items'], 1)
+        legacy = self.client.get(path)
+        self.assertEqual({item['ranch_id'] for item in legacy.data['data']}, {str(self.ranch.pk), str(visible_other.pk)})
+        self.assertEqual(self.client.get(path, {'ranch_id': str(private_other.pk)}).data['data'], [])
+        self.assertEqual(self.client.get(path, {'ranch_id': 'incorrecto'}).status_code, 400)
 
     def test_conflict_resolution_applies_concrete_resource_and_replays_once(self):
         corral, data = self.corral_capture()
