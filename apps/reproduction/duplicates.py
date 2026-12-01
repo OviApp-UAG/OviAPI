@@ -29,8 +29,8 @@ from apps.accounts.services import _advisory_lock
 from apps.animals.models import Animal, FolioEstancia, Medicion
 from apps.associations.models import Afiliacion
 from apps.auditing.services import ContextoAuditoria, ambito_rancho
-from apps.core.domain import evidence_for, json_data
-from apps.core.exceptions import StateConflict, VersionConflict
+from apps.core.domain import evidence_for, json_data, require_responsible
+from apps.core.exceptions import ERRORS, ISSUES, StateConflict, VersionConflict
 from apps.ranches.services import (
     CURRENT_AFFILIATIONS, base_data, confirm_operation, lock_ranch, operation_replay, require_ranch_access,
 )
@@ -44,6 +44,12 @@ RESOLVE_KIND = 'BIRTH_DUPLICATE_RESOLVE'
 PUBLIC_STATUS = {'': 'UNDER_REVIEW', 'LINK_DUPLICATE': 'LINKED_DUPLICATE', 'ADMIT_DISTINCT': 'ADMITTED_DISTINCT'}
 DECISION_OF = {status: decision for decision, status in PUBLIC_STATUS.items()}
 SUSPECTED = Q(first_birth__isnull=False) | Q(first_review__isnull=False)
+#: Error de ADR-002 con el que se rechaza una captura enlazada como duplicado. Es el mismo en
+#: el acuse guardado, en `captura.receipt` y al repetir el envío.
+DUPLICATE_ERROR = {
+    'code': 'VALIDATION_ERROR', 'message': ERRORS['VALIDATION_ERROR'][1],
+    'details': [{'field': None, 'code': 'ALREADY_EXISTS', 'message': ISSUES['ALREADY_EXISTS']}],
+}
 OFFSPRING_FIELDS = ('client_ref', 'folio', 'sexo', 'condicion_nacimiento', 'raza_codigo', 'color_codigo', 'peso_nacimiento_kg')
 
 
@@ -133,7 +139,6 @@ def _capture_data(review, receipt=None):
         'status': review.status, 'motivo_revision': review.reason,
         'revision_institucional': review.institutional_review,
         'actor_id': review.created_by.public_id if review.created_by_id else None,
-        'received_at': instant(review.created_at),
         'fecha_efectiva': payload.get('fecha_efectiva'),
         'instante_efectivo': _instant_of(payload.get('fecha_efectiva'), payload.get('hora_efectiva')),
         'gestacion_id': payload.get('gestacion_id'), 'responsable_id': payload.get('responsable_id'),
@@ -169,10 +174,10 @@ class _Page:
             self.weights.setdefault(weight.animal_id, weight)
         for animal_id, file_id in Animal.evidence.through.objects.filter(animal_id__in=animals).values_list('animal_id', 'evidencefile_id'):
             self.evidence[animal_id].add(str(file_id))
-        # Acuse de cada captura: su recepción, su parto admitido y si a este le falta evidencia.
-        self.received = dict(Operacion.objects.filter(
+        # Acuse de cada captura: su operación, su parto admitido y si a este le falta evidencia.
+        self.captures = {resource: (operation, received) for resource, operation, received in Operacion.objects.filter(
             kind='BIRTH_REVIEW', resource_id__in=[review.pk for review in reviews],
-        ).values_list('resource_id', 'received_at'))
+        ).values_list('resource_id', 'operation_id', 'received_at')}
         self.admitted = Parto.objects.in_bulk({review.admitted_birth_id for review in reviews if review.admitted_birth_id})
         offspring = CriaParto.objects.filter(birth_id__in=self.admitted)
         with_offspring = set(offspring.values_list('birth_id', flat=True))
@@ -186,18 +191,20 @@ class _Page:
         return {'tipo': 'REVIEW', **base_data(first), **_capture_data(first)}
 
     def receipt(self, review):
-        """Acuse vigente de la captura (ADR-005), sin su identidad de operación: quien revisa
-        no es su autor. El recurso es el parto admitido, el primer parto si se enlazó como
-        duplicado o, mientras siga en revisión, la propia captura conservada."""
+        """Acuse vigente de la captura (ADR-005; DOC-002 §1.6.2, «Acuse»). El recurso es el
+        parto admitido, el primer parto si se enlazó como duplicado o, mientras siga en
+        revisión, la propia captura conservada. Un rechazo lleva su error de ADR-002."""
         status, resource = review.status, review
         if review.admitted_birth_id:
             resource = self.admitted[review.admitted_birth_id]
             status = 'EVIDENCE_PENDING' if resource.pk in self.evidence_pending else 'CONFIRMED'
         elif review.decision == 'LINK_DUPLICATE' and review.first_birth_id:
             resource = self.births[review.first_birth_id]
+        operation_id, received = self.captures.get(review.pk, (None, review.created_at))
         return {
-            'status': status, 'received_at': instant(self.received.get(review.pk, review.created_at)),
+            'operation_id': operation_id, 'status': status, 'received_at': instant(received),
             'resource_id': resource.pk, 'resource_version': resource.version,
+            **({'error': DUPLICATE_ERROR} if status == 'REJECTED' else {}),
         }
 
     def _birth(self, birth):
@@ -216,7 +223,6 @@ class _Page:
         return {
             'tipo': 'BIRTH', **base_data(birth), 'status': birth.status,
             'actor_id': birth.created_by.public_id if birth.created_by_id else None,
-            'received_at': instant(birth.created_at),
             'fecha_efectiva': birth.effective_date, 'instante_efectivo': instant(birth.effective_time),
             'gestacion_id': birth.pregnancy_id, 'responsable_id': birth.responsible.public_id,
             'evidence_ids': sorted(set().union(*(self.evidence[child.animal_id] for child in children))),
@@ -280,9 +286,8 @@ def _admit(review, ranch, device_id):
     try:
         parsed.is_valid(raise_exception=True)
         values = parsed.validated_data
-        responsible = get_user_model().objects.filter(public_id=values['responsable_id']).first()
-        if responsible is None:
-            raise StateConflict()
+        # Las mismas comprobaciones que al capturar, hechas hoy (ADR-004).
+        responsible = require_responsible(ranch.pk, values['responsable_id'])
         files = evidence_for(ranch.pk, values.get('evidence_ids', []), ['BIRTH'])
         # La reserva, si la hubo, se consumió al recibir la captura. El dispositivo es el de
         # quien admite: la operación del alta nace en esta petición.
@@ -318,6 +323,8 @@ def resolve(actor, ranch_id, review_id, values, device_id, request_id):
         raise NotFound()
     if review.decision:
         raise StateConflict()  # Una resolución no se reabre.
+    if review.version != values['base_version']:
+        raise VersionConflict()
     first_model = Parto if review.first_birth_id else BirthReview
     first = first_model.objects.select_for_update().get(pk=review.first_birth_id or review.first_review_id)
     if first.version != values['first_resource_version']:
@@ -345,9 +352,12 @@ def resolve(actor, ranch_id, review_id, values, device_id, request_id):
     review.save()
 
     if capture is not None:
-        # El acuse de la captura cambia en la misma transacción que la decisión (ADR-005).
-        capture.status = 'REJECTED' if review.status == 'REJECTED' else 'CONFIRMED'
-        capture.safe_error = {'code': 'VALIDATION_ERROR', 'details': [{'field': None, 'code': 'ALREADY_EXISTS'}]} if review.status == 'REJECTED' else None
+        # El resultado guardado de la captura cambia en la misma transacción que la decisión
+        # (ADR-005). `Operacion.status` no tiene «en revisión» ni «evidencia pendiente»: una
+        # captura recibida para revisión ya se guardaba como CONFIRMED y así sigue, salvo
+        # el rechazo. El estado del acuse se lee de la revisión (`_Page.receipt`).
+        if review.status == 'REJECTED':
+            capture.status, capture.safe_error = 'REJECTED', DUPLICATE_ERROR
         capture.response_data = body if body is not None else _capture_body(review)
         capture.resource_version = review.version
         capture.save(update_fields=['status', 'safe_error', 'response_data', 'resource_version', 'updated_at'])

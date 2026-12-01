@@ -39,7 +39,11 @@ class BirthInput(Command):
 
 
 class DuplicateResolveInput(Command):
-    """DOC-002 §1.6.6: decisión, versión revisada del primer envío y Motivo."""
+    """DOC-002 §1.6.6: decisión, versión revisada del primer envío y Motivo.
+
+    §1.6.1: una transición lleva además `base_version`, aquí la de la revisión que se resuelve.
+    """
+    base_version = BaseVersion()
     decision = serializers.ChoiceField(choices=['LINK_DUPLICATE', 'ADMIT_DISTINCT'])
     first_resource_version = BaseVersion()
     motivo = NameField(min_length=10, max_length=1000)

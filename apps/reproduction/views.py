@@ -45,9 +45,13 @@ class DuplicateReviewsView(DomainAPIView):
         status = request.query_params.get('status')
         if status:
             rows = rows.filter(decision=duplicates.DECISION_OF[status])
+        # El paginador valida `ordering` contra `self.ordering` (400 si no está); aquí solo se
+        # traduce el nombre público, nunca se pasa el texto del cliente a la consulta.
         ordering = request.query_params.get('ordering', '-created_at')
+        field = self.ordering.get(ordering.lstrip('-'), 'created_at')
         paginator = StrictPageNumberPagination()
-        page = paginator.paginate_queryset(rows.order_by(ordering, 'pk'), request, view=self)
+        page = paginator.paginate_queryset(
+            rows.order_by(('-' if ordering.startswith('-') else '') + field, 'pk'), request, view=self)
         return paginator.get_paginated_response(duplicates.reviews_data(page))
 
 

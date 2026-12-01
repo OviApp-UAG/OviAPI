@@ -101,7 +101,8 @@ class BaseDuplicados:
         return (cliente or self.client).get(f'{self.raiz}/duplicate-reviews/{consulta}')
 
     def resolver(self, revision_id, decision, cliente=None, **cambios):
-        cuerpo = {'operation_id': str(uuid4()), 'decision': decision, 'first_resource_version': 1, 'motivo': MOTIVO, **cambios}
+        cuerpo = {'operation_id': str(uuid4()), 'base_version': 1, 'decision': decision, 'first_resource_version': 1,
+                  'motivo': MOTIVO, **cambios}
         return (cliente or self.client).post(f'{self.raiz}/duplicate-reviews/{revision_id}/resolve/', cuerpo, format='json')
 
     def vivos(self):
@@ -133,7 +134,7 @@ class RutasDuplicadosTests(SimpleTestCase):
                              ('post', f'ranches/{rancho}/duplicate-reviews/{revision}/resolve/')):
             with self.subTest(ruta=ruta):
                 self.assertIsNotNone(resolve('/api/v1/' + ruta).func)
-                self.assertIn(getattr(APIClient(), metodo)('/api/v1/' + ruta).status_code, (401, 403))
+                self.assertEqual(getattr(APIClient(), metodo)('/api/v1/' + ruta).status_code, 401)
 
 
 class DeteccionTests(BaseDuplicados, TestCase):
@@ -232,11 +233,13 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
                          ('UNDER_REVIEW', 'POSSIBLE_DUPLICATE', False))
         self.assertEqual(propuesta['actor_id'], str(self.duena.public_id))
         operacion = Operacion.objects.get(operation_id=captura['operation_id'])
-        self.assertEqual(propuesta['receipt']['status'], 'UNDER_REVIEW')
-        self.assertEqual((propuesta['receipt']['resource_id'], propuesta['receipt']['resource_version']), (datos['id'], 1))
-        self.assertEqual(propuesta['receipt']['received_at'], operacion.received_at.isoformat().replace('+00:00', 'Z'))
-        self.assertNotIn('operation_id', propuesta['receipt'])
-        self.assertNotIn(captura['operation_id'], respuesta.content.decode())
+        # El acuse de ADR-005, completo y sin error mientras la captura sigue en revisión.
+        self.assertEqual(propuesta['receipt'], {
+            'operation_id': captura['operation_id'], 'status': 'UNDER_REVIEW',
+            'received_at': operacion.received_at.isoformat().replace('+00:00', 'Z'),
+            'resource_id': datos['id'], 'resource_version': 1})
+        self.assertNotIn('received_at', propuesta)
+        self.assertNotIn('received_at', original)
         self.assertEqual((propuesta['fecha_efectiva'], propuesta['gestacion_id'], propuesta['parto_id']),
                          (self.hoy.isoformat(), None, None))
         self.assertEqual([c['folio'] for c in propuesta['crias']], ['QA-OTRA-001', 'QA-OTRA-002'])
@@ -252,7 +255,7 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         # Las dos capturas dicen el mismo instante, cada una con su propio momento de recepción.
         self.assertEqual(propuesta['instante_efectivo'], original['instante_efectivo'])
         self.assertRegex(propuesta['instante_efectivo'], r'T14:00:00Z$')
-        self.assertLess(original['received_at'], propuesta['received_at'])
+        self.assertLess(original['created_at'], fila['created_at'])
         # ADR-008: consultar no escribe.
         self.assertEqual(conteos(), antes)
 
@@ -263,7 +266,9 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         self.assertEqual(self.resolver(datos['id'], 'LINK_DUPLICATE').status_code, 200)
         self.assertEqual(self.lista(consulta='?status=UNDER_REVIEW').json()['data'], [])
         self.assertEqual([f['id'] for f in self.lista(consulta='?status=LINKED_DUPLICATE').json()['data']], [datos['id']])
-        for consulta in ('?status=OTRO', '?status=', '?madre=1', '?ordering=version'):
+        self.assertEqual(self.lista(consulta='?ordering=created_at').status_code, 200)
+        for consulta in ('?status=OTRO', '?status=', '?madre=1', '?ordering=version', '?ordering=nombre',
+                         '?ordering=-resolved_by__phone', '?page=0'):
             with self.subTest(consulta=consulta):
                 self.assertEqual(self.lista(consulta=consulta).status_code, 400)
 
@@ -273,9 +278,15 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
             self.assertEqual(len(self.lista().json()['data']), 1)
         for indice in range(4):
             self.assertEqual(self.enviar(self.cuerpo([ficha(f'QA-MAS-{indice}')])).status_code, 202)
-        with CaptureQueriesContext(connection) as cinco:
-            self.assertEqual(len(self.lista().json()['data']), 5)
-        self.assertEqual(len(cinco), len(una))
+        # Y otros primeros envíos: otras madres con su parto y su captura repetida.
+        for indice in range(3):
+            otra, _ = seed_animal(self.duena, self.rancho, f'QA-MADRE-1{indice}')
+            self.assertEqual(self.enviar(self.cuerpo([ficha(f'QA-A-{indice}')], madre_id=str(otra.pk))).status_code, 201)
+            self.assertEqual(self.enviar(self.cuerpo([ficha(f'QA-B-{indice}')], madre_id=str(otra.pk))).status_code, 202)
+        with CaptureQueriesContext(connection) as ocho:
+            filas = self.lista().json()['data']
+        self.assertEqual((len(filas), len({fila['primer_envio']['id'] for fila in filas})), (8, 4))
+        self.assertEqual(len(ocho), len(una))
 
     def test_una_captura_solo_institucional_no_aparece_ni_se_resuelve_como_duplicado(self):
         self.afiliar()
@@ -297,9 +308,12 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
             'decision': 'LINK_DUPLICATE', 'motivo': MOTIVO, 'resolved_by': str(self.duena.public_id),
             'resolved_at': resuelta['resolucion']['resolved_at'], 'first_resource_version': 1})
         self.assertEqual((resuelta['captura']['status'], resuelta['captura']['parto_id']), ('REJECTED', None))
+        rechazo = {'code': 'VALIDATION_ERROR', 'message': 'Corrige los datos indicados.',
+                   'details': [{'field': None, 'code': 'ALREADY_EXISTS', 'message': 'El valor ya existe.'}]}
         self.assertEqual(resuelta['captura']['receipt'], {
-            'status': 'REJECTED', 'received_at': resuelta['captura']['receipt']['received_at'],
-            'resource_id': str(primero.pk), 'resource_version': 1})
+            'operation_id': captura['operation_id'], 'status': 'REJECTED',
+            'received_at': resuelta['captura']['receipt']['received_at'],
+            'resource_id': str(primero.pk), 'resource_version': 1, 'error': rechazo})
         # El primero sigue igual y no hay animales nuevos.
         primero.refresh_from_db()
         self.assertEqual((primero.status, primero.version, primero.crias.count()), ('CONFIRMED', 1, 2))
@@ -315,6 +329,9 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         operacion = Operacion.objects.get(operation_id=captura['operation_id'])
         self.assertEqual((operacion.status, operacion.resource_id, operacion.resource_version),
                          ('REJECTED', revision.pk, 2))
+        self.assertEqual(operacion.safe_error, rechazo)
+        # Repetir el envío devuelve ese mismo error.
+        self.assertEqual(self.enviar(captura).json()['error'], rechazo)
         self.assertEqual(operacion.response_data, {
             'id': str(revision.pk), 'version': 2, 'status': 'REJECTED', 'motivo_revision': 'POSSIBLE_DUPLICATE',
             'decision': 'LINK_DUPLICATE', 'parto_id': str(primero.pk)})
@@ -348,8 +365,18 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         self.assertEqual(resuelta['status'], 'ADMITTED_DISTINCT')
         self.assertEqual((resuelta['captura']['status'], resuelta['captura']['parto_id']), ('CONFIRMED', str(admitido.pk)))
         self.assertEqual(resuelta['captura']['receipt'], {
-            'status': 'EVIDENCE_PENDING', 'received_at': resuelta['captura']['receipt']['received_at'],
+            'operation_id': captura['operation_id'], 'status': 'EVIDENCE_PENDING',
+            'received_at': resuelta['captura']['receipt']['received_at'],
             'resource_id': str(admitido.pk), 'resource_version': 1})
+        # La operación de la captura sigue siendo de la revisión y guarda el parto como
+        # resultado; el alta tiene su propia operación, a nombre de quien capturó.
+        operacion = Operacion.objects.get(operation_id=captura['operation_id'])
+        self.assertEqual((operacion.kind, operacion.resource_id, operacion.resource_version, operacion.safe_error),
+                         ('BIRTH_REVIEW', BirthReview.objects.get().pk, 2, None))
+        self.assertEqual(operacion.response_data['id'], str(admitido.pk))
+        alta = Operacion.objects.get(kind='BIRTH_CREATE', resource_id=admitido.pk)
+        self.assertEqual((alta.author_id, alta.status), (trabajadora.pk, 'CONFIRMED'))
+        self.assertNotEqual(str(alta.operation_id), captura['operation_id'])
         despues = conteos()
         self.assertEqual({tabla: despues[tabla] - antes[tabla] for tabla in antes}, {
             'Parto': 1, 'CriaParto': 2, 'Animal': 2, 'EstanciaAnimal': 2, 'FolioEstancia': 2,
@@ -378,7 +405,7 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
 
     def test_repetir_la_resolucion_devuelve_el_mismo_resultado_y_no_aplica_dos_veces(self):
         _, _, datos = self.dos_envios()
-        cuerpo = {'operation_id': str(uuid4()), 'decision': 'ADMIT_DISTINCT', 'first_resource_version': 1, 'motivo': MOTIVO}
+        cuerpo = {'operation_id': str(uuid4()), 'base_version': 1, 'decision': 'ADMIT_DISTINCT', 'first_resource_version': 1, 'motivo': MOTIVO}
         ruta = f'{self.raiz}/duplicate-reviews/{datos["id"]}/resolve/'
         primera = self.client.post(ruta, cuerpo, format='json')
         self.assertEqual(primera.status_code, 200, primera.content)
@@ -413,6 +440,26 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         self.assertEqual(conteos(), antes)
         self.assertEqual(BirthReview.objects.get().decision, '')
         self.assertEqual(self.resolver(datos['id'], 'LINK_DUPLICATE', first_resource_version=2).status_code, 200)
+
+    def test_si_la_revision_cambio_hay_que_revisar_su_version_actual(self):
+        _, _, datos = self.dos_envios()
+        BirthReview.objects.filter(pk=datos['id']).update(version=2)
+        antes = conteos()
+        respuesta = self.resolver(datos['id'], 'LINK_DUPLICATE')
+        self.assertEqual((respuesta.status_code, respuesta.json()['error']['code']), (409, 'VERSION_CONFLICT'))
+        self.assertEqual(conteos(), antes)
+        self.assertEqual(self.resolver(datos['id'], 'LINK_DUPLICATE', base_version=2).status_code, 200)
+
+    def test_admitir_vuelve_a_comprobar_al_responsable_de_la_captura(self):
+        trabajadora, _ = self.trabajadora()
+        _, _, datos = self.dos_envios(responsable_id=str(trabajadora.public_id))
+        Vinculo.objects.filter(user=trabajadora, ranch=self.rancho).update(
+            status='REVOKED', valid_until=timezone.now() - timedelta(minutes=1))
+        antes = conteos()
+        respuesta = self.resolver(datos['id'], 'ADMIT_DISTINCT')
+        self.assertEqual((respuesta.status_code, respuesta.json()['error']['code']), (409, 'STATE_CONFLICT'))
+        self.assertEqual(conteos(), antes)
+        self.assertEqual(self.resolver(datos['id'], 'LINK_DUPLICATE').status_code, 200)
 
     def test_admitir_con_un_folio_ya_ocupado_no_cambia_nada_y_despues_se_puede_enlazar(self):
         _, _, datos = self.dos_envios(segundo=[ficha('qa-cria-001')])
@@ -458,7 +505,7 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         cliente = APIClient()
         authenticate_client(cliente, otra_duena)
         ruta = f'/api/v1/ranches/{otro_rancho.pk}/duplicate-reviews/{datos["id"]}/resolve/'
-        cuerpo = {'operation_id': str(uuid4()), 'decision': 'LINK_DUPLICATE', 'first_resource_version': 1, 'motivo': MOTIVO}
+        cuerpo = {'operation_id': str(uuid4()), 'base_version': 1, 'decision': 'LINK_DUPLICATE', 'first_resource_version': 1, 'motivo': MOTIVO}
         self.assertEqual(cliente.post(ruta, cuerpo, format='json').status_code, 404)
         self.assertEqual(self.resolver(uuid4(), 'LINK_DUPLICATE').status_code, 404)
         self.assertEqual(cliente.get(f'/api/v1/ranches/{otro_rancho.pk}/duplicate-reviews/').json()['data'], [])
@@ -469,13 +516,14 @@ class RevisionIndependienteTests(BaseDuplicados, TestCase):
         antes = conteos()
         for cambios in ({'motivo': 'corto'}, {'motivo': None}, {'decision': 'DELETE_FIRST'}, {'first_resource_version': '1'},
                         {'first_resource_version': 0}, {'first_resource_version': True}, {'operation_id': 'no-es-uuid'},
+                        {'base_version': '1'}, {'base_version': 0},
                         {'parto_id': str(uuid4())}):
             with self.subTest(cambios=cambios):
                 respuesta = self.resolver(datos['id'], **{'decision': 'LINK_DUPLICATE', **cambios})
                 self.assertEqual((respuesta.status_code, respuesta.json()['error']['code']), (400, 'VALIDATION_ERROR'))
-        for falta in ('decision', 'first_resource_version', 'motivo', 'operation_id'):
+        for falta in ('decision', 'first_resource_version', 'base_version', 'motivo', 'operation_id'):
             with self.subTest(falta=falta):
-                cuerpo = {'operation_id': str(uuid4()), 'decision': 'LINK_DUPLICATE', 'first_resource_version': 1, 'motivo': MOTIVO}
+                cuerpo = {'operation_id': str(uuid4()), 'base_version': 1, 'decision': 'LINK_DUPLICATE', 'first_resource_version': 1, 'motivo': MOTIVO}
                 del cuerpo[falta]
                 respuesta = self.client.post(f'{self.raiz}/duplicate-reviews/{datos["id"]}/resolve/', cuerpo, format='json')
                 self.assertEqual(respuesta.status_code, 400, respuesta.content)
@@ -528,13 +576,21 @@ class RevisionAfiliadaTests(BaseDuplicados, TestCase):
     def test_quien_capturo_no_resuelve_su_propia_captura_aunque_sea_de_la_asociacion(self):
         gestacion = self.gestacion()
         trabajadora, cliente = self.trabajadora()
+        _, _, datos = self.dos_envios(cliente, gestacion_id=str(gestacion.pk))
+        # Deja el rancho y entra a la administración de la asociación: tiene la facultad,
+        # pero no sobre lo que ella misma capturó (RF-19).
+        Vinculo.objects.filter(user=trabajadora, ranch=self.rancho).update(
+            status='REVOKED', valid_until=timezone.now() - timedelta(minutes=1))
         Vinculo.objects.create(
             user=trabajadora, association=self.asociacion, scope_type='ASSOCIATION', profile='ASSOCIATION_ADMIN',
             status='ACTIVE', permissions=[p.value for p in PROFILE_CATALOG['1.0']['ASSOCIATION_ADMIN'].max_permissions],
             valid_from=timezone.now() - timedelta(days=30))
-        _, _, datos = self.dos_envios(cliente, gestacion_id=str(gestacion.pk))
-        self.assertEqual(self.resolver(datos['id'], 'ADMIT_DISTINCT', cliente).status_code, 403)
+        self.assertEqual(self.lista(cliente).status_code, 200)
+        for decision in ('ADMIT_DISTINCT', 'LINK_DUPLICATE'):
+            self.assertEqual(self.resolver(datos['id'], decision, cliente).status_code, 403)
         self.assertEqual((BirthReview.objects.get().decision, Parto.objects.count()), ('', 1))
+        # Otra persona de la misma asociación sí puede.
+        self.assertEqual(self.resolver(datos['id'], 'LINK_DUPLICATE', self.cliente_admin).status_code, 200)
 
     def test_sin_gestacion_el_primer_envio_es_la_captura_que_espera_a_la_asociacion(self):
         """Ninguna de las dos capturas es todavía un parto: la segunda no pasa por alto a la primera."""
@@ -564,8 +620,11 @@ class RevisionAfiliadaTests(BaseDuplicados, TestCase):
         self.assertEqual((resuelta['status'], resuelta['captura']['status'], resuelta['captura']['motivo_revision'],
                           resuelta['captura']['parto_id']), ('ADMITTED_DISTINCT', 'UNDER_REVIEW', 'INSTITUTIONAL_REVIEW', None))
         self.assertEqual(resuelta['captura']['receipt'], {
-            'status': 'UNDER_REVIEW', 'received_at': resuelta['captura']['receipt']['received_at'],
+            'operation_id': captura['operation_id'], 'status': 'UNDER_REVIEW',
+            'received_at': resuelta['captura']['receipt']['received_at'],
             'resource_id': datos['id'], 'resource_version': 2})
+        operacion = Operacion.objects.get(operation_id=captura['operation_id'])
+        self.assertEqual((operacion.kind, operacion.resource_id, operacion.safe_error), ('BIRTH_REVIEW', revision.pk, None))
         self.assertEqual((Parto.objects.count(), Animal.objects.count()), (0, 1))
         repetida = self.enviar(captura)
         self.assertEqual(repetida.status_code, 202, repetida.content)
@@ -594,7 +653,7 @@ class RevisionAfiliadaTests(BaseDuplicados, TestCase):
         self.assertEqual(self.lista().status_code, 403)
         self.assertEqual(self.lista(self.cliente_admin).status_code, 200)
         Afiliacion.objects.update(status='ENDED', ended_at=timezone.now())
-        self.assertNotEqual(self.lista(self.cliente_admin).status_code, 200)
+        self.assertEqual(self.lista(self.cliente_admin).status_code, 403)
         self.assertEqual(self.resolver(datos['id'], 'LINK_DUPLICATE', self.cliente_admin).status_code, 403)
         self.assertEqual(self.resolver(datos['id'], 'LINK_DUPLICATE').status_code, 200)
 
@@ -709,9 +768,20 @@ class ConcurrenciaTests(BaseDuplicados, TransactionTestCase):
         self.assertEqual(Auditoria.objects.filter(action='RESOLVE').count(), 1)
         self.assertEqual(Operacion.objects.filter(kind='BIRTH_DUPLICATE_RESOLVE').count(), 1)
 
+    def test_resolver_y_capturar_a_la_vez_en_el_mismo_rancho_no_se_bloquean(self):
+        primero, _, datos = self.dos_envios()
+        capturas = [self.cuerpo([ficha(f'QA-MAS-{indice}')]) for indice in range(4)]
+        respuestas = self._simultaneas(
+            [lambda cliente: self.resolver(datos['id'], 'ADMIT_DISTINCT', cliente)]
+            + [(lambda cliente, c=c: self.enviar(c, cliente)) for c in capturas])
+        self.assertEqual([estado for estado, _ in respuestas], [200, 202, 202, 202, 202], respuestas)
+        self.assertEqual((Parto.objects.count(), BirthReview.objects.count()), (2, 5))
+        # Las nuevas apuntan al primer parto recibido, se haya admitido ya el otro o no.
+        self.assertEqual(set(BirthReview.objects.values_list('first_birth_id', flat=True)), {primero.pk})
+
     def test_la_misma_resolucion_enviada_a_la_vez_se_aplica_una_vez(self):
         primero, _, datos = self.dos_envios()
-        cuerpo = {'operation_id': str(uuid4()), 'decision': 'ADMIT_DISTINCT', 'first_resource_version': 1, 'motivo': MOTIVO}
+        cuerpo = {'operation_id': str(uuid4()), 'base_version': 1, 'decision': 'ADMIT_DISTINCT', 'first_resource_version': 1, 'motivo': MOTIVO}
         ruta = f'{self.raiz}/duplicate-reviews/{datos["id"]}/resolve/'
         respuestas = self._simultaneas([(lambda cliente: cliente.post(ruta, cuerpo, format='json'))] * 6)
         self.assertEqual({estado for estado, _ in respuestas}, {200}, respuestas)
