@@ -136,7 +136,7 @@ def create(actor, ranch_id, values, request_id):
 
 
 @transaction.atomic
-def decide(actor, ranch_id, row_id, values, request_id, *, cancel=False):
+def decide(actor, ranch_id, row_id, values, request_id, *, cancel=False, expected_association_id=None):
     kind = 'BIRTH_CORRECTION_CANCEL' if cancel else 'BIRTH_CORRECTION_RESOLVE'
     fingerprint, replay = operation_replay(actor, kind, values, str(row_id), ranch_id=ranch_id)
     ranch = lock_ranch(ranch_id)
@@ -155,7 +155,8 @@ def decide(actor, ranch_id, row_id, values, request_id, *, cancel=False):
              .order_by('pk').values_list('pk', flat=True))
         list(ProfessionalAccreditation.objects.select_for_update().filter(user=actor, ranch=ranch)
              .order_by('pk').values_list('pk', flat=True))
-        affiliation = authorize(actor, ranch_id, capturer_id=row.created_by_id)
+        affiliation = authorize(actor, ranch_id, capturer_id=row.created_by_id,
+            expected_association_id=expected_association_id)
         if affiliation is None or affiliation.pk != row.affiliation_id:
             raise NotFound()
     birth = row.birth = _lock_birth(ranch, row.birth_id)

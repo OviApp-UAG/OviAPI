@@ -1249,6 +1249,11 @@ inventario, hasta que lo decide quien tiene autoridad.
 |---|---|
 | GET `ranches/{ranch_id}/duplicate-reviews/` | Capturas que coinciden con un envío anterior. Filtro `status`: `UNDER_REVIEW`, `LINKED_DUPLICATE` o `ADMITTED_DISTINCT`; paginación y `ordering` (`created_at`) de ADR-003. No escribe nada |
 | POST `ranches/{ranch_id}/duplicate-reviews/{id}/resolve/` | `operation_id`, `base_version` (la de la revisión, DOC-002 §1.6.1), `decision` (`LINK_DUPLICATE` o `ADMIT_DISTINCT`), `first_resource_version` (la del primer envío) y `motivo` (10 a 1,000 caracteres). Responde 200 con la revisión resuelta |
+| GET `associations/{association_id}/duplicate-reviews/` | Bandeja paginada para revisores institucionales. Admite `status` y `ranch_id`; devuelve `association_id` y `ranch_name` en cada revisión del ámbito vigente |
+| POST `associations/{association_id}/ranches/{ranch_id}/duplicate-reviews/{id}/resolve/` | Mismo cuerpo de resolución. Comprueba la afiliación vigente del rancho con la asociación de la ruta dentro de la transacción |
+| POST `associations/{association_id}/ranches/{ranch_id}/correction-requests/{id}/resolve/` | Mismo cuerpo de resolución de correcciones por rancho. Comprueba la afiliación vigente con la asociación de la ruta antes de aplicar o devolver una resolución repetida |
+| GET `associations/{association_id}/birth-reviews/` | Bandeja paginada de capturas pendientes de revisión institucional de los ranchos asignados |
+| POST `associations/{association_id}/ranches/{ranch_id}/birth-reviews/{id}/resolve/` | Resolución de captura institucional con motivo y versión, bajo la afiliación vigente indicada en la ruta |
 
 Cada revisión trae lo que RF-19 pide ver: `captura` (la propuesta: fecha,
 instante, gestación, responsable, evidencias y crías con folio, sexo, condición,

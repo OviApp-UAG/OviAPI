@@ -1,3 +1,6 @@
+from django.db.models import Exists, OuterRef
+from rest_framework import serializers
+from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
 from apps.accounts.serializers import StrictSerializer
 from apps.core.domain import DomainAPIView, session_device
@@ -50,9 +53,12 @@ class DuplicateReviewsView(DomainAPIView):
 
     def get(self, request, ranch_id):
         affiliation = duplicates.authorize(request.user, ranch_id)
-        rows = duplicates.suspected_reviews(ranch_id)
+        rows = duplicates.suspected_reviews().filter(ranch_id=ranch_id)
         if affiliation is not None:
             rows = rows.filter(created_at__gte=affiliation.active_from)
+        return self.reviews_page(request, rows)
+
+    def reviews_page(self, request, rows, *, association_id=None):
         status = request.query_params.get('status')
         if status:
             rows = rows.filter(decision=duplicates.DECISION_OF[status])
@@ -63,11 +69,33 @@ class DuplicateReviewsView(DomainAPIView):
         paginator = StrictPageNumberPagination()
         page = paginator.paginate_queryset(
             rows.order_by(('-' if ordering.startswith('-') else '') + field, 'pk'), request, view=self)
-        return paginator.get_paginated_response(duplicates.reviews_data(page))
+        data = duplicates.reviews_data(page)
+        if association_id is not None:
+            for item, review in zip(data, page, strict=True):
+                item.update(association_id=str(association_id), ranch_name=review.ranch.name)
+        return paginator.get_paginated_response(data)
+
+
+class AssociationDuplicateReviewsView(DuplicateReviewsView):
+    filters = {**DuplicateReviewsView.filters, 'ranch_id': serializers.UUIDField().run_validation}
+
+    def get(self, request, association_id):
+        affiliations = duplicates.institutional_affiliations(request.user, association_id)
+        explicit_ranch = request.query_params.get('ranch_id')
+        if explicit_ranch:
+            ranch_id = self.filters['ranch_id'](explicit_ranch)
+            affiliations = affiliations.filter(ranch_id=ranch_id)
+            if not affiliations.exists():
+                raise NotFound()
+        rows = duplicates.suspected_reviews().select_related('ranch').filter(Exists(
+            affiliations.filter(ranch_id=OuterRef('ranch_id'), active_from__lte=OuterRef('created_at')),
+        ))
+        return self.reviews_page(request, rows, association_id=association_id)
 
 
 class DuplicateReviewResolveView(DomainAPIView):
-    def post(self, request, ranch_id, review_id):
+    def post(self, request, ranch_id, review_id, association_id=None):
         values = self.input(DuplicateResolveInput)
         return Response(duplicates.resolve(
-            request.user, ranch_id, review_id, values, session_device(request), request_id_for(request)))
+            request.user, ranch_id, review_id, values, session_device(request), request_id_for(request),
+            expected_association_id=association_id))

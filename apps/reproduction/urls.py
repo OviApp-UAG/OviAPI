@@ -1,14 +1,22 @@
 from django.urls import path
 from .birth_corrections import BirthCorrectionView
-from .correction_views import (AssociationCorrectionsView, ConsolidationCollectionView, ConsolidationDetailView,
+from .correction_views import (AssociationBirthReviewsView, AssociationCorrectionsView, ConsolidationCollectionView, ConsolidationDetailView,
     ConsolidationResolveView, ConsolidationCancelView, InstitutionalReviewsView, InstitutionalReviewResolveView)
 from .views import (
-    ReservationView, ReservationHeartbeatView, ReservationReleaseView, BirthsView,
+    AssociationDuplicateReviewsView, ReservationView, ReservationHeartbeatView, ReservationReleaseView, BirthsView,
     DuplicateReviewsView, DuplicateReviewResolveView,
 )
 
 urlpatterns = [
+    path('associations/<uuid:association_id>/birth-reviews/', AssociationBirthReviewsView.as_view()),
+    path('associations/<uuid:association_id>/ranches/<uuid:ranch_id>/birth-reviews/<uuid:review_id>/resolve/',
+         InstitutionalReviewResolveView.as_view()),
     path('associations/<uuid:association_id>/correction-requests/', AssociationCorrectionsView.as_view()),
+    path('associations/<uuid:association_id>/duplicate-reviews/', AssociationDuplicateReviewsView.as_view()),
+    path('associations/<uuid:association_id>/ranches/<uuid:ranch_id>/correction-requests/<uuid:correction_id>/resolve/',
+         ConsolidationResolveView.as_view()),
+    path('associations/<uuid:association_id>/ranches/<uuid:ranch_id>/duplicate-reviews/<uuid:review_id>/resolve/',
+         DuplicateReviewResolveView.as_view()),
     path('ranches/<uuid:ranch_id>/correction-requests/', ConsolidationCollectionView.as_view()),
     path('ranches/<uuid:ranch_id>/correction-requests/<uuid:correction_id>/', ConsolidationDetailView.as_view()),
     path('ranches/<uuid:ranch_id>/correction-requests/<uuid:correction_id>/resolve/', ConsolidationResolveView.as_view()),

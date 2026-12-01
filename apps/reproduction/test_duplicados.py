@@ -20,7 +20,8 @@ from django.urls import resolve
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.accounts.access_policy import PROFILE_CATALOG
+from apps.accounts.access_policy import PROFILE_CATALOG, PermissionCode
+from apps.accounts.credentials import ProfessionalAccreditation
 from apps.accounts.test_helpers import authenticate_client
 from apps.animals.domain_models import AnimalCatalogValue
 from apps.animals.models import Animal, EstanciaAnimal, FolioEstancia
@@ -550,6 +551,61 @@ class RevisionAfiliadaTests(BaseDuplicados, TestCase):
         self.preparar()
         self.afiliar()
         self.admin, self.cliente_admin = self.administradora()
+
+    def test_bandeja_institucional_y_resolucion_quedan_en_asociacion_activa(self):
+        _, _, datos = self.dos_envios(gestacion_id=str(self.gestacion().pk))
+        vinculo = Vinculo.objects.get(user=self.admin, association=self.asociacion)
+        vinculo.permissions = [PermissionCode.CORRECTION_RESOLVE.value]
+        vinculo.save(update_fields=['permissions'])
+        otra = Association.objects.create(name='Otra asociación QA')
+        Vinculo.objects.create(user=self.admin, association=otra, scope_type='ASSOCIATION',
+            profile=vinculo.profile, permissions=vinculo.permissions, valid_from=vinculo.valid_from)
+        propia_raiz = f'/api/v1/associations/{self.asociacion.pk}'
+        otra_raiz = f'/api/v1/associations/{otra.pk}'
+        cliente = self.cliente_admin
+
+        response = cliente.get(f'{propia_raiz}/duplicate-reviews/?status=UNDER_REVIEW&page_size=1')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['meta']['pagination']['total_items'], 1)
+        (fila,) = response.json()['data']
+        self.assertEqual((fila['id'], fila['ranch_id'], fila['ranch_name'], fila['association_id']),
+            (datos['id'], str(self.rancho.pk), self.rancho.name, str(self.asociacion.pk)))
+        self.assertEqual(cliente.get(f'{otra_raiz}/duplicate-reviews/').json()['data'], [])
+        self.assertEqual(cliente.get(f'{otra_raiz}/duplicate-reviews/?ranch_id={self.rancho.pk}').status_code, 404)
+        self.assertEqual(self.client.get(f'{propia_raiz}/duplicate-reviews/').status_code, 404)
+
+        path = f'/ranches/{self.rancho.pk}/duplicate-reviews/{fila["id"]}/resolve/'
+        decision = {'operation_id': str(uuid4()), 'base_version': fila['version'],
+            'decision': 'LINK_DUPLICATE', 'first_resource_version': fila['primer_envio']['version'], 'motivo': MOTIVO}
+        self.assertEqual(cliente.post(otra_raiz + path, decision, format='json').status_code, 404)
+        self.assertFalse(Operacion.objects.filter(operation_id=decision['operation_id']).exists())
+        resolved = cliente.post(propia_raiz + path, decision, format='json')
+        self.assertEqual(resolved.status_code, 200, resolved.content)
+        self.assertEqual(resolved.json()['data']['status'], 'LINKED_DUPLICATE')
+        self.assertEqual(cliente.post(propia_raiz + path, decision, format='json').json()['data'], resolved.json()['data'])
+
+        now = timezone.now()
+        Afiliacion.objects.filter(ranch=self.rancho).update(status='ENDED', ended_at=now)
+        Afiliacion.objects.create(ranch=self.rancho, association=otra, status='ACTIVE', terms_version='1',
+            requested_by=self.duena, requested_at=now, active_from=now)
+        for root in (propia_raiz, otra_raiz):
+            self.assertEqual(cliente.get(f'{root}/duplicate-reviews/').json()['data'], [])
+            self.assertEqual(cliente.post(root + path, decision, format='json').status_code, 404)
+
+    def test_bandeja_para_tecnica_requiere_asignacion_y_acreditacion_del_rancho(self):
+        _, _, datos = self.dos_envios(gestacion_id=str(self.gestacion().pk))
+        tecnica, cliente = self.cuenta('Técnica QA', '+12025550194')
+        now = timezone.now()
+        vinculo = Vinculo.objects.create(user=tecnica, association=self.asociacion, scope_type='ASSOCIATION',
+            profile='EVALUATOR_TECH', profile_version='1.1', permissions=[PermissionCode.CORRECTION_RESOLVE.value],
+            valid_from=now)
+        ruta = f'/api/v1/associations/{self.asociacion.pk}/duplicate-reviews/'
+        self.assertEqual(cliente.get(ruta).json()['data'], [])
+        vinculo.delegated_ranches.add(self.rancho)
+        self.assertEqual(cliente.get(ruta).json()['data'], [])
+        ProfessionalAccreditation.objects.create(user=tecnica, ranch=self.rancho, verified_by=self.admin,
+            reference='Acreditación sintética QA', valid_from=now)
+        self.assertEqual([row['id'] for row in cliente.get(ruta).json()['data']], [datos['id']])
 
     def test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no(self):
         gestacion = self.gestacion()

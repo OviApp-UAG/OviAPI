@@ -9,6 +9,7 @@ from apps.core.responses import request_id_for
 from apps.ranches.services import operation_replay, confirm_operation, lock_ranch, audit_snapshot
 from apps.ranches.views import options
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 from . import birth_requests, consolidation, duplicates
 from .correction_models import AnimalConsolidationRequest, BirthCorrectionRequest
@@ -96,13 +97,14 @@ class ConsolidationDetailView(DomainAPIView):
 
 
 class ConsolidationResolveView(DomainAPIView):
-    def post(self, request, ranch_id, correction_id):
+    def post(self, request, ranch_id, correction_id, association_id=None):
         values = self.input(consolidation.ConsolidationResolveInput)
         if BirthCorrectionRequest.objects.filter(pk=correction_id, birth__ranch_id=ranch_id).exists():
             return durable_response(request.user, values,
-                birth_requests.decide(request.user, ranch_id, correction_id, values, request_id_for(request)))
+                birth_requests.decide(request.user, ranch_id, correction_id, values, request_id_for(request),
+                    expected_association_id=association_id))
         return durable_response(request.user, values, consolidation.resolve(request.user, ranch_id, correction_id,
-            values, request_id_for(request)))
+            values, request_id_for(request), expected_association_id=association_id))
 
 
 class CancelInput(Command):
@@ -149,18 +151,7 @@ class AssociationCorrectionsView(DomainAPIView):
         'kind': options(['ANIMAL_CONSOLIDATION', 'BIRTH_CORRECTION']), 'ranch_id': serializers.UUIDField().run_validation}
 
     def get(self, request, association_id):
-        from apps.accounts.access_policy import effective_vinculo_permissions
-        from apps.associations.models import Afiliacion
-        from apps.associations.policy import ranchos_asignados, vinculos_vigentes
-        from apps.associations.services import q_viva
-        links = vinculos_vigentes(request.user).filter(scope_type='ASSOCIATION', association_id=association_id,
-            association__status='ACTIVE', profile__in=('ASSOCIATION_ADMIN', 'EVALUATOR_TECH'))
-        if not any(PermissionCode.CORRECTION_RESOLVE in effective_vinculo_permissions(link) for link in links):
-            raise NotFound()
-        affiliations = Afiliacion.objects.filter(association_id=association_id).filter(q_viva(timezone.now()))
-        assigned = ranchos_asignados(request.user, association_id)
-        if assigned is not None:
-            affiliations = affiliations.filter(ranch_id__in=assigned)
+        affiliations = duplicates.institutional_affiliations(request.user, association_id)
         explicit_ranch = request.query_params.get('ranch_id')
         if explicit_ranch:
             affiliations = affiliations.filter(ranch_id=explicit_ranch)
@@ -171,7 +162,9 @@ class AssociationCorrectionsView(DomainAPIView):
         status = request.query_params.get('status')
         for affiliation in affiliations:
             try:
-                duplicates.authorize(request.user, affiliation.ranch_id)
+                authorized = duplicates.authorize(request.user, affiliation.ranch_id, expected_association_id=association_id)
+                if authorized.pk != affiliation.pk:
+                    raise NotFound()
             except APIException as exc:
                 if explicit_ranch or exc.status_code not in (403, 404):
                     raise
@@ -187,6 +180,13 @@ class AssociationCorrectionsView(DomainAPIView):
         return self.list_page(result)
 
 
+def birth_review_data(row, association_id):
+    return {'id': str(row.pk), 'version': row.version, 'status': row.status,
+        'ranch_id': str(row.ranch_id), 'madre_id': str(row.mother_id),
+        'association_id': str(association_id), 'ranch_name': row.ranch.name,
+        'created_at': row.created_at, 'motivo_revision': row.reason, 'captura': duplicates.capture_data(row)}
+
+
 class InstitutionalReviewsView(DomainAPIView):
     def get(self, request, ranch_id):
         affiliation = duplicates.authorize(request.user, ranch_id)
@@ -200,8 +200,17 @@ class InstitutionalReviewsView(DomainAPIView):
             'captura': duplicates.capture_data(row)} for row in rows])
 
 
+class AssociationBirthReviewsView(DomainAPIView):
+    def get(self, request, association_id):
+        affiliations = duplicates.institutional_affiliations(request.user, association_id)
+        rows = BirthReview.objects.filter(status='UNDER_REVIEW', reason='INSTITUTIONAL_REVIEW').filter(Exists(
+            affiliations.filter(ranch_id=OuterRef('ranch_id'), active_from__lte=OuterRef('created_at')),
+        )).select_related('created_by', 'ranch')
+        return self.page(rows, lambda row: birth_review_data(row, association_id))
+
+
 class InstitutionalReviewResolveView(DomainAPIView):
-    def post(self, request, ranch_id, review_id):
+    def post(self, request, ranch_id, review_id, association_id=None):
         values = self.input(InstitutionalResolveInput)
         return durable_response(request.user, values, duplicates.resolve_institutional(request.user, ranch_id, review_id,
-            values, session_device(request), request_id_for(request)))
+            values, session_device(request), request_id_for(request), expected_association_id=association_id))

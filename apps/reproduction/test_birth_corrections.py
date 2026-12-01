@@ -132,9 +132,20 @@ class DirectBirthTimeCorrectionTests(BaseParto, TestCase):
         decision = {'decision': 'APPROVE', 'operation_id': str(uuid4()), 'base_version': 1,
                     'resource_version': 1, 'motivo': 'Fecha verificada contra la documentación de campo.'}
         resolve = f"{url}{row['id']}/resolve/"
+        other_association = Association.objects.create(name='Otra asociación QA')
+        Vinculo.objects.create(user=reviewer, scope_type='ASSOCIATION', association=other_association,
+            profile='ASSOCIATION_ADMIN', permissions=[PermissionCode.CORRECTION_RESOLVE.value],
+            valid_from=timezone.now()-timedelta(days=1))
+        suffix = f'/ranches/{self.rancho.pk}/correction-requests/{row["id"]}/resolve/'
+        wrong_scope = f'/api/v1/associations/{other_association.pk}{suffix}'
+        active_scope = f'/api/v1/associations/{affiliation.association_id}{suffix}'
         self.assertIn(self.client.post(resolve, decision, format='json').status_code, (403, 404))
+        self.assertEqual(reviewer_client.post(wrong_scope, decision, format='json').status_code, 404)
+        self.assertFalse(Operacion.objects.filter(operation_id=decision['operation_id']).exists())
         result = reviewer_client.post(resolve, decision, format='json')
         self.assertEqual(result.status_code, 200, result.content)
         self.assertEqual(result.json()['data']['request']['status'], 'APPROVED')
         self.assertEqual(result.json()['data']['resource']['fecha_efectiva'], '2026-11-09')
         self.assertEqual(reviewer_client.post(resolve, decision, format='json').json()['data'], result.json()['data'])
+        self.assertEqual(reviewer_client.post(active_scope, decision, format='json').json()['data'], result.json()['data'])
+        self.assertEqual(reviewer_client.post(wrong_scope, decision, format='json').status_code, 404)

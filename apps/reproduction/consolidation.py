@@ -159,14 +159,15 @@ def _validate_identity(canonical, duplicate):
 
 
 @transaction.atomic
-def resolve(actor, ranch_id, row_id, values, request_id):
-    authorize(actor, ranch_id, section='FILIATION')
+def resolve(actor, ranch_id, row_id, values, request_id, *, expected_association_id=None):
+    authorize(actor, ranch_id, section='FILIATION', expected_association_id=expected_association_id)
     fingerprint, replay = operation_replay(actor, 'ANIMAL_CONSOLIDATION_RESOLVE', values, str(row_id))
     ranch = lock_ranch(ranch_id)
     row = AnimalConsolidationRequest.objects.select_for_update().filter(pk=row_id, ranch=ranch).first()
     if row is None:
         raise NotFound()
-    affiliation = authorize(actor, ranch_id, capturer_id=row.created_by_id, section='FILIATION')
+    affiliation = authorize(actor, ranch_id, capturer_id=row.created_by_id, section='FILIATION',
+        expected_association_id=expected_association_id)
     if affiliation is not None and row.created_at < affiliation.active_from:
         raise NotFound()
     if replay is not None:

@@ -21,7 +21,9 @@ from django.utils import timezone
 from rest_framework.exceptions import ErrorDetail, NotAuthenticated, NotFound, PermissionDenied, ValidationError
 from rest_framework.settings import api_settings
 
-from apps.accounts.access_policy import PermissionCode, ProfileCode, evaluate_access, vinculo_is_active
+from apps.accounts.access_policy import (
+    PermissionCode, ProfileCode, effective_vinculo_permissions, evaluate_access, vinculo_is_active,
+)
 from apps.accounts.credentials import DatabaseAccreditationReader
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
 from apps.accounts.serializers import instant
@@ -46,6 +48,7 @@ RESOLVE_KIND = 'BIRTH_DUPLICATE_RESOLVE'
 PUBLIC_STATUS = {'': 'UNDER_REVIEW', 'LINK_DUPLICATE': 'LINKED_DUPLICATE', 'ADMIT_DISTINCT': 'ADMITTED_DISTINCT'}
 DECISION_OF = {status: decision for decision, status in PUBLIC_STATUS.items()}
 SUSPECTED = Q(first_birth__isnull=False) | Q(first_review__isnull=False)
+REVIEWER_PROFILES = (ProfileCode.ASSOCIATION_ADMIN.value, ProfileCode.EVALUATOR_TECH.value)
 #: Error de ADR-002 con el que se rechaza una captura enlazada como duplicado. Es el mismo en
 #: el acuse guardado, en `captura.receipt` y al repetir el envío.
 DUPLICATE_ERROR = {
@@ -90,7 +93,21 @@ def find_first(ranch, mother, effective_date, pregnancy_id):
 # --- Autoridad ---------------------------------------------------------------------------
 
 
-def authorize(actor, ranch_id, *, capturer_id=None, section='BIRTHS'):
+def institutional_affiliations(actor, association_id):
+    from apps.associations.policy import ranchos_asignados, vinculos_vigentes
+    from apps.associations.services import q_viva
+
+    now = timezone.now()
+    links = vinculos_vigentes(actor, now).filter(scope_type='ASSOCIATION', association_id=association_id,
+        association__status='ACTIVE', profile__in=REVIEWER_PROFILES)
+    if not any(PermissionCode.CORRECTION_RESOLVE in effective_vinculo_permissions(link) for link in links):
+        raise NotFound()
+    affiliations = Afiliacion.objects.filter(association_id=association_id, association__status='ACTIVE').filter(q_viva(now))
+    assigned = ranchos_asignados(actor, association_id, now)
+    return affiliations if assigned is None else affiliations.filter(ranch_id__in=assigned)
+
+
+def authorize(actor, ranch_id, *, capturer_id=None, section='BIRTHS', expected_association_id=None):
     """Autoridad de REGLAS 3.5 sobre los posibles duplicados del rancho, hoy.
 
     Rancho afiliado (vínculo vigente o salida pendiente): quien resuelve correcciones por la
@@ -104,14 +121,15 @@ def authorize(actor, ranch_id, *, capturer_id=None, section='BIRTHS'):
     from apps.associations.services import q_viva
     now = timezone.now()
     affiliation = Afiliacion.objects.filter(ranch_id=ranch_id).filter(q_viva(now)).first()
+    if expected_association_id is not None and (affiliation is None or affiliation.association_id != expected_association_id):
+        raise NotFound()
     if affiliation is None:
         require_ranch_access(actor, ranch_id, PermissionCode.ANIMAL_EDIT_DIRECT, owner=True)
         return None
     if capturer_id == actor.pk:
         raise PermissionDenied()
-    profiles = (ProfileCode.ASSOCIATION_ADMIN.value, ProfileCode.EVALUATOR_TECH.value)
     links = Vinculo.objects.filter(user=actor, scope_type='ASSOCIATION',
-        association_id=affiliation.association_id, profile__in=profiles)
+        association_id=affiliation.association_id, profile__in=REVIEWER_PROFILES)
     allowed_sections = {'IDENTIFICATION', 'INVENTORY', 'BIRTHS', 'FILIATION', 'PROCEDURES'} | set(affiliation.shared_sections)
     for link in links:
         if not vinculo_is_active(link, now):
@@ -142,8 +160,8 @@ class _RanchAccreditation:
 # --- Lectura -----------------------------------------------------------------------------
 
 
-def suspected_reviews(ranch_id):
-    return BirthReview.objects.filter(SUSPECTED, ranch_id=ranch_id).select_related('created_by', 'resolved_by')
+def suspected_reviews():
+    return BirthReview.objects.filter(SUSPECTED).select_related('created_by', 'resolved_by')
 
 
 def _instant_of(day, value):
@@ -316,16 +334,17 @@ def capture_result(operation):
 
 
 @transaction.atomic
-def resolve_institutional(actor, ranch_id, review_id, values, device_id, request_id):
+def resolve_institutional(actor, ranch_id, review_id, values, device_id, request_id, *, expected_association_id=None):
     """Finish the independent institutional review after duplicate admission, or
     after withdrawal remits that capture to the current ranch owner."""
-    authorize(actor, ranch_id)
+    authorize(actor, ranch_id, expected_association_id=expected_association_id)
     fingerprint, replay = operation_replay(actor, 'BIRTH_INSTITUTIONAL_RESOLVE', values, str(review_id))
     ranch = lock_ranch(ranch_id)
     review = BirthReview.objects.select_for_update().filter(pk=review_id, ranch=ranch).first()
     if review is None:
         raise NotFound()
-    affiliation = authorize(actor, ranch_id, capturer_id=review.created_by_id)
+    affiliation = authorize(actor, ranch_id, capturer_id=review.created_by_id,
+        expected_association_id=expected_association_id)
     if affiliation is not None and (review.created_at < affiliation.active_from
             or review.reason == 'AFFILIATION_ENDED_OWNER_REVIEW'):
         raise NotFound()
@@ -412,15 +431,16 @@ def _snapshot(review):
 
 
 @transaction.atomic
-def resolve(actor, ranch_id, review_id, values, device_id, request_id):
+def resolve(actor, ranch_id, review_id, values, device_id, request_id, *, expected_association_id=None):
     """Decide un posible duplicado. Devuelve la revisión resuelta, con el acuse vigente de la captura."""
-    authorize(actor, ranch_id)
+    authorize(actor, ranch_id, expected_association_id=expected_association_id)
     fingerprint, replay = operation_replay(actor, RESOLVE_KIND, values, str(review_id))
     ranch = lock_ranch(ranch_id)
     review = BirthReview.objects.select_for_update().filter(SUSPECTED, pk=review_id, ranch=ranch).first()
     # ADR-004: la autoridad se comprueba con el rancho bloqueado, también antes de repetir un
     # resultado (ADR-005), y aquí ya se sabe quién hizo la captura.
-    affiliation = authorize(actor, ranch_id, capturer_id=review.created_by_id if review is not None else None)
+    affiliation = authorize(actor, ranch_id, capturer_id=review.created_by_id if review is not None else None,
+        expected_association_id=expected_association_id)
     if review is None or (affiliation is not None and review.created_at < affiliation.active_from):
         raise NotFound()
     if replay is not None:
