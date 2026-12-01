@@ -55,6 +55,7 @@ INSTALLED_APPS = [
     'corsheaders',
     'rest_framework',
     'apps.accounts.apps.AccountsConfig',
+    'apps.auditing.apps.AuditingConfig',
     'apps.core.apps.CoreConfig',
 ]
 
