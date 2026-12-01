@@ -885,6 +885,134 @@ def evaluar_reparto_auth(rafagas, modo, minimo=2, concurrencia=None):
     )
 
 
+# ---------------------------------------------------------------- API-013 afiliación
+
+
+def _acciones(eventos):
+    return [e.get('action') for e in eventos]
+
+
+def evaluar_aprobaciones_simultaneas(por_rancho, concurrencia=None):
+    """(a) Dos aprobaciones simultáneas de afiliaciones distintas del mismo rancho.
+
+    ``por_rancho``: lista de {'rancho', 'respuestas': [2 respuestas], 'afiliaciones': filas de
+    /api/ensayo/conteos/?afiliaciones_rancho=…}. Por rancho se espera 1×200 y 1×409
+    STATE_CONFLICT, una sola afiliación ACTIVE, la otra REJECTED con su alta CANCELLED por el
+    sistema y los eventos exactos de cada recurso.
+    """
+    defectos, todas = [], []
+    for caso in por_rancho:
+        rancho, respuestas, filas = caso['rancho'], caso['respuestas'], caso['afiliaciones']
+        todas.extend(respuestas)
+        estados = sorted((r.get('estado_http') or 0) for r in respuestas)
+        if estados != [200, 409]:
+            defectos.append(f'rancho {rancho}: {resumen_estados(respuestas)} (se esperaba 1× HTTP 200 y 1× HTTP 409)')
+        for respuesta in respuestas:
+            if respuesta.get('estado_http') == 409 and codigo_error(respuesta) != 'STATE_CONFLICT':
+                defectos.append(f'rancho {rancho}: 409 con {codigo_error(respuesta)} (se esperaba STATE_CONFLICT)')
+        activas = [f for f in filas if f.get('status') == 'ACTIVE']
+        if len(activas) != 1 or len(filas) != 2:
+            defectos.append(f'rancho {rancho}: {len(activas)} afiliaciones ACTIVE de {len(filas)} (se esperaba 1 de 2)')
+            continue
+        ganadora = activas[0]
+        perdedora = next(f for f in filas if f is not ganadora)
+        if perdedora.get('status') != 'REJECTED':
+            defectos.append(f"rancho {rancho}: la otra afiliación quedó {perdedora.get('status')} (se esperaba REJECTED)")
+        alta_perdedora = (perdedora.get('solicitudes') or [{}])[0]
+        if (alta_perdedora.get('status'), alta_perdedora.get('resolved_by_rule')) != (
+                'CANCELLED', 'afiliacion_aprobada_en_otra_asociacion'):
+            defectos.append(f'rancho {rancho}: la alta perdedora quedó {alta_perdedora.get("status")} '
+                            f'por {alta_perdedora.get("resolved_by_rule")!r} (se esperaba CANCELLED por el sistema)')
+        esperados = (
+            ('afiliación ganadora', ganadora.get('eventos', []), ['CREATE', 'RESOLVE']),
+            ('alta ganadora', (ganadora.get('solicitudes') or [{}])[0].get('eventos', []), ['CREATE', 'RESOLVE']),
+            ('afiliación perdedora', perdedora.get('eventos', []), ['CREATE', 'CANCEL']),
+            ('alta perdedora', alta_perdedora.get('eventos', []), ['CREATE', 'CANCEL']),
+        )
+        for nombre, eventos, acciones in esperados:
+            if _acciones(eventos) != acciones:
+                defectos.append(f'rancho {rancho}: eventos de la {nombre} = {_acciones(eventos)} (se esperaba {acciones})')
+        cancelaciones = [e for e in perdedora.get('eventos', []) if e.get('action') == 'CANCEL']
+        if any(e.get('actor_type') != 'SYSTEM' for e in cancelaciones):
+            defectos.append(f'rancho {rancho}: la cancelación de la perdedora no la registró el sistema')
+    if any(es_5xx(r) or r.get('error') for r in todas):
+        defectos.append('hubo respuestas 5xx o errores de transporte')
+    defectos.extend(defectos_request_id(todas))
+    return Resultado(
+        clave='api013_aprobacion_simultanea',
+        nombre='Aprobaciones simultáneas de dos afiliaciones del mismo rancho (dos asociaciones)',
+        casos=['RF-02', 'REGLAS 2.4', 'MODELO_DE_DATOS «Afiliación»', 'API-013'],
+        estado=PASO if not defectos else FALLO,
+        esperado='Por rancho: 1× HTTP 200 y 1× HTTP 409 STATE_CONFLICT; 1 afiliación ACTIVE, la otra REJECTED con su '
+                 'alta CANCELLED por el sistema; eventos CREATE+RESOLVE de la ganadora y CREATE+CANCEL de la perdedora',
+        observado=f'{len(por_rancho)} ranchos; {resumen_estados(todas)}',
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_salida_simultanea(vencidas, vigente, respuestas_vencidas, respuesta_vigente, comandos,
+                              concurrencia=None):
+    """(b) Confirmación de baja simultánea con varias ejecuciones del comando de vencimiento.
+
+    ``vencidas``: filas (una afiliación por rancho) cuyo plazo ya venció; ``vigente``: fila de la
+    baja aún en plazo; ``respuestas_vencidas``: confirmaciones enviadas a las vencidas mientras
+    corrían los comandos; ``comandos``: [{'codigo', 'terminadas'}]. Cada vencida debe terminar
+    una sola vez, por el sistema, con ``ended_at`` igual a la fecha límite, un solo evento CLOSE y
+    un solo expediente; las confirmaciones de vencidas, 409 STATE_CONFLICT; la vigente, 200.
+    """
+    defectos = []
+    for fila in vencidas:
+        prefijo = f"afiliación {fila.get('id')}"
+        if fila.get('status') != 'ENDED':
+            defectos.append(f"{prefijo}: quedó {fila.get('status')} (se esperaba ENDED)")
+        if fila.get('ended_at') != fila.get('withdrawal_due_at'):
+            defectos.append(f"{prefijo}: ended_at={fila.get('ended_at')} distinto de la fecha límite {fila.get('withdrawal_due_at')}")
+        cierres = [e for e in fila.get('eventos', []) if e.get('action') == 'CLOSE']
+        if len(cierres) != 1:
+            defectos.append(f'{prefijo}: {len(cierres)} eventos CLOSE (se esperaba 1)')
+        elif (cierres[0].get('actor_type'), cierres[0].get('system_rule')) != ('SYSTEM', 'vencimiento_baja_afiliacion'):
+            defectos.append(f'{prefijo}: el cierre no fue del sistema por vencimiento')
+        if fila.get('archivos') != 1 or fila.get('archivo_snapshot_at') != fila.get('ended_at'):
+            defectos.append(f"{prefijo}: {fila.get('archivos')} expedientes, instantánea {fila.get('archivo_snapshot_at')} "
+                            '(se esperaba 1 con snapshot_at = ended_at)')
+        if _acciones(fila.get('eventos_archivo', [])) != ['CREATE']:
+            defectos.append(f"{prefijo}: eventos del expediente = {_acciones(fila.get('eventos_archivo', []))}")
+        baja = next((s for s in fila.get('solicitudes', []) if s.get('kind') == 'WITHDRAWAL'), {})
+        if baja.get('status') != 'APPROVED' or _acciones(baja.get('eventos', [])) != ['RESOLVE']:
+            defectos.append(f"{prefijo}: la baja quedó {baja.get('status')} con eventos {_acciones(baja.get('eventos', []))}")
+    for indice, respuesta in enumerate(respuestas_vencidas):
+        if respuesta.get('estado_http') != 409 or codigo_error(respuesta) != 'STATE_CONFLICT':
+            defectos.append(f'confirmación {indice} de una vencida: {describir(respuesta)} (se esperaba 409 STATE_CONFLICT)')
+    if respuesta_vigente.get('estado_http') != 200:
+        defectos.append(f'confirmación de la baja vigente: {describir(respuesta_vigente)} (se esperaba 200)')
+    cierres_vigente = [e for e in vigente.get('eventos', []) if e.get('action') == 'CLOSE']
+    if vigente.get('status') != 'ENDED' or len(cierres_vigente) != 1 or cierres_vigente[0].get('actor_type') != 'USER':
+        defectos.append(f"baja vigente: {vigente.get('status')} con {len(cierres_vigente)} cierres "
+                        '(se esperaba ENDED con 1 cierre de la administradora)')
+    if vigente.get('archivos') != 1:
+        defectos.append(f"baja vigente: {vigente.get('archivos')} expedientes (se esperaba 1)")
+    for indice, comando in enumerate(comandos):
+        if comando.get('codigo') != 0 or comando.get('terminadas') is None:
+            defectos.append(f"comando {indice}: código {comando.get('codigo')}, salida no reconocida")
+    por_comando = sum(c.get('terminadas') or 0 for c in comandos)
+    if por_comando > len(vencidas):
+        defectos.append(f'los comandos informan {por_comando} terminaciones para {len(vencidas)} bajas vencidas')
+    todas = [*respuestas_vencidas, respuesta_vigente]
+    defectos.extend(defectos_request_id(todas))
+    return Resultado(
+        clave='api013_salida_simultanea',
+        nombre='Confirmación de baja simultánea con el comando de vencimiento (varias ejecuciones)',
+        casos=['RF-02', 'REGLAS 2.4', 'REGLAS 7.1', 'A-03/A-23 desafiliación y archivo', 'API-013'],
+        estado=PASO if not defectos else FALLO,
+        esperado='Cada baja vencida: ENDED una sola vez con ended_at = fecha límite, 1 CLOSE del sistema, 1 expediente; '
+                 'confirmaciones de vencidas 409 STATE_CONFLICT; la vigente 200; comandos con código 0',
+        observado=(f'{len(vencidas)} vencidas terminadas: {por_comando} por los comandos y '
+                   f'{len(vencidas) - por_comando} al tratarlas por la API; {resumen_estados(respuestas_vencidas)} en '
+                   f'confirmaciones de vencidas; vigente {describir(respuesta_vigente)}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
 # ---------------------------------------------------------------- pendientes y salida
 
 

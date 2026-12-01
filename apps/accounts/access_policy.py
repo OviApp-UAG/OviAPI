@@ -338,6 +338,8 @@ def evaluate_access(
             afiliaciones = afiliaciones.filter(association_id=association_id)
         activa = afiliaciones.filter(
             status__in=("ACTIVE", "WITHDRAWAL_PENDING"),
+        ).filter(
+            Q(withdrawal_due_at__isnull=True) | Q(withdrawal_due_at__gt=now),
         ).first()
         historica = afiliaciones.filter(
             status="ENDED",

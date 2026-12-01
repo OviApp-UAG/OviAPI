@@ -234,6 +234,10 @@ ENTORNO_ENSAYO = {
     'VERIFICATION_DESTINATION_SENDS_PER_HOUR': '5',
     'VERIFICATION_DESTINATION_SENDS_PER_DAY': '10',
     'TRUSTED_PROXY_COUNT': str(D.PROXIES_CONFIANZA),
+    # API-013: versión de las condiciones de afiliación propia del ensayo y sin días inhábiles
+    # adicionales (el plazo de las bajas preparadas ya venció).
+    'AFFILIATION_TERMS_VERSION': D.TERMINOS_AFILIACION,
+    'AFFILIATION_NON_WORKING_DAYS': '',
     # Ningún proceso del ensayo lee .env (python-dotenv respeta esta variable).
     'PYTHON_DOTENV_DISABLED': '1',
     'PYTHONUNBUFFERED': '1',
@@ -495,6 +499,8 @@ class Ensayo:
         self.api005_configuracion = None
         self.reciclado_inicio = None
         self.reciclado_primero = None
+        self.env = None
+        self.operaciones_api013 = itertools.count(9001)
 
     def registrar(self, resultado):
         self.resultados.append(resultado)
@@ -1024,12 +1030,116 @@ class Ensayo:
 
     # --- pendientes
 
+    # --- API-013: afiliación por las rutas reales (autenticación de ensayo)
+
+    def operacion_api013(self):
+        return D.U(next(self.operaciones_api013))
+
+    def afiliaciones_en_base(self, rancho):
+        return conteos(self.cliente, afiliaciones_rancho=rancho)['afiliaciones']
+
+    def api013(self):
+        self.api013_aprobaciones()
+        self.api013_salida()
+
+    def api013_aprobaciones(self):
+        """(a) Cada rancho pide alta a las dos asociaciones y ambas aprueban a la vez."""
+        tareas, ranchos_de_tarea = [], []
+        for rancho in D.RANCHOS_APROBACION:
+            for asociacion, admin in ((D.ASOCIACION_1, D.ADMIN_1), (D.ASOCIACION_2, D.ADMIN_2)):
+                respuesta = self.cliente.pedir('POST', f'/api/v1/ranches/{rancho}/affiliations/', D.CUENTA_C, {
+                    'operation_id': self.operacion_api013(), 'association_id': asociacion,
+                    'shared_sections': ['IDENTIFICATION', 'INVENTORY', 'BIRTHS'],
+                    'terms_version': D.TERMINOS_AFILIACION, 'terms_accepted': True,
+                })
+                solicitud = E.datos_de(respuesta)
+                if respuesta['estado_http'] != 201 or not solicitud:
+                    raise FalloPreparacion(f'Preparación: alta de {rancho} en {asociacion}: {E.describir(respuesta)}')
+                url = f"/api/v1/associations/{asociacion}/affiliation-requests/{solicitud['id']}/resolve/"
+                cuerpo = {'operation_id': self.operacion_api013(), 'base_version': solicitud['version'],
+                          'decision': 'APPROVE', 'motivo': 'Aprobación simultánea del ensayo de concurrencia'}
+                tareas.append(lambda url=url, admin=admin, cuerpo=cuerpo: self.cliente.pedir('POST', url, admin, cuerpo))
+                ranchos_de_tarea.append(rancho)
+        respuestas = simultaneas(tareas)
+        self.latencias['api013_aprobaciones'] = [r['duracion_ms'] for r in respuestas]
+        por_rancho = [{
+            'rancho': rancho,
+            'respuestas': [r for r, de in zip(respuestas, ranchos_de_tarea) if de == rancho],
+            'afiliaciones': self.afiliaciones_en_base(rancho),
+        } for rancho in D.RANCHOS_APROBACION]
+        self.registrar(E.evaluar_aprobaciones_simultaneas(por_rancho, concurrencia={
+            'aprobaciones_simultaneas': len(tareas), 'ranchos': len(D.RANCHOS_APROBACION),
+            'asociaciones': 2, 'procesos_que_atendieron': sorted(E.procesos_de(respuestas)),
+        }))
+
+    def api013_salida(self):
+        """(b) Comandos de vencimiento en procesos propios mientras la API confirma bajas.
+
+        Las confirmaciones recorren las bajas vencidas en orden inverso al del comando, en
+        pasadas sucesivas mientras los comandos sigan corriendo, y la primera pasada incluye la
+        baja vigente.
+        """
+        comando = [sys.executable, 'manage.py', 'vencer_bajas_afiliacion']
+        procesos = [
+            subprocess.Popen(comando, cwd=RAIZ, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding='utf-8', errors='replace')
+            for _ in range(D.COMANDOS_SIMULTANEOS)
+        ]
+        # Cada comando avisa cuando ya consultó las bajas vencidas y empieza a terminarlas; las
+        # confirmaciones salen en ese momento para competir con él y no con su arranque.
+        inicios = [proceso.stdout.readline().strip() for proceso in procesos]
+
+        def confirmar(solicitud):
+            url = f'/api/v1/associations/{D.ASOCIACION_1}/affiliation-requests/{solicitud}/confirm-withdrawal/'
+            return self.cliente.pedir('POST', url, D.ADMIN_1, {
+                'operation_id': self.operacion_api013(), 'base_version': 1,
+                'motivo': 'Confirmación de baja del ensayo de concurrencia',
+            })
+
+        respuestas_vencidas, respuesta_vigente, pasadas = [], None, 0
+        while True:
+            tareas = [lambda s=s: confirmar(s) for s in reversed(D.SOLICITUDES_BAJA_VENCIDAS)]
+            mitad = len(tareas) // 2
+            if respuesta_vigente is None:
+                tareas.insert(mitad, lambda: confirmar(D.SOLICITUD_BAJA_VIGENTE))
+            resultados = en_paralelo(tareas, hilos=8)
+            if respuesta_vigente is None:
+                respuesta_vigente = resultados.pop(mitad)
+            respuestas_vencidas.extend(resultados)
+            pasadas += 1
+            if all(p.poll() is not None for p in procesos) or pasadas >= 30:
+                break
+        comandos = []
+        for proceso in procesos:
+            salida, _ = proceso.communicate(timeout=180)
+            encontrado = re.search(r'terminadas por esta ejecución: ([0-9]+)', salida or '')
+            comandos.append({'codigo': proceso.returncode, 'terminadas': int(encontrado.group(1)) if encontrado else None,
+                             'salida': [inicios[len(comandos)], *(salida or '').strip().splitlines()[-2:]]})
+        vencidas = [fila for rancho in D.RANCHOS_VENCIDOS for fila in self.afiliaciones_en_base(rancho)]
+        vigente = (self.afiliaciones_en_base(D.RANCHO_BAJA_VIGENTE) or [{}])[0]
+        self.latencias['api013_confirmaciones'] = [r['duracion_ms'] for r in respuestas_vencidas]
+        self.registrar(E.evaluar_salida_simultanea(vencidas, vigente, respuestas_vencidas, respuesta_vigente, comandos,
+                                                   concurrencia={
+            'bajas_vencidas': len(D.RANCHOS_VENCIDOS), 'comandos_simultaneos': len(procesos),
+            'pasadas_de_confirmacion': pasadas, 'confirmaciones_enviadas': len(respuestas_vencidas) + 1,
+            'terminadas_por_comando': [c['terminadas'] for c in comandos],
+        }))
+
     def pendientes(self):
         for args in PENDIENTES:
             self.registrar(E.pendiente(*args))
 
 
 PENDIENTES = [
+    ('api013_sesion_producto', 'API-013 con la sesión real del producto',
+     ['RF-02', 'RF-03', 'API-006'],
+     'Sin inicio de sesión (API-006): el ensayo autentica las rutas reales de afiliación con las cuentas de '
+     'ensayo (X-Ensayo-Cuenta). La autorización ya es la política de API-009, con los permisos concedidos en '
+     'los vínculos de la base sintética.'),
+    ('api013_tecnico_asignado', 'Revisión de afiliaciones por técnico asignado', ['RF-03', 'API-014'],
+     'Las asignaciones de técnicos a ranchos son de API-014; hoy el técnico recibe 403 en estas rutas.'),
+    ('api013_ranchos_por_ruta', 'Crear ranchos por POST ranches/ antes de afiliarlos', ['RF-02', 'API-011'],
+     'El ensayo de afiliación aún no usa las rutas de API-011: los ranchos y sus bajas vencidas se preparan por ORM.'),
     ('a03_completo', 'A-03 completo: elevación propia y consulta de B rechazadas por la API', ['A-03', 'RF-04', 'RNF-02'],
      'No existen endpoints de negocio con la autenticación del producto (ADR-004) ni permisos por ámbito/RBAC '
      '(Vinculo existe solo como modelo). El ensayo solo comprueba que identidad y rancho no se mezclan por petición.'),
@@ -1128,7 +1238,7 @@ def armar_evidencia(modo, conf, comando, ensayo, inicio, fin, ruta_log, codigo, 
     reparto = E.reparto(ensayo.respuestas_reparto) if ensayo else {}
     servidores = [c.get('servidor', {}) for c in configs]
     return {
-        'ensayo': 'OviAPI API-004 — ensayo de concurrencia (incluye API-005 y API-055)',
+        'ensayo': 'OviAPI API-004 — ensayo de concurrencia (incluye API-005, API-055 y API-013)',
         'modo': modo,
         'acredita_gthread': modo == E.MODO_GTHREAD,
         'advertencia_modo': None if modo == E.MODO_GTHREAD else (
@@ -1291,6 +1401,7 @@ def ejecutar(args):
         esperar_servidor(cliente, proceso, ruta_log)
 
         ensayo = Ensayo(modo, cliente)
+        ensayo.env = env
         privilegios = ensayo.configuracion()['base_datos'].get('auditoria_privilegios')
         ensayo.api005_preparar()
         print('Comprobaciones:', flush=True)
@@ -1304,6 +1415,8 @@ def ejecutar(args):
         ensayo.reparto(concurrencia)
         print('Comprobaciones de API-005 (rutas reales de auth/):', flush=True)
         ensayo.api005()
+        print('Comprobaciones de API-013 (rutas reales de afiliación y comando de vencimiento):', flush=True)
+        ensayo.api013()
         for _ in range(4):  # Intenta registrar la configuración de cada proceso.
             ensayo.configuracion()
         ensayo.pendientes()

@@ -18,6 +18,7 @@ from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 from apps.accounts.settings_checks import check_privacy_notice_version, non_negative_int
+from apps.associations.settings_checks import check_affiliation_terms_version, parse_non_working_days
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -216,6 +217,12 @@ VERIFICATION_DESTINATION_SENDS_PER_DAY = non_negative_int(
 )
 # Proxies propios delante de la API. 0 = solo REMOTE_ADDR (nunca X-Forwarded-For).
 TRUSTED_PROXY_COUNT = non_negative_int('TRUSTED_PROXY_COUNT', os.getenv('TRUSTED_PROXY_COUNT', '0'))
+
+# API-013: afiliación institucional.
+# Versión vigente de las condiciones de afiliación. Vacía = no se aceptan solicitudes de alta (503).
+AFFILIATION_TERMS_VERSION = check_affiliation_terms_version(os.getenv('AFFILIATION_TERMS_VERSION', '').strip(), DEBUG)
+# Días inhábiles además de sábado y domingo para el plazo de baja (calendario oficial por definir).
+AFFILIATION_NON_WORKING_DAYS = parse_non_working_days(os.getenv('AFFILIATION_NON_WORKING_DAYS', ''))
 
 CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')
 CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')

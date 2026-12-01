@@ -16,7 +16,9 @@ from django.contrib.auth import get_user_model
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
-from .datos import CUENTAS, CUENTAS_VERIFICACION
+from apps.associations.routes import RUTAS_AFILIACION
+
+from .datos import CUENTAS, CUENTAS_AFILIACION, CUENTAS_VERIFICACION
 
 ENCABEZADO = 'X-Ensayo-Cuenta'
 
@@ -73,4 +75,25 @@ class AutenticacionEnsayoVerificacion(AutenticacionEnsayo):
 
     def authenticate_header(self, request):
         # No cambia el 401/403 de las rutas del producto: decide la primera clase configurada.
+        return None
+
+
+class AutenticacionEnsayoAfiliacion(AutenticacionEnsayo):
+    """Autenticación de ENSAYO para las rutas reales de afiliación de API-013.
+
+    Igual que ``AutenticacionEnsayoVerificacion``: ``config.settings_ensayo`` la agrega al final
+    de ``DEFAULT_AUTHENTICATION_CLASSES``; solo actúa en las rutas de ``apps.associations.routes.RUTAS_AFILIACION``
+    del espacio de nombres v1 y solo con las cuentas de ``ensayo.datos.CUENTAS_AFILIACION``. En
+    cualquier otra ruta devuelve ``None`` y no cambia el 401/403 del producto.
+    """
+
+    cuentas_permitidas = CUENTAS_AFILIACION
+
+    def authenticate(self, request):
+        coincidencia = getattr(getattr(request, '_request', request), 'resolver_match', None)
+        if coincidencia is None or coincidencia.namespace != 'v1' or coincidencia.url_name not in RUTAS_AFILIACION:
+            return None
+        return super().authenticate(request)
+
+    def authenticate_header(self, request):
         return None
