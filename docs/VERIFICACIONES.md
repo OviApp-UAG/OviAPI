@@ -120,6 +120,49 @@ La verificación reproducible es `python tools/verificar.py --concurrencia hilos
 con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
 queda acreditado por una ejecución con hilos en Windows.
 
+## API-054 · Oferta comercial y disponibilidad vinculada
+
+[OviAPI #63](https://github.com/OviApp-UAG/OviAPI/issues/63) implementa RF-21
+conforme a REGLAS §12, DOC-002 §1.6.11 y DOC-003. Rutas, permisos, límites y
+dudas para quien mantiene el contrato están en el
+[README](../README.md#api-054-oferta-comercial-y-disponibilidad-vinculada),
+«API-054».
+
+```bash
+python manage.py makemigrations --check --dry-run
+python manage.py test apps.commercial --noinput
+```
+
+`apps/commercial/test_ofertas.py` usa sesiones reales, las rutas del producto y
+PostgreSQL. Los datos son sintéticos y cada prueba los crea; no hay cuentas de
+demostración. La foto comercial se siembra como fila de `EvidenceFile` porque su
+carga pertenece a API-020.
+
+| Criterio del issue y escenario | Pruebas |
+|---|---|
+| Oferta de animal activo, con dueño confirmante y campos y visibilidad elegidos | `OfferLifecycleTests`: borrador privado e idempotente; el trabajador prepara y solo el dueño publica; publicar exige foto, audiencia, contacto propio y animal activo; la audiencia recibe solo los campos elegidos; filtros que no leen la ficha |
+| Borrador, Publicada, Pausada, Reservada y Cerrada; la reserva no adjudica propiedad | PATCH solo en borrador o pausada y con versión vigente; la reserva no cambia estancia, custodio, versión del animal ni hechos; pausar libera la reserva y republicar vuelve a comprobar; cerrada es terminal |
+| Venta, muerte, salida o permiso retirado cierran disponibilidad (A-29) | `LinkedAvailabilityTests`: la muerte y la salida externa cierran en la misma transacción y la venta queda enlazada a su movimiento; una salida fallida no cierra nada; extravío oculta sin cerrar; permiso o afiliación retirados ocultan en la siguiente lectura y sus funciones cierran |
+| No procesar pagos ni reutilizar datos ajenos | El cierre manual por venta exige una salida por venta vigente de la misma estancia; lo publicado no cambia con ediciones posteriores de la ficha; el nuevo dueño no ve la oferta anterior ni puede usar su foto, y el rancho anterior no puede volver a ofrecer |
+| RNF-02: separación | Rancho ajeno, asociación distinta, rancho sin afiliar y miembro sin consulta de movimientos reciben lista vacía y 404; la ficha del animal sigue en 404 para la audiencia |
+| ADR-004, ADR-005 y ADR-008 | Acuse en cada escritura; reintento idéntico sin duplicar; identidad reutilizada con otro contenido da 409; los GET no cambian versiones, operaciones ni auditoría; la lista no consulta una vez por oferta |
+| Reglas en la base | `OfferDatabaseRuleTests`: estados, visibilidad y canal conocidos, precio positivo o desconocido, publicación con confirmación, cierre coherente, venta con movimiento, una oferta abierta por estancia y coincidencia de estancia, animal y rancho |
+| Concurrencia entre conexiones | `OfferConcurrencyTests`: dos borradores simultáneos dejan una oferta; la misma operación enviada dos veces se aplica una vez; un cierre manual y una muerte simultáneos cierran exactamente una vez |
+
+No se comprobó, y queda declarado en el README: transferencias entre ranchos
+(API-047 no existe), carga y descarga de fotos comerciales (API-020), el cierre
+disparado por una ruta de revocación o de fin de afiliación (se probaron las
+funciones, no una ruta) y el ensayo de concurrencia bajo servidor, que no
+ejercita estas rutas.
+
+### Punto encontrado en código que no es de API-054
+
+`apps.animals.projections.state_input` parte de `ANNULLED` cuando la ficha está
+anulada, pero un extravío recuperado en la misma estancia lo regresa a `ACTIVE`.
+Una ficha anulada con ese historial cuenta como activa en inventario. API-054 no
+lo corrige: la oferta consulta `registry_status` por su cuenta
+(`test_annulled_record_is_never_offered`).
+
 ## Ensayo de concurrencia
 
 ```powershell

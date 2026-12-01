@@ -861,6 +861,196 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
   quita el servicio pero la `CHECK` de la base depende de la configuración de
   caracteres de PostgreSQL.
 
+## API-054: oferta comercial y disponibilidad vinculada
+
+[OviAPI #63](https://github.com/OviApp-UAG/OviAPI/issues/63) implementa RF-21
+(REGLAS §12, DOC-002 §1.6.2 «Oferta» y §1.6.11, DOC-003 «Oferta», A-29) en
+`apps/commercial/`. Una oferta pertenece al rancho que la publica y a la estancia
+del animal en ese rancho. OviApp no cobra, no adjudica propiedad y no envía
+mensajes: registra la oferta y la retira cuando el animal o el permiso dejan de
+sostenerla.
+
+### Rutas
+
+Todas bajo `/api/v1/`. `R` es `ranches/{ranch_id}`.
+
+| Ruta | Quién | Resultado |
+|---|---|---|
+| GET `offers/` | Audiencia y miembros del rancho publicador | 200 lista paginada. Filtros: `association_id`, `raza_codigo`, `sexo`, `municipio`, `status`. Orden: `created_at` |
+| GET `offers/{id}/` | Audiencia o rancho publicador | 200 oferta; para la audiencia incluye el contacto consentido. Ajena, pausada, cerrada o no disponible: 404 |
+| POST `R/offers/` | Dueño o quien prepara | 201 borrador. Preparar no publica |
+| PATCH `R/offers/{id}/` | Dueño o quien prepara | 200. Solo en `DRAFT` o `PAUSED`; no acepta `status` ni `animal_id` |
+| POST `R/offers/{id}/publish/` | Dueño con permiso de publicar | 200 `PUBLISHED`. Pide `campos_publicos_confirmados` y `audiencia_confirmada` |
+| POST `R/offers/{id}/pause/` | Dueño o publicador habilitado | 200 `PAUSED`. Pide `motivo`; también libera una reserva |
+| POST `R/offers/{id}/reserve/` | Dueño o publicador habilitado | 200 `RESERVED`. `nota_reserva` opcional |
+| POST `R/offers/{id}/close/` | Dueño o publicador habilitado | 200 `CLOSED`. Pide `motivo_cierre`; `movement_id` si es por venta confirmada |
+
+Las escrituras llevan `operation_id` y las transiciones y ediciones `base_version`.
+Responden con `meta.receipt` (ADR-005: `operation_id`, `status`, `received_at`,
+`resource_id`, `resource_version`). Un reintento idéntico devuelve el resultado
+guardado sin aplicar nada otra vez; la misma identidad con otro contenido es
+`409 IDEMPOTENCY_CONFLICT`; una versión vieja es `409 VERSION_CONFLICT` y una
+transición que el estado no admite es `409 STATE_CONFLICT`. La autorización se
+repite con el rancho bloqueado, y el cambio, el acuse y la auditoría se guardan en
+la misma transacción (ADR-004). Ningún `GET` escribe (ADR-008).
+
+Estados y transiciones (DOC-003 §1.7.16, diagrama «Oferta de un animal»):
+`DRAFT → PUBLISHED`, `PUBLISHED → PAUSED | RESERVED | CLOSED`,
+`RESERVED → PAUSED | CLOSED`, `PAUSED → PUBLISHED | CLOSED`. `CLOSED` es terminal:
+el historial del animal son sus ofertas cerradas y otra oferta es un registro
+nuevo. Hay como máximo una oferta sin cerrar por estancia
+(`uniq_open_offer_per_stay`).
+
+### Qué se publica
+
+Entrada del borrador: `animal_id`, `descripcion`, `photo_ids`, `precio_mxn`
+(ausente o `null` significa «Precio a consultar»), `municipio`,
+`contacto_autorizado` (`canal` `PHONE`/`EMAIL`, `valor`, `consentimiento: true`)
+y `visibilidad` (`ASSOCIATION`, el único ámbito de esta versión).
+
+La audiencia recibe solo `id`, `version`, `status`, `descripcion`, `photo_ids`,
+`precio_mxn`, `municipio`, `visibilidad`, `association_id`, `published_at` y
+`animal`, que trae únicamente los campos que el dueño eligió entre `raza_codigo`,
+`sexo`, `edad` (meses y precisión, nunca la fecha de nacimiento) y `folio`. El
+contacto consentido sale en el detalle, no en la lista. La oferta nunca lleva el
+identificador del animal o del rancho, nombre o ubicación del rancho, dirección,
+observaciones, sanidad, genealogía ni importes; la ficha sigue respondiendo 404 a
+quien solo es audiencia.
+
+- **Campos elegidos.** `campos_publicos_confirmados` es la lista de campos del
+  animal que el dueño confirma mostrar (puede ser vacía). Sus valores se fijan al
+  publicar: un cambio posterior en la ficha, incluso de otro dueño, no modifica
+  la oferta. Los filtros `raza_codigo` y `sexo` solo encuentran ofertas que
+  publicaron ese campo.
+- **Audiencia.** `audiencia_confirmada` es `{visibilidad, association_id}` y debe
+  coincidir con la afiliación vigente del rancho. Sin afiliación vigente no hay a
+  quién publicar: `409 STATE_CONFLICT`.
+- **Consentimiento.** El contacto que se publica debe ser el teléfono o el correo
+  de la cuenta del dueño que confirma; ese acto es su consentimiento y queda
+  registrado. El consentimiento escrito en un borrador por otra persona no
+  publica el contacto de nadie. `descripcion` y `nota_reserva` rechazan teléfonos
+  y correos escritos a mano. La auditoría anota que el contacto cambió, sin
+  copiar su valor.
+- **Fotos.** `photo_ids` son archivos confirmados del mismo rancho con propósito
+  `COMMERCIAL`; publicar exige al menos uno. Se devuelven identificadores, nunca
+  una URL.
+
+Quién es audiencia de una oferta `ASSOCIATION`: las cuentas con un vínculo
+institucional vigente en esa asociación y los miembros con consulta de
+movimientos de un rancho con afiliación vigente a ella. El rancho publicador ve
+además su historial completo, `disponible` y `no_disponible_por`.
+
+### Permisos
+
+El catálogo de perfiles 1.0 (API-009) no incluye `commercial.prepare` ni
+`commercial.publish`. REGLAS §2.3 trata «transferencia, venta y ofertas» con la
+misma facultad («trabajador prepara borrador; dueño confirma»), así que esta
+entrega usa los permisos de movimiento que sí existen:
+
+| Contrato | Permiso usado | Quién lo tiene hoy |
+|---|---|---|
+| Consulta de ofertas del rancho | `movement.read` | Dueño; trabajador si se le concede |
+| «Dueño o `commercial.prepare`» | Dueño, o `movement.draft` | Dueño; trabajador si se le concede |
+| «Dueño con `commercial.publish`» | Perfil `OWNER` vigente y `movement.confirm` | Solo dueños |
+| «Dueño/publicador habilitado» | Dueño, o `movement.confirm` | Solo dueños |
+
+Las tres constantes están en `apps/commercial/availability.py`; cuando el
+catálogo publique permisos comerciales basta cambiarlas.
+
+### Disponibilidad vinculada
+
+El servidor cierra la oferta en la misma transacción del hecho que la invalida,
+aunque ningún cliente pulse cerrar:
+
+| Hecho | Dónde se engancha | Cierre |
+|---|---|---|
+| Muerte (`A/deaths/`) | `apps.health.services.create_fact` | `DEATH` |
+| Venta externa (`R/external-exits/`) | `apps.health.services.external_exit` | `SALE`, enlazada al movimiento |
+| Sacrificio | `external_exit` | `SLAUGHTER` |
+| Donación u otra salida | `external_exit` | `EXIT` |
+
+El cierre incluye borradores y pausadas de esa estancia, queda auditado con la
+persona que registró el hecho y, si falla, revierte el hecho. Un cierre manual
+con `movement_id` exige una salida por venta vigente de esa misma estancia: no
+se registra una venta inexistente.
+
+Además, cada lectura comprueba sin escribir que la oferta sigue sostenida por
+tres cosas, y la audiencia solo ve las que cumplen todas:
+
+1. El animal: estancia abierta, ficha no anulada, sin muerte ni salida y sin
+   extravío abierto.
+2. El permiso: quien confirmó la publicación sigue siendo dueño vigente del
+   rancho, con cuenta activa y permiso de publicar.
+3. La audiencia: el rancho conserva la afiliación con la asociación confirmada.
+
+Así el retiro de un permiso surte efecto en la siguiente petición. Para dejar el
+cierre escrito existen `on_permission_withdrawn(ranch_id, user, actor)` y
+`on_audience_ended(ranch_id, association_id, actor)` en
+`apps/commercial/availability.py`, que cierran con tipo `PERMISSION_WITHDRAWN`.
+
+### Límites y pendientes
+
+- **Transferencia entre ranchos (API-047).** No existe en `testing` ni en otra
+  rama. Hoy el único movimiento confirmado de venta es la salida externa. Cuando
+  se acepte una transferencia, su servicio debe llamar a
+  `apps.commercial.availability.on_exit(estancia_origen, 'VENTA', actor, movimiento)`
+  (o `on_animal_unavailable`) dentro de su transacción; `Offer.movement` apunta
+  hoy a `AnimalFact` y habrá que ampliarlo si el movimiento interno es otro
+  modelo.
+- **Fotos comerciales (API-020).** `testing` no tiene carga de archivos y la rama
+  de API-020 no admite todavía el propósito `COMMERCIAL` en `POST files/`. Hasta
+  entonces ningún cliente puede subir una foto comercial, así que la publicación
+  solo se ejercita en pruebas con archivos sembrados. La oferta valida con
+  `apps.core.domain.evidence_for`, que con API-020 pasa a exigir `AVAILABLE`.
+  La descarga de la foto por la audiencia también corresponde a API-020.
+- **Retiro de permiso.** Ninguna ruta llama todavía a `on_permission_withdrawn`
+  ni a `on_audience_ended`: retirar a un codueño por HTTP responde 403 mientras
+  no haya MFA (API-010) y el trámite de afiliación es de API-013/API-014. La
+  oferta deja de mostrarse de inmediato, pero su estado sigue `PUBLISHED` hasta
+  que esas rutas llamen a la función.
+- **Publicación fuera de la asociación.** No hay otro código de visibilidad en
+  el contrato; un rancho sin afiliación vigente puede preparar borradores pero no
+  publicar. No existe catálogo público anónimo.
+- **Identificación pública.** El único identificador elegible es el folio vigente
+  de la estancia; SINIIGA y otros identificadores oficiales no se publican.
+- **Acuse de rechazos.** Un rechazo (400, 403, 409) no deja acuse durable; es el
+  pendiente general de ADR-005. Las ofertas son operaciones en línea y no se
+  despachan por `sync/operations/` (API-028).
+- **Ensayo de concurrencia.** `tools/ensayo_concurrencia.py` no ejercita estas
+  rutas; la concurrencia se prueba con dos conexiones en
+  `OfferConcurrencyTests`.
+
+### Dudas para quien mantiene el contrato
+
+1. Tipo de `campos_publicos_confirmados` y `audiencia_confirmada`: el contrato
+   solo los nombra. Se implementaron como lista de campos del animal y objeto
+   `{visibilidad, association_id}` para que el dueño confirme algo concreto.
+2. Audiencia institucional: se incluyó a administradores, técnicos y
+   veterinarios de la asociación además de los ranchos afiliados. REGLAS §2.3
+   solo habla de «miembros con permiso de movimiento o comercial».
+3. `motivo_cierre` es texto de 10 a 1,000 caracteres; el tipo de cierre lo decide
+   la presencia de `movement_id`.
+4. Extravío: no está entre las causas de cierre del contrato. La oferta se
+   oculta a la audiencia mientras el extravío siga abierto y vuelve si el animal
+   se recupera; no se cierra.
+5. Borrador: el diagrama no tiene `DRAFT → CLOSED`, así que un borrador no se
+   descarta a mano; solo lo cierra el servidor cuando el animal muere o sale.
+6. Pausa, reserva y cierre: el contrato pide «dueño/publicador habilitado»; el
+   caso de uso CU-14 deja pausar y reservar al delegado comercial. Se siguió el
+   contrato.
+7. Contacto: solo se admite el de la propia cuenta del dueño que publica. Falta
+   decidir si se permitirá un contacto de negocio no registrado en la cuenta.
+
+### Cómo se prueba
+
+```bash
+python manage.py test apps.commercial --noinput
+```
+
+`apps/commercial/test_ofertas.py` usa las rutas reales y PostgreSQL, con datos
+sintéticos. El detalle de lo que cubre está en
+[docs/VERIFICACIONES.md](docs/VERIFICACIONES.md#api-054--oferta-comercial-y-disponibilidad-vinculada).
+
 ## Estructura
 
 ```text
@@ -873,6 +1063,7 @@ apps/
   reproduction/             Gestación, parto y crías
   health/, nutrition/       Paquetes reservados para sanidad y nutrición
   finances/, reports/       Paquetes reservados para finanzas y reportes
+  commercial/               Oferta comercial y disponibilidad vinculada
   synchronization/          Operaciones e idempotencia
   auditing/                 Eventos y escritura de auditoría
   storage/                  Paquete reservado para almacenamiento
