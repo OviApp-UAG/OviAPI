@@ -22,7 +22,6 @@ from apps.synchronization.models import Operacion
 from apps.animals.domain_models import ExternalAncestor, Parentage, AnimalFact, ReproductiveAssessment, ParentageChangeRequest, AnimalCatalogValue
 from apps.reproduction.reservation_models import BirthReservation, BirthReview
 from apps.health.models import HealthProduct, HealthApplication, WithdrawalAlert, WithdrawalAcknowledgement
-from apps.health.models import TreatmentBatch, TreatmentBatchMember
 from apps.nutrition.models import IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation
 from apps.storage.models import EvidenceFile
 from apps.animals.movement_models import TransferProposal, TransferProposalMember
