@@ -967,9 +967,11 @@ sanidad, también en un reintento (ADR-005).
   `corrections/` le responde 403.
 - **Retiro desconocido.** Omitir el campo o enviarlo en `null` significa lo
   mismo: retiro no verificado, nunca cero. No exige validación profesional y no
-  deja a nadie como verificador. Esto cambia la ruta individual, que antes
+  deja a nadie como verificador. Esto cambia el alta individual, que antes
   trataba un `null` como validación (403 para el capturista y verificador
-  asignado para la veterinaria).
+  asignado para la veterinaria). En `corrections/`, tocar el retiro sigue
+  reservado al profesional aunque sea para dejarlo en `null`; si después de la
+  corrección no queda ningún retiro con valor, tampoco queda verificador.
 - **Acuse e idempotencia.** El lote es una sola operación
   (`TREATMENT_BATCH_CREATE`) con unicidad por cuenta y `operation_id`. Repetir
   el mismo contenido devuelve 201 con el mismo lote y el mismo acuse, después de

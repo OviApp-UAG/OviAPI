@@ -132,14 +132,14 @@ python manage.py makemigrations --check --dry-run
 python manage.py test apps.health.test_cartilla_lotes
 ```
 
-`apps/health/test_cartilla_lotes.py` tiene 46 pruebas. Seis revisan la forma de la
+`apps/health/test_cartilla_lotes.py` tiene 47 pruebas. Seis revisan la forma de la
 entrada sin base de datos; las demás usan PostgreSQL, las rutas reales y JWT de
 API-006. Todos los datos son sintéticos.
 
 | Criterio | Pruebas | Esperado |
 |---|---|---|
 | A-17: el lote excluye B y no corresponde próxima fecha | `test_a17_lote_excluye_b_y_las_cartillas_muestran_solo_incluidos`, `test_proxima_fecha_nula_o_futura_se_conserva`, `test_lote_sin_exclusiones` | 201; A y C tienen una aplicación con dosis, unidad, responsable y `lote_id`; B no tiene aplicación ni en su cartilla ni en la tabla y aparece `EXCLUDED`/`NOT_APPLIED` con su motivo; guardar sin `proxima_fecha` no falla |
-| A-18: el trabajador aísla y reintegra pero no valida | `test_a18_trabajador_aisla_y_reintegra_pero_no_valida`, `test_trabajador_no_corrige_la_cartilla_clinica`, `test_dueno_no_registra_retiro_porque_su_perfil_no_valida_clinicamente`, `test_veterinaria_acreditada_registra_retiro_en_lote`, `test_veterinaria_sin_acreditacion_vigente_no_valida`, `test_retiro_nulo_es_desconocido_y_no_queda_verificado` | Aislamiento y reintegración 201 con fecha, motivo y responsable, y 400 si llega una propiedad de foto; retiro con valor (también 0) en lote o individual: 403 sin filas ni operación; la veterinaria acreditada sí lo registra y queda como quien lo verificó; un retiro `null` se guarda como desconocido, sin verificador |
+| A-18: el trabajador aísla y reintegra pero no valida | `test_a18_trabajador_aisla_y_reintegra_pero_no_valida`, `test_trabajador_no_corrige_la_cartilla_clinica`, `test_dueno_no_registra_retiro_porque_su_perfil_no_valida_clinicamente`, `test_veterinaria_acreditada_registra_retiro_en_lote`, `test_veterinaria_sin_acreditacion_vigente_no_valida`, `test_retiro_nulo_es_desconocido_y_no_queda_verificado`, `test_correccion_con_retiro_nulo_no_deja_verificador` | Aislamiento y reintegración 201 con fecha, motivo y responsable, y 400 si llega una propiedad de foto; retiro con valor (también 0) en lote o individual: 403 sin filas ni operación; la veterinaria acreditada sí lo registra y queda como quien lo verificó; un retiro `null` se guarda como desconocido, sin verificador |
 | Datos obligatorios (issue, punto 1) | `EntradaDelLoteTests` (6), `test_cartilla_individual_exige_cada_dato_obligatorio` | Falta de fecha, producto, versión, cantidad, unidad, vía, motivo, responsable o `animal_ids`: 400 en ese campo; cantidad cero, cadena, booleano o con 4 decimales: 400 |
 | Animales incluidos y exclusiones (issue, punto 2) | `test_referencia_ajena_rechaza_todo_el_lote_antes_de_aplicar`, `test_estancia_cerrada_antes_de_la_fecha_no_es_miembro`, `test_muerte_anterior_rechaza_el_lote_y_el_animal_puede_excluirse`, `test_el_lote_guardado_no_cambia_al_mover_sacar_o_corregir_animales` | Animal ajeno, inexistente o que ingresó después: 400 en `animal_ids[1]` o `excluded_animal_ids[1].animal_id`, cero filas; muerte anterior: 409; cambiar corral, cerrar estancia, corregir la aplicación o incluir a B en otro lote deja el primero idéntico |
 | Transcriptor y aplicador (issue, punto 3) | `test_transcriptor_y_aplicador_quedan_identificados_en_lote_cartilla_y_auditoria`, `test_quien_aplica_y_transcribe_es_la_misma_persona`, `test_responsable_debe_estar_identificado_en_el_rancho`, `test_cartilla_individual_distingue_responsables_y_devuelve_dosis_numerica`, `test_correccion_administrativa_devuelve_acuse_y_audita_al_nuevo_responsable` | `actor_id` y `responsable_id` distintos en lote, cartilla y filas; la auditoría trae actor, responsable, ámbito, versión, motivo y fecha efectiva, también en la corrección; un responsable sin vínculo en el rancho: 400 |
@@ -154,7 +154,7 @@ API-006. Todos los datos son sintéticos.
 
 El 2026-12-01 se quitaron a propósito, uno por uno, 23 controles en el árbol de
 trabajo (cada archivo se restauró al terminar; no hubo commits) y se corrió el
-módulo completo, con sus 46 pruebas, contra una base aparte.
+módulo completo, que entonces tenía 46 pruebas, contra una base aparte.
 
 | Control quitado | Resultado |
 |---|---|
@@ -228,7 +228,9 @@ medición no se conservó en el repositorio.
    ausente (REGLAS 6.1: «un dato desconocido muestra Retiro no verificado, nunca
    cero»): no exige validación profesional ni deja verificador. La ruta
    individual de `testing` trataba la sola presencia del campo como validación;
-   este PR cambia eso en las dos rutas.
+   este PR cambia eso en el alta individual y en el lote. En `corrections/`
+   tocar el retiro sigue exigiendo veterinario, y solo queda verificador si
+   después de corregir hay algún retiro con valor.
 5. **Motivo de exclusión de 10 a 1,000 caracteres**, por el tipo Motivo de
    DOC-002 §1.6.2.B. Un motivo breve como «Enferma» se rechaza.
 6. **Representación del lote sin estado vivo de las aplicaciones.** El lote
@@ -492,6 +494,7 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 | 2026-11-23 01:43 | Merge de la rama de API-005 corregida (`0665563`, que ya trae `testing`) en la de API-055, más el ajuste de la revisión del PR #71 (hora efectiva del parto en la bitácora), sin commit; copia limpia sin `.env` (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 272 ejecutadas, 3 omitidas (las que consultan git). Ensayo: 27 pasan, 17 pendientes, 1 informativa; 2 procesos × 2 hilos. Auditoría del parto reenviado: 1 evento `BIRTH_CREATED` con hora efectiva `2026-11-10T18:00:00Z`, la misma que el parto en la base. Mismo teléfono en disputa: 1×200, 1×409 y 6×400. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261123-014301.md) |
 | 2026-11-23 01:43 | La misma, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Pruebas: 275 ejecutadas, 0 omitidas. Ensayo: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261123-014356.md) |
 | 2026-11-23 01:50 | La misma, quitando a propósito `hora_efectiva=birth.effective_time` de `create_birth_atomic` (se restauró enseguida) | Windows 11, igual | `manage.py test core.test_audit.PartoYAltasAuditadasTests` | Código 1: falla `test_hora_efectiva_conocida_es_el_mismo_instante_en_el_parto_y_en_la_bitacora`; las otras 5 pasan |
+| 2026-12-01 06:24 | `4836910` (API-033 sobre `testing` `b365419`), árbol sin cambios; la corrida es anterior al último ajuste de `corrections/` y a esta fila | Windows 11, Python 3.13.7, PostgreSQL 17.12; variables del flujo de CI, sin `.env` | `python tools/verificar.py --concurrencia hilos` | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero (con `core.0013_lotes_sanitarios`) y revertidas a cero. Pruebas: 645 ejecutadas, 0 omitidas (46 de API-033). Ensayo en modo `hilos`: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes y 1 informativa. El modo `gthread` no se ejecutó: queda para GitHub Actions |
 
 Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin commit; la evidencia del ensayo ya lo incluye.
 

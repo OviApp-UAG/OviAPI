@@ -372,6 +372,27 @@ class LoteSanitarioTests(Escenario, TestCase):
         self.assertEqual((partial['retiro_carne_dias'], partial['retiro_leche_dias']), (30, None))
         self.assertEqual(TreatmentBatch.objects.get(pk=partial['id']).withdrawal_verified_by, self.vet)
 
+    def test_correccion_con_retiro_nulo_no_deja_verificador(self):
+        self.post(self.lote())
+        treatment = HealthApplication.objects.get(animal=self.a)
+        url = f'{self.treatments(self.a)}{treatment.pk}/corrections/'
+
+        def correct(client, version, **fields):
+            data = {'operation_id': str(uuid4()), 'base_version': version, 'motivo': 'Corrección sintética de retiro', **fields}
+            return client.post(url, data, format='json')
+
+        # Tocar el retiro, aunque sea para dejarlo desconocido, sigue reservado al profesional.
+        self.error(correct(self.worker_client, 1, retiro_carne_dias=None), 403, 'PERMISSION_DENIED')
+        self.assertEqual(correct(self.vet_client, 1, retiro_carne_dias=None, cantidad=3).status_code, 200)
+        treatment.refresh_from_db()
+        self.assertEqual((treatment.version, treatment.withdrawal_meat_days, treatment.withdrawal_verified_by), (2, None, None))
+        self.assertEqual(correct(self.vet_client, 2, retiro_carne_dias=30).status_code, 200)
+        treatment.refresh_from_db()
+        self.assertEqual((treatment.withdrawal_meat_days, treatment.withdrawal_verified_by), (30, self.vet))
+        self.assertEqual(correct(self.vet_client, 3, retiro_carne_dias=None).status_code, 200)
+        treatment.refresh_from_db()
+        self.assertEqual((treatment.version, treatment.withdrawal_meat_days, treatment.withdrawal_verified_by), (4, None, None))
+
     def test_veterinaria_acreditada_registra_retiro_en_lote(self):
         data = self.post(self.lote(retiro_carne_dias=30, retiro_leche_dias=0), client=self.vet_client)['data']
         self.assertEqual((data['retiro_carne_dias'], data['retiro_leche_dias']), (30, 0))

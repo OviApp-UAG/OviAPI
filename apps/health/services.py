@@ -191,7 +191,9 @@ def correct_treatment(actor, ranch, animal_id, treatment_id, values):
     if row.unit != row.product.unit or (row.product.details.get('via') and row.route != row.product.details['via']):
         raise ValidationError({'unidad': 'Unidad/vía incompatible con el producto.'})
     if 'retiro_carne_dias' in values or 'retiro_leche_dias' in values:
-        row.withdrawal_verified_by = actor
+        # Quitar un retiro también es un cambio clínico, pero sin ningún valor no hay qué verificar.
+        declared = row.withdrawal_meat_days is not None or row.withdrawal_milk_days is not None
+        row.withdrawal_verified_by = actor if declared else None
     if json_data(treatment_data(row)) == before:
         return row, treatment_data(row), {'skip': True}
     row.version += 1
