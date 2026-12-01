@@ -27,15 +27,17 @@ SECTION_PERMISSION = {
 MAX_ANIMALS_PER_PART = 500
 
 
-def authorize_export(actor, ranch_id, sections, *, creating=False):
+def authorize_export(actor, ranch_id, sections, *, creating=False, institutional_association_id=None):
     from apps.accounts.access_policy import PermissionCode
 
-    require_access(actor, ranch_id, PermissionCode.EXPORT_READ_ALLOWED)
+    require_access(actor, ranch_id, PermissionCode.EXPORT_READ_ALLOWED,
+                   institutional_association_id=institutional_association_id)
     if creating:
         require_access(actor, ranch_id, PermissionCode.EXPORT_EXECUTE)
     for section in sections:
         for code, access_section in SECTION_PERMISSION[section]:
-            require_access(actor, ranch_id, PermissionCode(code), section=access_section)
+            require_access(actor, ranch_id, PermissionCode(code), section=access_section,
+                           institutional_association_id=institutional_association_id)
 
 
 def _rows_for_group(*args, **kwargs):
@@ -176,16 +178,16 @@ def create_export(actor, ranch_id, values, request_id):
     return bundle.manifest
 
 
-def get_export(actor, ranch_id, export_id):
+def get_export(actor, ranch_id, export_id, *, institutional_association_id=None):
     bundle = DataExport.objects.filter(pk=export_id, ranch_id=ranch_id, author=actor).first()
     if bundle is None:
         raise NotFound()
-    authorize_export(actor, ranch_id, bundle.sections)
+    authorize_export(actor, ranch_id, bundle.sections, institutional_association_id=institutional_association_id)
     return bundle
 
 
-def get_part(actor, ranch_id, export_id, part_number, *, include_content=True):
-    bundle = get_export(actor, ranch_id, export_id)
+def get_part(actor, ranch_id, export_id, part_number, *, include_content=True, institutional_association_id=None):
+    bundle = get_export(actor, ranch_id, export_id, institutional_association_id=institutional_association_id)
     parts = bundle.parts.all() if include_content else bundle.parts.defer("content")
     part = parts.filter(part_number=part_number).first()
     if part is None:

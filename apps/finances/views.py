@@ -38,8 +38,9 @@ def _entry_data(entry):
 
 
 class FinanceView(RanchAPIView):
-    def check_access(self, request, ranch_id, permission):
-        require_access(request.user, ranch_id, permission, section='FINANCE')
+    def check_access(self, request, ranch_id, permission, association_id=None):
+        require_access(request.user, ranch_id, permission, section='FINANCE',
+                       institutional_association_id=association_id)
 
     def check_close_authority(self, request, ranch_id):
         self.check_access(request, ranch_id, PermissionCode.FINANCE_CLOSE)
@@ -72,8 +73,8 @@ class FinancialEntryListView(FinanceView):
     }
     ordering = {'fecha_hecho': 'fecha_hecho', 'created_at': 'created_at', 'id': 'id'}
 
-    def get(self, request, ranch_id):
-        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+    def get(self, request, ranch_id, association_id=None):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW, association_id)
         start = request.query_params.get('fecha_desde')
         end = request.query_params.get('fecha_hasta')
         if start and end and start > end:
@@ -108,8 +109,8 @@ class FinancialEntryListView(FinanceView):
 
 
 class FinancialEntryDetailView(FinanceView):
-    def get(self, request, ranch_id, entry_id):
-        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+    def get(self, request, ranch_id, entry_id, association_id=None):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW, association_id)
         entry = FinancialEntry.objects.filter(ranch_id=ranch_id, pk=entry_id).select_related('period', 'actor').first()
         if entry is None:
             raise NotFound()
@@ -133,8 +134,8 @@ class CashReportView(FinanceView):
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         _validate_report_query(request.query_params, {'fecha_desde', 'fecha_hasta'})
-    def get(self, request, ranch_id):
-        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+    def get(self, request, ranch_id, association_id=None):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW, association_id)
         dates = _required_dates(request.query_params)
         payments = FinancialPayment.objects.filter(
             entry__ranch_id=ranch_id, fecha_pago__gte=dates['fecha_desde'], fecha_pago__lte=dates['fecha_hasta'],
@@ -273,8 +274,8 @@ class FinancialPeriodListView(FinanceView):
     filters = {'periodo': validate_month}
     ordering = {'periodo': 'periodo', 'created_at': 'created_at', 'id': 'id'}
 
-    def get(self, request, ranch_id):
-        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+    def get(self, request, ranch_id, association_id=None):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW, association_id)
         rows = FinancialPeriod.objects.filter(ranch_id=ranch_id)
         periodo = request.query_params.get('periodo')
         if periodo:

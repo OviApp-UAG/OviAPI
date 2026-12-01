@@ -55,27 +55,42 @@ class ExportCollectionView(RanchAPIView):
 
 
 class ExportDetailView(RanchAPIView):
-    def get(self, request, ranch_id, export_id):
-        return Response(get_export(request.user, ranch_id, export_id).manifest)
+    def get(self, request, ranch_id, export_id, association_id=None):
+        manifest = get_export(request.user, ranch_id, export_id, institutional_association_id=association_id).manifest
+        if association_id is not None:
+            download = reverse('v1:institutional-export-download', kwargs={
+                'association_id': association_id, 'ranch_id': ranch_id, 'export_id': export_id,
+            })
+            manifest = {**manifest, 'alcance': {**manifest['alcance'], 'association_id': str(association_id)}}
+            for field in ('parts', 'manifest_parts'):
+                if field in manifest:
+                    manifest[field] = [{**part, 'download': download} for part in manifest[field]]
+        return Response(manifest)
 
 
 class ExportDownloadView(RanchAPIView):
-    def post(self, request, ranch_id, export_id):
+    def post(self, request, ranch_id, export_id, association_id=None):
         number = self.input(ExportPartInput)["part_number"]
         accepted = request.META.get("HTTP_ACCEPT", "")
         wants_link = accepts_download_link(accepted)
-        part = get_part(request.user, ranch_id, export_id, number, include_content=not wants_link)
+        part = get_part(request.user, ranch_id, export_id, number, include_content=not wants_link,
+                        institutional_association_id=association_id)
         if not wants_link:
             return export_file_response(part)
 
         expires = timezone.now() + timedelta(seconds=EXPORT_DOWNLOAD_SECONDS)
-        scope = download_scope(request.user, ranch_id, export_id)
+        scope = download_scope(request.user, ranch_id, export_id, association_id)
         token = signing.dumps(
             {**scope, "part": part.part_number, "expires": expires.timestamp()},
             salt=EXPORT_DOWNLOAD_SALT,
         )
+        kwargs = {"ranch_id": ranch_id, "export_id": export_id, "token": token}
+        route = "v1:export-part"
+        if association_id is not None:
+            kwargs["association_id"] = association_id
+            route = "v1:institutional-export-part"
         response = Response({
-            "url": reverse("v1:export-part", kwargs={"ranch_id": ranch_id, "export_id": export_id, "token": token}),
+            "url": reverse(route, kwargs=kwargs),
             "expires_at": instant(expires),
             "part_number": part.part_number,
         })
@@ -85,16 +100,17 @@ class ExportDownloadView(RanchAPIView):
 
 
 class ExportPartView(RanchAPIView):
-    def get(self, request, ranch_id, export_id, token):
+    def get(self, request, ranch_id, export_id, token, association_id=None):
         try:
             grant = signing.loads(token, salt=EXPORT_DOWNLOAD_SALT, max_age=EXPORT_DOWNLOAD_SECONDS)
         except signing.BadSignature:
             raise NotFound() from None
-        scope = download_scope(request.user, ranch_id, export_id)
+        scope = download_scope(request.user, ranch_id, export_id, association_id)
         if (any(grant.get(key) != value for key, value in scope.items())
                 or timezone.now().timestamp() >= grant["expires"]):
             raise NotFound()
-        return export_file_response(get_part(request.user, ranch_id, export_id, grant["part"]))
+        return export_file_response(get_part(request.user, ranch_id, export_id, grant["part"],
+                                             institutional_association_id=association_id))
 
 
 def accepts_download_link(accept):
@@ -109,8 +125,9 @@ def accepts_download_link(accept):
     return False
 
 
-def download_scope(actor, ranch_id, export_id):
-    return {"account": str(actor.public_id), "ranch": str(ranch_id), "export": str(export_id)}
+def download_scope(actor, ranch_id, export_id, association_id=None):
+    return {"account": str(actor.public_id), "ranch": str(ranch_id), "export": str(export_id),
+            "association": str(association_id) if association_id is not None else None}
 
 
 def export_file_response(part):
@@ -186,7 +203,7 @@ def _uuid(value, field):
 
 class IndicatorsView(RanchAPIView):
     @transaction.atomic
-    def get(self, request, ranch_id):
+    def get(self, request, ranch_id, association_id=None):
         allowed_keys = {'fecha_desde', 'fecha_hasta', 'fecha_corte', 'cohorte_id', 'codigos', 'formula_id', 'formula_version', 'animal_ids'}
         if set(request.query_params.keys()) - allowed_keys:
             raise ValidationError({'query': 'Parámetro desconocido.'})
@@ -194,7 +211,8 @@ class IndicatorsView(RanchAPIView):
             raise ValidationError({'query': 'Parámetro repetido o vacío.'})
 
         # Membership and scope are checked before loading ranch data.
-        require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY')
+        require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY',
+                       institutional_association_id=association_id)
         ranch = Ranch.objects.select_for_update().filter(pk=ranch_id).first()
         if ranch is None:
             raise NotFound()
@@ -219,12 +237,14 @@ class IndicatorsView(RanchAPIView):
         else:
             raw_codes = [item.code for item in INDICATORS]
         # Permissions are evaluated after the ranch lock used by writers.
-        require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY')
+        require_access(request.user, ranch_id, PermissionCode.ANIMAL_READ, section='INVENTORY',
+                       institutional_association_id=association_id)
         codes = []
         for code in raw_codes:
             try:
                 for permission, section in INDICATOR_ACCESS.get(code, ()):
-                    require_access(request.user, ranch_id, permission, section=section)
+                    require_access(request.user, ranch_id, permission, section=section,
+                                   institutional_association_id=association_id)
             except (PermissionDenied, NotFound):
                 if explicit:
                     raise

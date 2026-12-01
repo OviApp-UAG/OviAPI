@@ -15,6 +15,7 @@ from rest_framework.test import APIClient
 from apps.accounts.test_helpers import authenticate_client
 from apps.animals.domain_models import AnimalCatalogValue, Parentage
 from apps.animals.models import Animal, EstanciaAnimal, FolioEstancia, Medicion
+from apps.associations.models import Afiliacion, Association
 from apps.auditing.models import Auditoria
 from apps.core.models import DataExport
 from apps.core.domain import ranch_today
@@ -84,6 +85,48 @@ class DataExportTests(TestCase):
         response = self.client.post(self.path, payload, format="json")
         self.assertEqual(response.status_code, 201, response.content)
         return response.json()["data"]
+
+    def test_institutional_reports_do_not_borrow_direct_ranch_grants(self):
+        manifest = self.create_payload(sections=['ANIMALS'])
+        now = timezone.now()
+        association = Association.objects.create(name='Asociación de reportes QA')
+        affiliation = Afiliacion.objects.create(ranch=self.ranch, association=association, status='ACTIVE',
+            active_from=now - timedelta(days=1), requested_at=now - timedelta(days=2), requested_by=self.owner,
+            terms_version='qa-v1')
+        scope = f'/api/v1/associations/{association.pk}/ranches/{self.ranch.pk}'
+        detail = f'{scope}/exports/{manifest["id"]}/'
+        indicators = f'{scope}/indicators/'
+        cash = f'{scope}/reports/cash/'
+        dates = {'fecha_desde': self.cut.isoformat(), 'fecha_hasta': self.cut.isoformat()}
+        self.assertEqual(self.client.get(detail).status_code, 404)
+        self.assertEqual(self.client.get(indicators).status_code, 404)
+        self.assertEqual(self.client.get(cash, dates).status_code, 404)
+
+        Vinculo.objects.create(user=self.owner, association=association, scope_type='ASSOCIATION',
+            profile='ASSOCIATION_ADMIN', profile_version='1.1', status='ACTIVE', valid_from=now - timedelta(days=1),
+            permissions=['animal.read', 'finance.view', 'export.read_allowed'])
+        response = self.client.get(indicators, {'fecha_corte': self.cut.isoformat()})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIn('INVENTARIO_VIVO_CORTE', [item['codigo'] for item in response.json()['data']])
+        self.assertNotIn('SALDO_CAJA_PERIODO', [item['codigo'] for item in response.json()['data']])
+        self.assertEqual(self.client.get(cash, dates).status_code, 404)
+        affiliation.shared_sections = ['FINANCE']
+        affiliation.save(update_fields=['shared_sections'])
+        self.assertEqual(self.client.get(cash, dates).status_code, 200)
+        self.assertEqual(self.client.get(f'{scope}/financial-entries/').status_code, 200)
+        self.assertEqual(self.client.post(f'{scope}/financial-entries/', {}, format='json').status_code, 405)
+
+        response = self.client.get(detail)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['data']['parts'][0]['download'], f'{detail}download/')
+        response = self.client.post(f'{detail}download/', {'part_number': 1}, format='json', HTTP_ACCEPT='application/json')
+        self.assertEqual(response.status_code, 200, response.content)
+        url = response.json()['data']['url']
+        part = self.client.get(url)
+        self.assertEqual(part.status_code, 200, part.content)
+        self.assertEqual(sha256(part.content).hexdigest(), manifest['parts'][0]['sha256'])
+        legacy = url.replace(f'/associations/{association.pk}', '', 1)
+        self.assertEqual(self.client.get(legacy).status_code, 404)
 
     def test_authorized_export_contains_scoped_records_manifest_integrity_and_audit(self):
         self.animal.breed_code = "=1+1"
