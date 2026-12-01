@@ -50,7 +50,7 @@ class FinancialEntry(BaseRegistro):
     importe_mxn = models.DecimalField(max_digits=14, decimal_places=2)
     estado_pago = models.CharField(max_length=8, choices=PAYMENT_CHOICES, default=PENDING)
     fecha_pago = models.DateField(null=True, blank=True)
-    contraparte = models.CharField(max_length=120, null=True, blank=True)
+    contraparte = models.JSONField(null=True, blank=True)
     animal_id = models.UUIDField(null=True, blank=True)
     lote_id = models.UUIDField(null=True, blank=True)
     movement_id = models.UUIDField(null=True, blank=True)
@@ -79,6 +79,10 @@ class FinancialEntry(BaseRegistro):
 
 
 class FinancialPayment(models.Model):
+    @property
+    def version(self):
+        return 1
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     entry = models.ForeignKey(FinancialEntry, on_delete=models.PROTECT, related_name='payments')
     period = models.ForeignKey(FinancialPeriod, on_delete=models.PROTECT, related_name='payments')

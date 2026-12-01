@@ -13,6 +13,7 @@ from apps.core.responses import request_id_for
 from apps.ranches.views import RanchAPIView
 from apps.animals.models import EstanciaAnimal
 from apps.nutrition.models import FormulaVersion
+from .commands import financial_response
 from .models import FinancialEntry, FinancialPayment, FinancialPeriod
 from .serializers import EntryCreate, PaymentCreate, validate_month
 from .services import create_entry, create_payment, period_data
@@ -75,7 +76,7 @@ class FinancialEntryListView(FinanceView):
         serializer = EntryCreate(data=request.data)
         serializer.is_valid(raise_exception=True)
         data, created = create_entry(ranch_id, request.user, serializer.validated_data, request_id_for(request))
-        return Response(data, status=201 if created else 200)
+        return financial_response(data, request, status=201 if created else 200)
 
 
 class FinancialEntryDetailView(FinanceView):
@@ -101,6 +102,9 @@ def _required_dates(params):
 
 
 class CashReportView(FinanceView):
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        _validate_report_query(request.query_params, {'fecha_desde', 'fecha_hasta'})
     def get(self, request, ranch_id):
         self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
         dates = _required_dates(request.query_params)
@@ -115,12 +119,13 @@ class CashReportView(FinanceView):
             total=Sum('importe_mxn'))['total'] or Decimal('0.00')
         total_payments = operating + investment
         pending = FinancialEntry.objects.filter(
-            ranch_id=ranch_id, estado_pago=FinancialEntry.PENDING,
+            ranch_id=ranch_id,
             fecha_hecho__gte=dates['fecha_desde'], fecha_hecho__lte=dates['fecha_hasta'],
         ).select_related('period')
-        receivable = sum((entry.outstanding_amount_mxn for entry in pending
+        from .services import outstanding_at
+        receivable = sum((outstanding_at(entry, dates['fecha_hasta']) for entry in pending
                           if entry.tipo == FinancialEntry.INCOME), Decimal('0.00'))
-        payable = sum((entry.outstanding_amount_mxn for entry in pending
+        payable = sum((outstanding_at(entry, dates['fecha_hasta']) for entry in pending
                        if entry.tipo == FinancialEntry.EXPENSE), Decimal('0.00'))
         return Response({
             'fecha_desde': dates['fecha_desde'].isoformat(), 'fecha_hasta': dates['fecha_hasta'].isoformat(),
@@ -135,6 +140,11 @@ class CashReportView(FinanceView):
 
 
 class FeedBudgetReportView(FinanceView):
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        _validate_report_query(request.query_params, {
+            'formula_id', 'formula_version', 'animal_ids', 'fecha_desde', 'fecha_hasta',
+        })
     def get(self, request, ranch_id):
         self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
         require_access(request.user, ranch_id, PermissionCode.NUTRITION_READ, section='NUTRITION')
@@ -163,7 +173,10 @@ class FeedBudgetReportView(FinanceView):
             raise ValidationError({'animal_ids': 'Usa UUID v4 separados por coma.'})
         if not animal_ids or len(set(animal_ids)) != len(animal_ids):
             raise ValidationError({'animal_ids': 'La lista debe ser no vacía y sin duplicados.'})
-        if len(EstanciaAnimal.objects.filter(ranch_id=ranch_id, animal_id__in=animal_ids).values('animal_id').distinct()) != len(animal_ids):
+        eligible = EstanciaAnimal.objects.filter(
+            ranch_id=ranch_id, animal_id__in=animal_ids, entry_date__lte=dates['fecha_desde'],
+        ).exclude(status='ANNULLED').filter(Q(exit_date__isnull=True) | Q(exit_date__gt=dates['fecha_hasta']))
+        if eligible.values('animal_id').distinct().count() != len(animal_ids):
             raise NotFound()
         formula = FormulaVersion.objects.filter(ranch_id=ranch_id, identity=formula_uuid,
                                                 revision=int(version)).prefetch_related('components__ingredient').first()
@@ -175,8 +188,17 @@ class FeedBudgetReportView(FinanceView):
         daily_kg = formula.daily_kg
         if daily_kg is None:
             missing.append('FORMULA_DAILY_QUANTITY_NOT_AVAILABLE')
+        components = list(formula.components.all())
+        if not components or sum((item.fraction for item in components), Decimal('0')) != Decimal('1'):
+            missing.append('FORMULA_COMPOSITION_INCOMPLETE')
+        if formula.base != 'TCO':
+            missing.append('FORMULA_BASE_NOT_COMPARABLE')
+        if formula.valid_from and dates['fecha_desde'] < formula.valid_from:
+            missing.append('FORMULA_OUTSIDE_VALIDITY')
+        if formula.valid_until and dates['fecha_hasta'] > formula.valid_until:
+            missing.append('FORMULA_OUTSIDE_VALIDITY')
         unit_cost = Decimal('0')
-        for component in formula.components.all():
+        for component in components:
             price = component.ingredient.price
             if price is None:
                 missing.append(f'INGREDIENT_PRICE_NOT_AVAILABLE:{component.ingredient.identity}:{component.ingredient.revision}')
@@ -193,7 +215,7 @@ class FeedBudgetReportView(FinanceView):
                 'formula_id': str(formula.identity), 'formula_version': formula.revision,
                 'base': formula.base, 'cantidad_diaria_kg_por_animal': str(daily_kg) if daily_kg is not None else None,
                 'costo_estimado_mxn_kg': str(unit_cost) if not any(item.startswith('INGREDIENT_PRICE_NOT_AVAILABLE') for item in missing) else None,
-                'periodo_inclusivo': True,
+                'periodo_inclusivo': True, 'poblacion_planificada_constante': True,
             },
             'faltantes': missing,
             'is_planned_budget': True, 'is_observed_consumption': False, 'creates_financial_entry': False,
@@ -207,7 +229,7 @@ class FinancialPaymentView(FinanceView):
         serializer.is_valid(raise_exception=True)
         data, created = create_payment(ranch_id, entry_id, request.user, serializer.validated_data,
                                        request_id_for(request))
-        return Response(data, status=201 if created else 200)
+        return financial_response(data, request, status=201 if created else 200)
 
 
 class FinancialPeriodListView(FinanceView):
@@ -246,3 +268,9 @@ def _uuid(value):
             raise ValueError
     except (ValueError, TypeError, AttributeError):
         raise ValidationError('Se requiere un UUID v4.', code='invalid_format')
+
+
+def _validate_report_query(params, allowed):
+    for key, values in params.lists():
+        if key not in allowed or len(values) != 1 or not values[0]:
+            raise ValidationError({"query": "Parámetro repetido, vacío o desconocido."})

@@ -57,6 +57,15 @@ class FinancialAPITests(TestCase):
             'estado_pago': 'PENDING', **overrides,
         }
 
+    def make_animal(self):
+        animal = Animal.objects.create(sex='FEMALE', breed_code='QA', color_code='QA', registered_at=timezone.now(), created_by=self.owner, updated_by=self.owner)
+        EstanciaAnimal.objects.create(animal=animal, ranch=self.ranch, entry_date=date(2026, 4, 1), custodian=self.owner, created_by=self.owner, updated_by=self.owner)
+        return animal
+
+    def make_movement(self):
+        from apps.animals.movement_models import TransferProposal
+        return str(TransferProposal.objects.create(origin=self.ranch, destination=self.other_ranch, created_by=self.owner, updated_by=self.owner).pk)
+
     def post_entry(self, payload=None, status=201):
         response = self.client.post(self.url, payload or self.payload(), format='json')
         self.assertEqual(response.status_code, status, response.content)
@@ -103,7 +112,7 @@ class FinancialAPITests(TestCase):
         self.assertEqual(stored_entry.outstanding_amount_mxn, Decimal('0.00'))
 
     def test_proposal_does_not_count_until_payment(self):
-        entry = self.post_entry(self.payload(is_proposal=True, movement_id=str(uuid4())))
+        entry = self.post_entry(self.payload(is_proposal=True, movement_id=self.make_movement()))
         self.assertEqual(entry['estado_pago'], 'PENDING')
         self.assertEqual(entry['paid_amount_mxn'], '0.00')
         self.assertEqual(self.client.get(BASE.format(self.ranch.pk) + 'financial-periods/?periodo=2026-04')
@@ -167,7 +176,7 @@ class FinancialAPITests(TestCase):
         self.assertIn('PAYMENT', actions)
 
     def test_direct_allocation_exact_sum_rejects_cent_difference_and_is_readable(self):
-        animals = [str(uuid4()) for _ in range(2)]
+        animals = [str(self.make_animal().pk) for _ in range(2)]
         reparto = {'criterio': 'DIRECT', 'miembros': [
             {'animal_id': animals[0], 'importe_mxn': 40.00},
             {'animal_id': animals[1], 'importe_mxn': 60.00},
@@ -187,9 +196,9 @@ class FinancialAPITests(TestCase):
         self.assertEqual(response.json()['error']['code'], 'VALIDATION_ERROR')
 
     def test_animal_day_allocation_assigns_residual_cent_deterministically(self):
-        animal_ids = sorted(str(uuid4()) for _ in range(3))
+        animal_ids = sorted(str(self.make_animal().pk) for _ in range(3))
         reparto = {'criterio': 'ANIMAL_DAY', 'miembros': [
-            {'animal_id': animal_id, 'animal_dias': 1} for animal_id in reversed(animal_ids)
+            {'animal_id': animal_id, 'animal_dias': 30} for animal_id in reversed(animal_ids)
         ]}
         entry = self.post_entry(self.payload(tipo='EXPENSE', categoria_codigo='FEED', importe_mxn=100.00, reparto=reparto))
         assigned = {row['animal_id']: row['importe_mxn'] for row in entry['reparto']['miembros']}
