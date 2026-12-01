@@ -293,6 +293,7 @@ class AccessPolicyIntegrationTests(TestCase):
                                    accreditation_reader=AccreditedReader(), now=self.now)
         self.assertEqual(decision.http_status, 404)
 
+        inst_vet.delegated_ranches.add(self.ranch_a)
         direct = self.ranch_link(self.vet, self.ranch_a, profile="ASSOCIATION_VET", permissions=[
             PermissionCode.RANCH_READ, PermissionCode.HEALTH_CAPTURE,
         ])
@@ -303,6 +304,7 @@ class AccessPolicyIntegrationTests(TestCase):
         inst_eval = self.association_link(self.evaluator, "EVALUATOR_TECH", [
             PermissionCode.RANCH_READ, PermissionCode.AFFILIATION_READ_SHARED,
         ])
+        inst_eval.delegated_ranches.add(self.ranch_a)
         decision = evaluate_access(self.evaluator, ranch_scope, PermissionCode.RANCH_READ,
                                    section="CLINICAL", delegated_ranch_ids={self.ranch_a.id},
                                    accreditation_reader=AccreditedReader(), now=self.now)
@@ -529,11 +531,12 @@ class AccessPolicyIntegrationTests(TestCase):
             shared_sections=["CLINICAL"],
             ended_at=self.now,
         )
-        self.association_link(self.vet, "ASSOCIATION_VET", [
+        institution = self.association_link(self.vet, "ASSOCIATION_VET", [
             PermissionCode.RANCH_READ,
             PermissionCode.HEALTH_CAPTURE,
             PermissionCode.AFFILIATION_READ_SHARED,
         ])
+        institution.delegated_ranches.add(self.ranch_a)
         self.ranch_link(self.vet, self.ranch_a, profile="ASSOCIATION_VET", permissions=[
             PermissionCode.RANCH_READ,
             PermissionCode.HEALTH_CAPTURE,

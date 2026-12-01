@@ -32,6 +32,7 @@ def institutional_member_data(link, now):
         'status': link.status,
         'valid_from': instant(link.valid_from),
         'valid_until': instant(link.valid_until),
+        'ranch_ids': sorted(str(value) for value in link.delegated_ranches.values_list('id', flat=True)),
     }
 
 

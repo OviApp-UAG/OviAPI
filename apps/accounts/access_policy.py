@@ -159,6 +159,21 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
     }
 }
 
+# Version 1.1 adds review authority only with an explicit individual grant.
+# Institutional technicians never acquire clinical validation by their profile.
+PROFILE_CATALOG['1.1'] = {
+    code: ProfileVersion('1.1', definition.max_permissions, definition.requires_professional_accreditation)
+    for code, definition in PROFILE_CATALOG['1.0'].items()
+}
+_technical_permissions = PROFILE_CATALOG['1.0']['EVALUATOR_TECH'].max_permissions - {
+    PermissionCode.REPRODUCTION_VALIDATE_APTITUDE,
+}
+PROFILE_CATALOG['1.0']['EVALUATOR_TECH'] = ProfileVersion('1.0', frozenset(_technical_permissions), True)
+PROFILE_CATALOG['1.1']['EVALUATOR_TECH'] = ProfileVersion('1.1', frozenset(_technical_permissions | {
+    PermissionCode.AFFILIATION_RESOLVE, PermissionCode.CORRECTION_RESOLVE,
+}), True)
+
+
 # Restricted/amplified examples demonstrate versioned ceilings; 1.1 never grants
 # by itself because vinculo.permissions remains a separate mandatory grant set.
 
@@ -488,6 +503,7 @@ def evaluate_access(
                     status="ACTIVE",
                 ).order_by("pk")
                 if vinculo_is_active(candidate, now)
+                and candidate.delegated_ranches.filter(pk=ranch_id).exists()
             ]
             for candidate in institutional_candidates:
                 active_affiliation, historical_affiliation = afiliaciones_para(
@@ -528,7 +544,9 @@ def evaluate_access(
             return _decision(False, 404, "NOT_FOUND", "affiliation_ended", effective, vinculo.access_revision)
 
         if vinculo.profile == ProfileCode.EVALUATOR_TECH.value:
-            delegated = set(delegated_ranch_ids or [])
+            delegated = set(vinculo.delegated_ranches.values_list('id', flat=True))
+            if delegated_ranch_ids is not None:
+                delegated &= set(delegated_ranch_ids)
             if ranch_id not in delegated:
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_delegated", effective, vinculo.access_revision)
 
@@ -735,11 +753,7 @@ def _grant_vinculo_permissions_atomic(
     if delegator_profile is None:
         _raise_denied(403, "PERMISSION_DENIED")
 
-    effective_delegator_permissions = delegator_profile.max_permissions & set(
-        p if isinstance(p, PermissionCode) else PermissionCode(p)
-        for p in (delegator.permissions or [])
-        if str(p) in {x.value for x in PermissionCode} or isinstance(p, PermissionCode)
-    )
+    effective_delegator_permissions = effective_vinculo_permissions(delegator, catalog)
 
     target_profile = target_vinculo.profile
     if target_profile == ProfileCode.WORKER.value:

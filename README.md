@@ -1067,15 +1067,36 @@ Los resultados de las distintas ejecuciones se registran por separado.
 los permisos del delegador por separado. Queda pendiente que reutilice la
 normalización defensiva y que se verifique su comportamiento con JSON inválido.
 
-La entrega es parcial y el issue #21 permanece abierto. Aporta cobertura
-parcial de aislamiento de RF-03, RNF-02 y A-03 y verifica una garantía
-existente de RF-04 vinculada a A-02. Siguen pendientes las invitaciones
-institucionales, las asignaciones, las revocaciones por HTTP y los acuses
-institucionales. El expediente compartido, la baja y las resoluciones requieren
-API-013 y los flujos responsables para completar
-la cobertura de RF-03, RF-19, A-02 y A-15. Aún deben aprobarse el modelo de
-asignaciones, la invitación institucional sobre API-012, el acuse de asociación
-y cualquier cambio de facultades del catálogo.
+La revisión de API-014 completa las invitaciones internas institucionales, asignaciones
+persistidas de técnicos/veterinarios y revocación HTTP. Las escrituras devuelven acuses
+idempotentes con ámbito de asociación, sin usar un rancho ficticio. La migración
+`core.0013_institutional_members` agrega `InstitutionalInvitation`, las asignaciones
+`Vinculo.delegated_ranches` y el ámbito de asociación de `Operacion`; al integrar ramas
+con migraciones 0013 hermanas deben conservarse sus dependencias y orden completo.
+
+| Ruta | Resultado |
+|---|---|
+| POST `associations/{id}/member-invitations/` | Invitación interna por teléfono; vigencia 7 días |
+| GET `invitations/` | Incluye invitaciones institucionales propias verificadas |
+| POST `invitations/{id}/accept/` o `reject/` | Aceptación explícita con versión y operación estable |
+| PATCH `associations/{id}/members/{member}/assignments/` | Ranchos del ámbito institucional, motivo y versión |
+| POST `associations/{id}/members/{member}/revoke/` | Retira solo vínculo institucional, conserva cuenta e historia |
+
+La emisión y aceptación intersectan permisos del perfil con la concesión vigente del
+administrador; retirar una facultad invalida la invitación que todavía la solicita.
+La aceptación vuelve a validar emisor, teléfono, asociación, perfil y ranchos. Incorporar
+un veterinario nunca crea su vínculo de rancho: sigue necesitando invitación del dueño,
+acreditación y asignación institucional. Los cambios de asignación incrementan
+`access_revision`; la política común consulta las asignaciones persistidas.
+
+El catálogo 1.1 agrega facultades de resolución al técnico solo con concesión explícita.
+Una restricción elimina validación clínica del técnico también en 1.0. Los vínculos
+anteriores no ganan facultades de resolución automáticamente. El escritor de permisos
+usa la misma normalización defensiva de JSON que el evaluador.
+
+Se escribieron regresiones de invitación/aceptación, retiro de facultades del emisor,
+ámbito, ausencia de acceso automático al rancho y reintento de revocación. No se ejecutó
+ninguna prueba durante esta revisión; la suite la ejecutará el usuario.
 
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 

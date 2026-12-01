@@ -67,7 +67,7 @@ class AssociationMembersTests(TestCase):
         row = members[str(self.member_link.pk)]
         self.assertEqual(set(row), {
             'id', 'version', 'created_at', 'updated_at', 'user_id', 'profile', 'permissions',
-            'status', 'valid_from', 'valid_until',
+            'status', 'valid_from', 'valid_until', 'ranch_ids',
         })
         self.assertEqual(row['user_id'], str(self.member.public_id))
         self.assertEqual(row['profile'], 'EVALUATOR')

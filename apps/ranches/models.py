@@ -70,6 +70,7 @@ class Vinculo(BaseRegistro):
     valid_until = models.DateTimeField(null=True, blank=True)
     revocation_reason = models.CharField(max_length=1000, blank=True, default="")
     access_revision = models.PositiveIntegerField(default=1)
+    delegated_ranches = models.ManyToManyField('core.Ranch', blank=True, related_name='institutional_assignments')
     principal = models.BooleanField(default=False)
 
     class Meta:
