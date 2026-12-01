@@ -1103,7 +1103,8 @@ apps/
   animals/                  Inventario, folios, mediciones y estancias
   reproduction/             Gestación, parto y crías
   health/, nutrition/       Paquetes reservados para sanidad y nutrición
-  finances/, reports/       Paquetes reservados para finanzas y reportes
+  finances/                 Paquete reservado para finanzas
+  reports/                  Exportación XLSX autorizada (API-053)
   synchronization/          Operaciones e idempotencia
   auditing/                 Eventos y escritura de auditoría
   storage/                  Evidencias privadas: carga, consulta y enlaces temporales
