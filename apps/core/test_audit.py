@@ -1235,7 +1235,7 @@ ESCRITURA_DE_AUDITORIA = re.compile(
 
 
 class RutasSinEscrituraDeAuditoriaTests(SimpleTestCase):
-    """Ninguna ruta ni módulo del producto crea, edita ni borra auditoría (DOC-003 §1.7.18)."""
+    """La lectura de auditoría existe; ninguna ruta permite editarla o borrarla."""
 
     def test_ninguna_ruta_ni_vista_toca_la_auditoria(self):
         vistas = list(patrones(rutas_producto))
@@ -1244,7 +1244,6 @@ class RutasSinEscrituraDeAuditoriaTests(SimpleTestCase):
             with self.subTest(ruta=ruta):
                 if ruta.startswith('admin/'):
                     continue
-                self.assertNotRegex(ruta.casefold(), r'audit|histor|bitacora')
                 clase = getattr(vista, 'view_class', None) or getattr(vista, 'cls', None)
                 if clase is None:
                     continue
@@ -1255,11 +1254,14 @@ class RutasSinEscrituraDeAuditoriaTests(SimpleTestCase):
                 serializador = getattr(clase, 'serializer_class', None)
                 meta = getattr(serializador, 'Meta', None)
                 self.assertIsNot(getattr(meta, 'model', None), Auditoria)
+        audit = resolve(f'/api/v1/ranches/{uuid.uuid4()}/audit-events/')
+        history = resolve(f'/api/v1/ranches/{uuid.uuid4()}/animals/{uuid.uuid4()}/history/')
+        self.assertTrue(audit.func.view_class.__name__.endswith('AuditEventsView'))
+        self.assertTrue(history.func.view_class.__name__.endswith('HistoryView'))
         for ruta in ('/api/v1/audit-events/', '/api/v1/history/', '/api/audit-events/',
-                     f'/api/v1/ranches/{uuid.uuid4()}/audit-events/', f'/api/v1/animals/{uuid.uuid4()}/history/'):
-            with self.subTest(ruta=ruta):
-                with self.assertRaises(Resolver404):
-                    resolve(ruta)
+                     f'/api/v1/animals/{uuid.uuid4()}/history/'):
+            with self.subTest(ruta=ruta), self.assertRaises(Resolver404):
+                resolve(ruta)
 
     def test_ningun_modulo_del_producto_escribe_auditoria_fuera_del_servicio(self):
         permitidos = {RAIZ / 'apps' / 'auditing' / nombre for nombre in ('services.py', 'models.py')}

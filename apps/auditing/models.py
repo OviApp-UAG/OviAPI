@@ -1,3 +1,5 @@
+import uuid
+
 from django.conf import settings
 from django.db import models
 from django.db.models import F, Func, Q, Value
@@ -259,3 +261,58 @@ class Auditoria(BaseRegistro):
 
     def delete(self, *args, **kwargs):
         raise AuditoriaInmutable("delete() de un registro")
+
+
+class RetentionSuppressionInmutable(Exception):
+    pass
+
+
+class RetentionSuppressionQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise RetentionSuppressionInmutable("La bitácora de supresiones es inmutable.")
+
+    def delete(self):
+        raise RetentionSuppressionInmutable("La bitácora de supresiones no admite borrado.")
+
+
+class RetentionSuppression(models.Model):
+    """Tombstone durable para que una restauración no recupere datos purgados."""
+
+    CATEGORY_CHOICES = tuple((value, value.title()) for value in ("SECURITY", "EVIDENCE", "TEMPORARY"))
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    model_label = models.CharField(max_length=100)
+    object_id = models.CharField(max_length=100)
+    category = models.CharField(max_length=12, choices=CATEGORY_CHOICES)
+    policy_key = models.CharField(max_length=100)
+    suppressed_at = models.DateTimeField(db_default=Now())
+    reason = models.CharField(max_length=200, default="retention_expired")
+    objects = RetentionSuppressionQuerySet.as_manager()
+
+    class Meta:
+        app_label = 'core'
+        constraints = [models.UniqueConstraint(fields=["model_label", "object_id", "category"], name="uniq_retention_tombstone")]
+        indexes = [models.Index(fields=["suppressed_at", "category"], name="retention_suppressed_idx")]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise RetentionSuppressionInmutable("La bitácora de supresiones es inmutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise RetentionSuppressionInmutable("La bitácora de supresiones no admite borrado.")
+
+
+class TemporaryArtifact(models.Model):
+    """Referencia a paquetes/archivos temporales con vencimiento explícito."""
+
+    KIND_CHOICES = tuple((value, value.title()) for value in ("IMPORT", "EXPORT", "OFFLINE_PACKAGE", "UPLOAD"))
+    STATUS_CHOICES = tuple((value, value.title()) for value in ("ACTIVE", "EXPIRED"))
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
+    object_key = models.CharField(max_length=1000)
+    expires_at = models.DateTimeField(db_index=True)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="ACTIVE")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        app_label = 'core'

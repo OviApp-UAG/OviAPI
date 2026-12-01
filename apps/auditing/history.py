@@ -93,7 +93,15 @@ def freeze_business_history(ranch_id, cut, sections):
 
 def animal_resources(ranch_id, animal_id):
     """Include facts stored under their own identity in the animal's history."""
-    result = Q(resource_id=animal_id, resource_type__iexact='ANIMAL')
+    identities = {animal_id}
+    try:
+        apps.get_model('core', 'AnimalIdentityAlias')
+    except LookupError:
+        pass  # Standalone API-056 remains independent of the API-027 migration.
+    else:
+        from apps.animals.identities import family_ids
+        identities = family_ids(animal_id, ranch_id)
+    result = Q(resource_id__in=identities, resource_type__iexact='ANIMAL')
     for name in ('Medicion', 'AnimalFact', 'HealthApplication', 'ReproductiveAssessment', 'Parentage', 'FolioEstancia', 'CriaParto'):
         try:
             model = apps.get_model('core', name)
@@ -102,7 +110,7 @@ def animal_resources(ranch_id, animal_id):
         names = {field.name for field in model._meta.fields}
         if 'animal' not in names:
             continue
-        rows = model.objects.filter(animal_id=animal_id)
+        rows = model.objects.filter(animal_id__in=identities)
         if 'ranch' in names:
             rows = rows.filter(ranch_id=ranch_id)
         result |= Q(resource_type__iexact=name, resource_id__in=rows.values('pk'))

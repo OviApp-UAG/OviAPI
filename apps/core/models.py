@@ -14,6 +14,8 @@ from apps.auditing.models import (
     AUDIT_CREATION_ACTIONS, AUDIT_MAX_CHANGES_TEXT, AUDIT_MAX_REASON, AUDIT_MIN_REASON,
     AUDIT_REASON_REQUIRED_ACTIONS, AUDIT_RESOURCE_TYPE_REGEX, AUDIT_SCOPE_REGEX, AUDIT_SECRET_NAME_REGEX,
     AUDIT_SYSTEM_RULE_REGEX, Auditoria, AuditoriaInmutable, AuditoriaQuerySet, _jsonb_path_exists,
+    RetentionSuppression,
+    TemporaryArtifact,
 )
 from apps.core.base_models import BaseRegistro
 from apps.ranches.models import RANCH_LOCATION_FIELDS, Ranch, RanchOwnerInvitation, Vinculo, ranch_match_key
