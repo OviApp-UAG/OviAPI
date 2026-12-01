@@ -861,6 +861,161 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
   quita el servicio pero la `CHECK` de la base depende de la configuración de
   caracteres de PostgreSQL.
 
+## API-033: cartilla individual y aplicaciones por lote
+
+[OviAPI #33](https://github.com/OviApp-UAG/OviAPI/issues/33) cubre la parte
+sanitaria de RF-08 conforme a REGLAS 6.1, DOC-002 §1.6.7 y §1.6.2.E, y el modelo
+`LoteEvento`/`ParticipacionLote` de DOC-003. Sus escenarios son A-17 y la parte
+sanitaria de A-18. Construye sobre las rutas de tratamientos y de productos que
+ya estaban en `testing`; el catálogo de productos (API-032) no se modifica.
+
+### Rutas
+
+Todas bajo `/api/v1/` y con Ovi JWT (API-006).
+
+| Método y ruta | Permiso | Qué hace |
+|---|---|---|
+| GET `ranches/{ranch_id}/animals/{animal_id}/treatments/` | `health.read` | Cartilla del animal. Cada aplicación trae ahora `tipo`, `animal_id`, `lote_id` (nulo si se capturó individualmente), `responsable_id` (quien aplicó) y `actor_id` (quien transcribió) |
+| POST `ranches/{ranch_id}/animals/{animal_id}/treatments/` | `health.capture` | Aplicación individual. Ya existía; ahora responde y audita a los dos responsables y agrega `meta.receipt` |
+| POST `ranches/{ranch_id}/treatment-batches/` | `health.capture` | Aplicación por lote: los datos de Sanidad una vez, `animal_ids!` y `excluded_animal_ids?`. Responde 201 con el lote y `meta.receipt` |
+| GET `ranches/{ranch_id}/treatment-batches/{id}/` | `health.read` | El lote con incluidos, excluidos y el resultado de cada miembro. No escribe nada |
+
+Ejemplo de entrada del lote, con datos ficticios:
+
+```json
+{
+  "operation_id": "019b0c00-0000-4000-8000-000000000033",
+  "fecha_efectiva": "2026-11-15",
+  "hora_efectiva": "08:30:00-06:00",
+  "responsable_id": "5f0d7380-3cf1-4626-8a4e-a69f38007603",
+  "producto_id": "562057f8-03d4-42bd-96ae-31386a981abb",
+  "producto_version": 1,
+  "cantidad": 2.5,
+  "unidad": "mL",
+  "via": "SC",
+  "motivo": "Vacunación del corral 2",
+  "animal_ids": ["11966c7c-faad-44e7-8ce0-a44b6a5ab77e", "5a564e78-7949-4f49-904b-ac12f28ee449"],
+  "excluded_animal_ids": [
+    {"animal_id": "29e55b58-e86e-47dc-87a2-e0b8a4e8b7f1", "motivo": "Presenta fiebre; se aplica otro día"}
+  ]
+}
+```
+
+La respuesta repite esos datos y agrega `id`, `version`, `created_at`,
+`updated_at`, `tipo: "TREATMENT_BATCH"`, `actor_id`, `total_incluidos`,
+`total_excluidos` y `resultados`, con una entrada por miembro:
+
+```json
+[
+  {"animal_id": "11966c7c-faad-44e7-8ce0-a44b6a5ab77e", "inclusion_status": "INCLUDED",
+   "resultado": "APPLIED", "tratamiento_id": "946fecbf-3beb-4b66-b2f2-c890de4eade3", "motivo": null},
+  {"animal_id": "29e55b58-e86e-47dc-87a2-e0b8a4e8b7f1", "inclusion_status": "EXCLUDED",
+   "resultado": "NOT_APPLIED", "tratamiento_id": null, "motivo": "Presenta fiebre; se aplica otro día"}
+]
+```
+
+`meta.receipt` es el acuse de ADR-005: `operation_id`, `status: "CONFIRMED"`,
+`received_at`, `resource_id` (el lote, o la aplicación en la ruta individual) y
+`resource_version`.
+
+### Reglas aplicadas
+
+- **Datos obligatorios.** Fecha efectiva, producto y versión, cantidad mayor que
+  cero con hasta 3 decimales, unidad, vía, motivo y responsable de aplicación. La
+  cantidad es un número JSON; una cadena, un booleano o cero se rechazan. Quien
+  transcribe nunca viaja en el cuerpo: es la cuenta de la sesión.
+- **Próxima fecha opcional.** `proxima_fecha` puede faltar o ser `null` cuando no
+  corresponde otra dosis; si se envía puede ser futura y no puede anteceder a la
+  aplicación.
+- **Miembros exactos.** `animal_ids` son los animales a los que sí se aplicó y
+  `excluded_animal_ids` los que se dejaron fuera, cada uno con su motivo de 10 a
+  1,000 caracteres. No se admiten repetidos ni un animal en las dos listas. El
+  máximo es de 5,000 miembros por operación entre incluidos y excluidos.
+- **El lote se confirma completo o no se confirma.** Cada animal referido,
+  incluido o excluido, debe tener en ese rancho una estancia que cubra la fecha
+  efectiva. Si alguno no la tiene (no existe, es de otro rancho, ingresó después
+  o ya había salido) se responde 400 `VALIDATION_ERROR` con la ruta del elemento
+  (`animal_ids[1]`, `excluded_animal_ids[0].animal_id`) y no se guarda nada. La
+  respuesta es la misma en los cuatro casos: no revela dónde está el animal. Un
+  incluido con muerte registrada antes de la fecha rechaza el lote con 409
+  `STATE_CONFLICT`, la misma regla de la ruta individual; ese animal sí puede
+  ir como excluido.
+- **Cartilla solo de incluidos.** Cada incluido recibe su propia aplicación en
+  `treatments/`, con la dosis, la unidad, el responsable y el `lote_id`. Un
+  excluido no recibe evento.
+- **La lista no se recalcula.** El lote guarda la estancia de cada miembro en el
+  momento del hecho. Cambiar el corral, sacar al animal del rancho, incluirlo en
+  un lote posterior o corregir su aplicación no altera lo que ese lote registró;
+  ninguna ruta edita un lote ni sus participaciones.
+- **Transcriptor y aplicador.** `responsable_id` es quien aplicó y debe tener un
+  vínculo vigente en el rancho; `actor_id` es quien capturó. Los dos quedan en el
+  lote, en cada aplicación y en la auditoría, que anota `responsable` cuando no
+  es la misma persona que el actor.
+- **Validación profesional.** Enviar `retiro_carne_dias` o `retiro_leche_dias`
+  es registrar el retiro que REGLAS 6.1 reserva al veterinario. Exige
+  `health.validate_clinical` y acreditación vigente de quien transcribe, en la
+  ruta individual y en el lote. Un trabajador recibe 403 aunque nombre a una
+  veterinaria como responsable, y un dueño sin acreditación también. Tampoco
+  corrige la cartilla: `corrections/` le responde 403.
+- **Acuse e idempotencia.** El lote es una sola operación
+  (`TREATMENT_BATCH_CREATE`) con unicidad por cuenta y `operation_id`. Repetir
+  el mismo contenido devuelve 201 con el mismo lote y el mismo acuse, después de
+  revisar otra vez la cuenta y el permiso; el mismo identificador con otro
+  contenido, o usado antes en la ruta individual, devuelve 409
+  `IDEMPOTENCY_CONFLICT`. La ruta individual (`TREATMENT_CREATE`) se comporta
+  igual. El lote, sus aplicaciones, la operación y la auditoría
+  se confirman en una transacción.
+- **Auditoría.** Un evento `CREATE` del lote por operación, con actor,
+  responsable, ámbito, versión, motivo, fecha y hora efectivas, los datos
+  comunes, los conteos y las listas de incluidos y excluidos. El servicio de
+  API-055 sustituye por tamaño y huella una lista de más de 4,000 caracteres;
+  las participaciones guardadas siguen siendo la referencia completa.
+- **Bloqueos.** Rancho y vínculos primero y después los animales en orden de
+  identidad, como las demás escrituras; el permiso se vuelve a evaluar con el
+  rancho bloqueado (ADR-004).
+
+### Modelo y migración
+
+`TreatmentBatch` y `TreatmentBatchMember` viven en `apps/health/models.py` con la
+etiqueta `core`. La base impide repetir un animal en un lote, una participación
+incluida sin aplicación o excluida sin motivo, una aplicación en dos lotes y una
+estancia que no sea del animal. La migración es `core.0013_lotes_sanitarios` y
+depende de `0012_transferproposal_transferproposalmember`.
+
+### Cómo se prueba
+
+```bash
+python manage.py test apps.health.test_cartilla_lotes
+```
+
+Son pruebas con PostgreSQL por las rutas reales y con JWT de API-006: A-17
+completo, la parte sanitaria de A-18, entrada estricta, referencias ajenas,
+exclusiones, responsables, permisos y ámbito, lectura sin escrituras, acuse e
+idempotencia, restricciones de la base y dos pruebas con conexiones simultáneas.
+El detalle y la evidencia están en
+[docs/VERIFICACIONES.md](docs/VERIFICACIONES.md#api-033--cartilla-individual-y-aplicaciones-por-lote).
+
+### Límites y pendientes
+
+- No hay resultado parcial por animal: un incluido que no puede recibir la
+  aplicación rechaza todo el lote. Es la lectura literal de DOC-002 §1.6.7 («se
+  rechaza referencia ajena antes de aplicar»); DOC-003 habla de «resultado
+  propio» por miembro, que aquí es `APPLIED` o `NOT_APPLIED`.
+- Un rechazo no deja acuse durable; es el pendiente general de ADR-005 que ya
+  consta en `docs/VERIFICACIONES.md`.
+- `sync/operations/` no existe en `testing`. Cuando llegue (API-028), el tipo
+  `TREATMENT_BATCH_CREATE` debe despachar a `apps.health.lotes.create_batch`
+  dentro de `write_operation` para no abrir una segunda ruta.
+- No hay catálogo de vías ni de unidades comerciales: `via` se compara con la
+  vía de la versión del producto cuando la tiene y `unidad` acepta las siete
+  unidades que ya admitía la ruta individual.
+- No hay ruta para anular una aplicación ni un lote; la corrección individual
+  ya existente conserva su historial.
+- El lote no se agregó al ensayo de concurrencia (`tools/ensayo_concurrencia.py`).
+  Su unicidad descansa en el registro central de operaciones que comparte con
+  las demás escrituras; las dos pruebas simultáneas del módulo lo ejercitan con
+  hilos y conexiones reales a PostgreSQL, no bajo Gunicorn `gthread`.
+
 ## Estructura
 
 ```text
