@@ -1,13 +1,17 @@
 from decimal import Decimal, ROUND_HALF_UP
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 from apps.core.exceptions import IdempotencyConflict, StateConflict
 from apps.ranches.models import Ranch
+from apps.accounts.access_policy import PermissionCode
+from apps.core.domain import require_access
+from apps.ranches.services import lock_ranch
+from .commands import durable_financial_command
 from .models import (FinancialCostAllocation, FinancialEntry, FinancialPayment, FinancialPeriod,
                     FinancialPeriodClosure)
 
@@ -101,13 +105,16 @@ def _payment_data(payment):
         'fecha_pago': payment.fecha_pago.isoformat(), 'importe_mxn': str(payment.importe_mxn),
         'responsable_id': str(payment.responsable.public_id),
         'comprobante_id': str(payment.comprobante_id) if payment.comprobante_id else None,
-        'created_at': payment.created_at.isoformat(),
+        'version': 1, 'created_at': payment.created_at.isoformat(),
+        'updated_at': payment.created_at.isoformat(),
     }
 
 
+@durable_financial_command("FINANCIAL_ENTRY_CREATE")
 @transaction.atomic
 def create_entry(ranch_id, actor, values, request_id):
-    ranch = Ranch.objects.select_for_update().get(pk=ranch_id)
+    ranch = lock_ranch(ranch_id)
+    require_access(actor, ranch_id, PermissionCode.FINANCE_CAPTURE)
     op_id = values.get('operation_id')
     if op_id:
         old = FinancialEntry.objects.filter(ranch=ranch, operation_id=op_id).first()
@@ -129,6 +136,12 @@ def create_entry(ranch_id, actor, values, request_id):
     ).exists():
         raise ValidationError({'movement_id': 'Ya existe una propuesta financiera activa para este movimiento.'})
 
+    from apps.core.domain import ranch_today
+    if values["fecha_hecho"] > ranch_today(ranch) or (
+        values.get("fecha_pago") and values["fecha_pago"] > ranch_today(ranch)
+    ):
+        raise ValidationError({"fecha_hecho": "Los hechos y pagos no admiten fechas futuras."})
+    _validate_references(ranch, values)
     origin_period = period_for(ranch, values['fecha_hecho'])
     payment_period = None
     if values['estado_pago'] == FinancialEntry.PAID:
@@ -140,6 +153,7 @@ def create_entry(ranch_id, actor, values, request_id):
         operation_id=op_id, **entry_values,
     )
     if allocation:
+        _validate_animal_days(ranch, values)
         members = allocation['miembros']
         if allocation['criterio'] == 'DIRECT':
             assigned = [member['importe_mxn'] for member in members]
@@ -177,8 +191,11 @@ def create_entry(ranch_id, actor, values, request_id):
     return _entry_data(entry), True
 
 
+@durable_financial_command("FINANCIAL_PAYMENT_CREATE")
 @transaction.atomic
 def create_payment(ranch_id, entry_id, actor, values, request_id):
+    lock_ranch(ranch_id)
+    require_access(actor, ranch_id, PermissionCode.FINANCE_CAPTURE)
     entry = FinancialEntry.objects.select_for_update().filter(pk=entry_id, ranch_id=ranch_id).first()
     if entry is None:
         from rest_framework.exceptions import NotFound
@@ -192,6 +209,10 @@ def create_payment(ranch_id, entry_id, actor, values, request_id):
             if not same:
                 raise IdempotencyConflict()
             return {'payment': _payment_data(old), 'entry': _entry_data(entry)}, False
+    _validate_references(entry.ranch, {'comprobante_id': values.get('comprobante_id')})
+    from apps.core.domain import ranch_today
+    if values["fecha_pago"] > ranch_today(entry.ranch):
+        raise ValidationError({"fecha_pago": "Los pagos no admiten fechas futuras."})
     payment_period = period_for(entry.ranch, values['fecha_pago'])
     outstanding = entry.outstanding_amount_mxn
     if values['importe_mxn'] > outstanding:
@@ -219,14 +240,18 @@ def create_payment(ranch_id, entry_id, actor, values, request_id):
     return {'payment': _payment_data(payment), 'entry': _entry_data(entry)}, True
 
 
-def period_data(period):
+def period_data(period, *, frozen=True):
+    if frozen and period.status == FinancialPeriod.CLOSED:
+        closure = period.closures.order_by("-version").first()
+        if closure is not None:
+            return {**closure.summary, "closure_id": str(closure.pk)}
     from .serializers import FINANCIAL_CATEGORIES
     payments = FinancialPayment.objects.filter(period=period)
     confirmed_income = payments.filter(entry__tipo=FinancialEntry.INCOME).aggregate(total=Sum('importe_mxn'))['total'] or Decimal('0.00')
     confirmed_expense = payments.filter(entry__tipo=FinancialEntry.EXPENSE).aggregate(total=Sum('importe_mxn'))['total'] or Decimal('0.00')
-    pending = FinancialEntry.objects.filter(period=period, estado_pago=FinancialEntry.PENDING).order_by('fecha_hecho', 'id')
-    pending_income = sum((entry.outstanding_amount_mxn for entry in pending.filter(tipo=FinancialEntry.INCOME)), Decimal('0.00'))
-    pending_expense = sum((entry.outstanding_amount_mxn for entry in pending.filter(tipo=FinancialEntry.EXPENSE)), Decimal('0.00'))
+    pending = FinancialEntry.objects.filter(period=period).order_by('fecha_hecho', 'id')
+    pending_income = sum((outstanding_at(entry, period_end(period.periodo)) for entry in pending.filter(tipo=FinancialEntry.INCOME)), Decimal('0.00'))
+    pending_expense = sum((outstanding_at(entry, period_end(period.periodo)) for entry in pending.filter(tipo=FinancialEntry.EXPENSE)), Decimal('0.00'))
     pending_rows = list(pending)
     entry_rows = period.entries.order_by('fecha_hecho', 'id')
     return {'id': str(period.pk), 'periodo': period.periodo, 'status': period.status,
@@ -262,8 +287,10 @@ def period_data(period):
             'version': period.version}
 
 
+@durable_financial_command("FINANCIAL_PERIOD_CREATE", "period")
 @transaction.atomic
-def create_period(ranch_id, actor, month, request_id):
+def create_period(ranch_id, actor, values, request_id):
+    month = values["periodo"]
     ranch = Ranch.objects.select_for_update().get(pk=ranch_id)
     if FinancialPeriod.objects.filter(ranch=ranch, periodo=month).exists():
         raise StateConflict()
@@ -276,8 +303,10 @@ def create_period(ranch_id, actor, month, request_id):
     return period_data(period)
 
 
+@durable_financial_command("FINANCIAL_PERIOD_PREPARE", "period", versioned=True)
 @transaction.atomic
-def prepare_period(ranch_id, period_id, actor, reason, request_id):
+def prepare_period(ranch_id, period_id, actor, values, request_id, request=None):
+    reason = values["motivo"]
     period = FinancialPeriod.objects.select_for_update().select_related('ranch').filter(
         pk=period_id, ranch_id=ranch_id,
     ).first()
@@ -307,8 +336,10 @@ def prepare_period(ranch_id, period_id, actor, reason, request_id):
     return summary
 
 
+@durable_financial_command("FINANCIAL_PERIOD_CLOSE", "period", versioned=True, permission=PermissionCode.FINANCE_CLOSE, sensitive=True)
 @transaction.atomic
-def close_period(ranch_id, period_id, actor, reason, request_id):
+def close_period(ranch_id, period_id, actor, values, request_id, request=None):
+    reason = values["motivo"]
     period = FinancialPeriod.objects.select_for_update().select_related('ranch').filter(
         pk=period_id, ranch_id=ranch_id,
     ).first()
@@ -324,7 +355,7 @@ def close_period(ranch_id, period_id, actor, reason, request_id):
     period.closed_by = actor
     period.closure_reason = reason
     period.save(update_fields=('status', 'version', 'closed_at', 'closed_by', 'closure_reason', 'updated_at'))
-    summary = period_data(period)
+    summary = period_data(period, frozen=False)
     closure = FinancialPeriodClosure.objects.create(
         period=period, version=period.version, summary=summary, reason=reason,
         closed_at=period.closed_at, closed_by=actor,
@@ -348,8 +379,10 @@ def close_period(ranch_id, period_id, actor, reason, request_id):
     return summary
 
 
+@durable_financial_command("FINANCIAL_PERIOD_REOPEN", "period", versioned=True, permission=PermissionCode.FINANCE_CLOSE, sensitive=True)
 @transaction.atomic
-def reopen_period(ranch_id, period_id, actor, reason, request_id):
+def reopen_period(ranch_id, period_id, actor, values, request_id, request=None):
+    reason = values["motivo"]
     period = FinancialPeriod.objects.select_for_update().select_related('ranch').filter(
         pk=period_id, ranch_id=ranch_id,
     ).first()
@@ -376,6 +409,7 @@ def reopen_period(ranch_id, period_id, actor, reason, request_id):
     return result
 
 
+@durable_financial_command("FINANCIAL_ADJUSTMENT_CREATE", versioned=True, correction=True)
 @transaction.atomic
 def create_adjustment(ranch_id, entry_id, actor, values, request_id):
     original = FinancialEntry.objects.select_for_update().select_related('ranch', 'period').filter(
@@ -413,3 +447,81 @@ def create_adjustment(ranch_id, entry_id, actor, values, request_id):
         version_despues=entry.version, motivo=values['motivo'], exigir_motivo=True, request_id=request_id,
     )
     return _entry_data(entry)
+
+
+def period_end(month):
+    from calendar import monthrange
+    from datetime import date
+    year, number = map(int, month.split("-"))
+    return date(year, number, monthrange(year, number)[1])
+
+
+def outstanding_at(entry, cutoff):
+    paid = entry.payments.filter(fecha_pago__lte=cutoff).aggregate(total=Sum("importe_mxn"))["total"]
+    return entry.importe_mxn - (paid or Decimal("0.00"))
+
+
+def apply_entry(actor, ranch, values, request_id=None):
+    """Aplica una unidad ya protegida por la operación durable de sincronización."""
+    entry_values = {key: value for key, value in values.items() if key != "operation_id"}
+    body, _ = create_entry.__wrapped__(ranch.pk, actor, entry_values, request_id)
+    return FinancialEntry.objects.get(pk=body["id"], ranch=ranch), body
+
+
+def _validate_references(ranch, values):
+    from apps.animals.models import EstanciaAnimal
+    from apps.animals.movement_models import TransferProposal
+    from apps.storage.models import EvidenceFile
+    from rest_framework.exceptions import NotFound
+    animal_id = values.get("animal_id")
+    if animal_id and not EstanciaAnimal.objects.filter(
+        ranch=ranch, animal_id=animal_id,
+    ).exclude(status="ANNULLED").exists():
+        raise NotFound()
+    from apps.animals.domain_models import AnimalFact
+    movement_id = values.get("movement_id")
+    if movement_id and not TransferProposal.objects.filter(
+        Q(origin=ranch) | Q(destination=ranch), pk=movement_id,
+    ).exists() and not AnimalFact.objects.filter(
+        Q(pk=movement_id) | Q(group_id=movement_id), stay__ranch=ranch,
+    ).exists():
+        raise NotFound()
+    lot_id = values.get("lote_id")
+    if lot_id and not AnimalFact.objects.filter(group_id=lot_id, stay__ranch=ranch).exists():
+        raise NotFound()
+    evidence_id = values.get("comprobante_id")
+    if evidence_id and not EvidenceFile.objects.filter(pk=evidence_id, ranch=ranch, status__in=['AVAILABLE', 'CONFIRMED']).exists():
+        raise NotFound()
+    allocation = values.get("reparto")
+    if allocation:
+        animal_ids = {member["animal_id"] for member in allocation["miembros"]}
+        found = set(EstanciaAnimal.objects.filter(
+            ranch=ranch, animal_id__in=animal_ids,
+        ).exclude(status="ANNULLED").values_list("animal_id", flat=True))
+        if found != animal_ids:
+            raise NotFound()
+
+
+def _validate_animal_days(ranch, values):
+    from calendar import monthrange
+    from datetime import timedelta
+    from apps.animals.models import EstanciaAnimal
+    from apps.animals.domain_models import AnimalFact
+    from apps.core.domain import ranch_today
+    members = values['reparto']['miembros']
+    if values['reparto']['criterio'] != 'ANIMAL_DAY':
+        return
+    day = values['fecha_hecho']
+    start = day.replace(day=1)
+    end = min(day.replace(day=monthrange(day.year, day.month)[1]), ranch_today(ranch))
+    for member in members:
+        eligible = set()
+        stays = EstanciaAnimal.objects.filter(ranch=ranch, animal_id=member['animal_id'], entry_date__lte=end).exclude(status='ANNULLED')
+        death = AnimalFact.objects.filter(stay__ranch=ranch, animal_id=member['animal_id'], kind='DEATH', annulled=False).order_by('effective_date').first()
+        for stay in stays:
+            first, last = max(start, stay.entry_date), min(end, stay.exit_date - timedelta(days=1) if stay.exit_date else end)
+            if death:
+                last = min(last, death.effective_date - timedelta(days=1))
+            eligible.update(first + timedelta(days=index) for index in range(max(0, (last-first).days+1)))
+        if member['animal_dias'] != len(eligible) or not eligible:
+            raise ValidationError({'reparto': 'Los animal-días deben coincidir con la estancia elegible observada del periodo.'})

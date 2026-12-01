@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
-from apps.accounts.serializers import StrictSerializer
+from apps.accounts.serializers import StrictSerializer, StrictBooleanField
 from apps.core.domain import StrictDate, StrictNumber, PositiveInteger
 from apps.ranches.serializers import OperationId
 
@@ -52,8 +52,14 @@ class CostAllocationInput(StrictSerializer):
         return data
 
 
+class CounterpartyInput(StrictSerializer):
+    nombre = serializers.CharField(min_length=2, max_length=120, trim_whitespace=True)
+    referencia = serializers.CharField(max_length=120, required=False, allow_null=True)
+    contacto = serializers.CharField(max_length=254, required=False, allow_null=True)
+
+
 class EntryCreate(StrictSerializer):
-    operation_id = OperationId(required=False, allow_null=True)
+    operation_id = OperationId()
     fecha_hecho = StrictDate()
     tipo = serializers.ChoiceField(choices=('INCOME', 'EXPENSE'))
     categoria_codigo = serializers.RegexField(r'^[A-Z][A-Z0-9_]{0,39}$')
@@ -61,12 +67,12 @@ class EntryCreate(StrictSerializer):
     importe_mxn = PositiveMoney()
     estado_pago = serializers.ChoiceField(choices=('PENDING', 'PAID'))
     fecha_pago = StrictDate(required=False, allow_null=True)
-    contraparte = serializers.CharField(required=False, allow_null=True, allow_blank=False, max_length=120)
+    contraparte = CounterpartyInput(required=False, allow_null=True)
     animal_id = serializers.UUIDField(required=False, allow_null=True)
     lote_id = serializers.UUIDField(required=False, allow_null=True)
     movement_id = serializers.UUIDField(required=False, allow_null=True)
     comprobante_id = serializers.UUIDField(required=False, allow_null=True)
-    is_proposal = serializers.BooleanField(required=False, default=False)
+    is_proposal = StrictBooleanField(required=False, default=False)
     reparto = CostAllocationInput(required=False)
 
     def validate(self, data):
@@ -94,19 +100,21 @@ class EntryCreate(StrictSerializer):
 
 
 class PaymentCreate(StrictSerializer):
-    operation_id = OperationId(required=False, allow_null=True)
+    operation_id = OperationId()
     fecha_pago = StrictDate()
     importe_mxn = PositiveMoney()
     comprobante_id = serializers.UUIDField(required=False, allow_null=True)
 
 
 class MotiveCommand(StrictSerializer):
+    operation_id = OperationId()
+    base_version = PositiveInteger(min_value=1)
     motivo = serializers.CharField(min_length=10, max_length=1000, trim_whitespace=True)
 
 
 class FinancialAdjustmentCreate(MotiveCommand):
     importe_mxn = StrictNumber(max_digits=16, decimal_places=4, min_value=Decimal('0.0001'), required=False)
-    productive_fact_annulled = serializers.BooleanField(required=False, default=False)
+    productive_fact_annulled = StrictBooleanField(required=False, default=False)
     productive_fact_id = serializers.UUIDField(required=False, allow_null=True)
 
     def validate(self, data):
@@ -116,6 +124,7 @@ class FinancialAdjustmentCreate(MotiveCommand):
 
 
 class PeriodCreate(StrictSerializer):
+    operation_id = OperationId()
     periodo = serializers.RegexField(r'^[0-9]{4}-(0[1-9]|1[0-2])$')
 
 
