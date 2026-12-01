@@ -43,6 +43,9 @@ class ObjetoAlmacenado:
 
 
 class AlmacenEvidencias:
+    def borrar(self, key, version_id):
+        raise AlmacenNoDisponible('El almacén no permite mantenimiento.')
+
     def consultar(self, key):
         raise NotImplementedError
 
@@ -74,6 +77,14 @@ def _b64_a_hex(valor):
 
 
 class AlmacenS3(AlmacenEvidencias):
+    def borrar(self, key, version_id):
+        if not version_id:
+            raise AlmacenNoDisponible('Falta versión para eliminar el objeto huérfano.')
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=key, VersionId=version_id)
+        except Exception as exc:
+            raise AlmacenNoDisponible('No se pudo eliminar el objeto huérfano.') from exc
+
     """Bucket S3 privado con versionado. Requiere ``EVIDENCE_S3_BUCKET``.
 
     - El objeto se escribe con ``If-None-Match: *``: S3 rechaza la escritura si la clave ya
@@ -161,6 +172,8 @@ class AlmacenS3(AlmacenEvidencias):
                     'Bucket': self.bucket, 'Key': key, 'VersionId': version_id,
                     'ResponseContentType': content_type,
                     'ResponseCacheControl': 'private',
+                    **({'ResponseContentDisposition': 'attachment; filename="evidencia.pdf"'}
+                       if content_type == 'application/pdf' else {}),
                 },
                 ExpiresIn=ttl, HttpMethod='GET',
             )

@@ -14,6 +14,14 @@ RUTA = 'apps.storage.almacen_memoria.AlmacenMemoria'
 
 
 class AlmacenMemoria(AlmacenEvidencias):
+    def borrar(self, key, version_id):
+        with type(self).candado:
+            stored = type(self).objetos.get(key)
+            if stored is not None:
+                if self._objeto(stored).version_id != version_id:
+                    raise AlmacenNoDisponible('La versión cambió.')
+                del type(self).objetos[key]
+
     objetos = {}
     #: Escrituras siguientes que fallarán como si S3 no respondiera.
     fallos_al_guardar = 0

@@ -15,6 +15,7 @@ from apps.ranches.serializers import OperationId
 from . import services
 from .backends import AlmacenNoDisponible
 from .images import MAX_IMAGE_BYTES
+from .documents import MAX_PDF_BYTES
 
 #: Margen para los límites y encabezados del multipart sobre los bytes del archivo. Una
 #: petición mayor se rechaza por su ``Content-Length``, sin leer el cuerpo.
@@ -55,7 +56,7 @@ class FileCollectionView(DomainAPIView):
             declarado = int(request.META.get('CONTENT_LENGTH') or 0)
         except ValueError:
             declarado = 0
-        if declarado > MAX_IMAGE_BYTES + MULTIPART_OVERHEAD_BYTES:
+        if declarado > MAX_PDF_BYTES + MULTIPART_OVERHEAD_BYTES:
             raise CargaDemasiadoGrande()
         repetidos = sorted(name for name in request.data if len(request.data.getlist(name)) != 1)
         if repetidos:
@@ -63,16 +64,36 @@ class FileCollectionView(DomainAPIView):
         values = dict(self.input(FileUploadInput))
         archivo = values.pop('file')
         # Límite exacto sobre los bytes recibidos del archivo, no sobre el tamaño declarado.
-        if archivo.size > MAX_IMAGE_BYTES:
+        if archivo.size > MAX_PDF_BYTES:
             raise CargaDemasiadoGrande()
         contenido = archivo.read()
-        if len(contenido) > MAX_IMAGE_BYTES:
+        limit = MAX_PDF_BYTES if contenido.startswith(b'%PDF-') else MAX_IMAGE_BYTES
+        if len(contenido) > limit:
             raise CargaDemasiadoGrande()
         try:
             data = services.cargar_evidencia(request.user, values, contenido, request_id_for(request))
         except AlmacenNoDisponible:
             raise ServiceUnavailable(wait=STORAGE_RETRY_SECONDS) from None
-        return Response(data, status=201)
+        except APIException as exc:
+            from apps.synchronization.models import Operacion
+            operation = Operacion.objects.filter(author=request.user, operation_id=values['operation_id'],
+                                                 kind=services.OPERATION_KIND, status='REJECTED').first()
+            if operation is None:
+                raise
+            from apps.core.exceptions import api_exception_handler
+            response = api_exception_handler(exc, {'request': request})
+            response.data['meta']['receipt'] = upload_receipt(operation)
+            return response
+        from apps.synchronization.models import Operacion
+        operation = Operacion.objects.get(author=request.user, operation_id=values['operation_id'])
+        return Response({'success': True, 'data': data, 'meta': {'receipt': upload_receipt(operation)}}, status=201)
+
+
+def upload_receipt(operation):
+    return {'operation_id': str(operation.operation_id), 'status': operation.status,
+            'received_at': operation.received_at.isoformat(),
+            'resource_id': str(operation.resource_id) if operation.resource_id else None,
+            'resource_version': operation.resource_version}
 
 
 class FileDetailView(DomainAPIView):

@@ -9,6 +9,7 @@ gunicorn==27.0.1
 jmespath==1.1.0
 phonenumbers==9.0.43
 pillow==12.3.0
+pypdf==7.2.0
 PyJWT==2.10.1
 psycopg==3.3.9
 psycopg-binary==3.3.9

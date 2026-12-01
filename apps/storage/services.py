@@ -44,6 +44,7 @@ from .images import (
     procesar_imagen, sha256_hex,
 )
 from .models import EvidenceFile, EvidenceLink
+from .documents import procesar_documento
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +234,7 @@ def _registrar_carga(actor, values, proposito, huella, recibida, tamano, rechazo
             if archivo.status == 'AVAILABLE':
                 return 'CONFIRMAR', None
             if rechazo is None:
+                archivo.save(update_fields=['updated_at'])
                 return 'CONTINUAR', archivo.object_key
             archivo.status, archivo.rejection_reason, archivo.updated_by = 'REJECTED', rechazo, actor
             archivo.save(update_fields=['status', 'rejection_reason', 'updated_by', 'updated_at'])
@@ -401,7 +403,7 @@ def cargar_evidencia(actor, values, contenido, request_id):
         rechazo = HASH_MISMATCH
     else:
         try:
-            imagen = procesar_imagen(contenido)
+            imagen = procesar_documento(contenido)
         except ImagenRechazada as exc:
             rechazo = exc.motivo
     content_type = imagen.content_type if imagen is not None else ''
