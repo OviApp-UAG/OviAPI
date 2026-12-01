@@ -4,7 +4,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from apps.accounts.serializers import StrictSerializer
-from apps.core.domain import StrictDate, StrictNumber
+from apps.core.domain import StrictDate, StrictNumber, PositiveInteger
 from apps.ranches.serializers import OperationId
 
 
@@ -22,6 +22,36 @@ class PositiveMoney(StrictNumber):
                          max_value=Decimal('9999999999.99'), **kwargs)
 
 
+class AllocationMemberInput(StrictSerializer):
+    animal_id = serializers.UUIDField()
+    importe_mxn = StrictNumber(max_digits=14, decimal_places=2, min_value=Decimal('0'), required=False)
+    animal_dias = PositiveInteger(min_value=0, required=False)
+
+
+class CostAllocationInput(StrictSerializer):
+    criterio = serializers.ChoiceField(choices=('DIRECT', 'ANIMAL_DAY'))
+    criterio_version = PositiveInteger(min_value=1, required=False, default=1)
+    miembros = serializers.ListField(child=AllocationMemberInput(), min_length=1, max_length=5000)
+
+    def validate(self, data):
+        animal_ids = [member['animal_id'] for member in data['miembros']]
+        if any(animal_id.version != 4 for animal_id in animal_ids):
+            raise serializers.ValidationError({'miembros': 'Cada animal_id debe ser UUID v4.'})
+        if len(animal_ids) != len(set(animal_ids)):
+            raise serializers.ValidationError({'miembros': 'No repitas animal_id.'})
+        if data['criterio'] == 'DIRECT':
+            for index, member in enumerate(data['miembros']):
+                if 'importe_mxn' not in member or member.get('animal_dias') is not None:
+                    raise serializers.ValidationError({'miembros': f'Miembro {index} requiere importe_mxn y no admite animal_dias.'})
+        else:
+            for index, member in enumerate(data['miembros']):
+                if 'animal_dias' not in member or member.get('importe_mxn') is not None:
+                    raise serializers.ValidationError({'miembros': f'Miembro {index} requiere animal_dias y no admite importe_mxn.'})
+            if sum(member['animal_dias'] for member in data['miembros']) <= 0:
+                raise serializers.ValidationError({'miembros': 'La suma de animal_dias debe ser mayor que cero.'})
+        return data
+
+
 class EntryCreate(StrictSerializer):
     operation_id = OperationId(required=False, allow_null=True)
     fecha_hecho = StrictDate()
@@ -37,6 +67,7 @@ class EntryCreate(StrictSerializer):
     movement_id = serializers.UUIDField(required=False, allow_null=True)
     comprobante_id = serializers.UUIDField(required=False, allow_null=True)
     is_proposal = serializers.BooleanField(required=False, default=False)
+    reparto = CostAllocationInput(required=False)
 
     def validate(self, data):
         if data['categoria_codigo'] not in FINANCIAL_CATEGORIES[data['tipo']]:
@@ -51,6 +82,14 @@ class EntryCreate(StrictSerializer):
             data['tipo'] != 'INCOME' or data['categoria_codigo'] != 'ANIMAL_SALE' or not data.get('movement_id')
         ):
             raise serializers.ValidationError({'movement_id': 'La propuesta de venta requiere movimiento e ingreso por venta de animal.'})
+        allocation = data.get('reparto')
+        if allocation:
+            if data['tipo'] != 'EXPENSE':
+                raise serializers.ValidationError({'reparto': 'El reparto solo aplica a egresos.'})
+            if allocation['criterio'] == 'DIRECT':
+                total = sum((member['importe_mxn'] for member in allocation['miembros']), Decimal('0.00'))
+                if total != data['importe_mxn']:
+                    raise serializers.ValidationError({'reparto': 'La suma de miembros debe coincidir exactamente con importe_mxn.'})
         return data
 
 

@@ -1,7 +1,8 @@
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
-from django.db.models import Q
+from django.db.models import Q, Sum
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 
@@ -10,7 +11,9 @@ from apps.core.domain import require_access
 from apps.core.pagination import StrictPageNumberPagination
 from apps.core.responses import request_id_for
 from apps.ranches.views import RanchAPIView
-from .models import FinancialEntry, FinancialPeriod
+from apps.animals.models import EstanciaAnimal
+from apps.nutrition.models import FormulaVersion
+from .models import FinancialEntry, FinancialPayment, FinancialPeriod
 from .serializers import EntryCreate, PaymentCreate, validate_month
 from .services import create_entry, create_payment, period_data
 
@@ -73,6 +76,128 @@ class FinancialEntryListView(FinanceView):
         serializer.is_valid(raise_exception=True)
         data, created = create_entry(ranch_id, request.user, serializer.validated_data, request_id_for(request))
         return Response(data, status=201 if created else 200)
+
+
+class FinancialEntryDetailView(FinanceView):
+    def get(self, request, ranch_id, entry_id):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+        entry = FinancialEntry.objects.filter(ranch_id=ranch_id, pk=entry_id).select_related('period', 'actor').first()
+        if entry is None:
+            raise NotFound()
+        return Response(_entry_data(entry))
+
+
+def _required_dates(params):
+    result = {}
+    for key in ('fecha_desde', 'fecha_hasta'):
+        value = params.get(key)
+        if value is None:
+            raise ValidationError({key: 'Este parámetro es obligatorio.'})
+        _date_filter(value)
+        result[key] = date.fromisoformat(value)
+    if result['fecha_desde'] > result['fecha_hasta']:
+        raise ValidationError({'fecha_desde': 'No puede ser posterior a fecha_hasta.'})
+    return result
+
+
+class CashReportView(FinanceView):
+    def get(self, request, ranch_id):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+        dates = _required_dates(request.query_params)
+        payments = FinancialPayment.objects.filter(
+            entry__ranch_id=ranch_id, fecha_pago__gte=dates['fecha_desde'], fecha_pago__lte=dates['fecha_hasta'],
+        )
+        income = payments.filter(entry__tipo=FinancialEntry.INCOME).aggregate(total=Sum('importe_mxn'))['total'] or Decimal('0.00')
+        expense_payments = payments.filter(entry__tipo=FinancialEntry.EXPENSE)
+        investment = expense_payments.filter(entry__categoria_codigo='INVESTMENT_EQUIPMENT').aggregate(
+            total=Sum('importe_mxn'))['total'] or Decimal('0.00')
+        operating = expense_payments.exclude(entry__categoria_codigo='INVESTMENT_EQUIPMENT').aggregate(
+            total=Sum('importe_mxn'))['total'] or Decimal('0.00')
+        total_payments = operating + investment
+        pending = FinancialEntry.objects.filter(
+            ranch_id=ranch_id, estado_pago=FinancialEntry.PENDING,
+            fecha_hecho__gte=dates['fecha_desde'], fecha_hecho__lte=dates['fecha_hasta'],
+        ).select_related('period')
+        receivable = sum((entry.outstanding_amount_mxn for entry in pending
+                          if entry.tipo == FinancialEntry.INCOME), Decimal('0.00'))
+        payable = sum((entry.outstanding_amount_mxn for entry in pending
+                       if entry.tipo == FinancialEntry.EXPENSE), Decimal('0.00'))
+        return Response({
+            'fecha_desde': dates['fecha_desde'].isoformat(), 'fecha_hasta': dates['fecha_hasta'].isoformat(),
+            'moneda': 'MXN', 'cobros_confirmados_mxn': str(income),
+            'pagos_operativos_confirmados_mxn': str(operating),
+            'pagos_inversion_confirmados_mxn': str(investment),
+            'pagos_confirmados_total_mxn': str(total_payments),
+            'saldo_caja_mxn': str(income - total_payments),
+            'compromisos_por_cobrar_mxn': str(receivable), 'compromisos_por_pagar_mxn': str(payable),
+            'result_type': 'CASH_FLOW_ONLY', 'is_net_profit': False,
+        })
+
+
+class FeedBudgetReportView(FinanceView):
+    def get(self, request, ranch_id):
+        self.check_access(request, ranch_id, PermissionCode.FINANCE_VIEW)
+        require_access(request.user, ranch_id, PermissionCode.NUTRITION_READ, section='NUTRITION')
+        dates = _required_dates(request.query_params)
+        formula_id = request.query_params.get('formula_id')
+        version = request.query_params.get('formula_version')
+        animal_ids_raw = request.query_params.get('animal_ids')
+        if not formula_id or not version or animal_ids_raw is None:
+            raise ValidationError({key: 'Este parámetro es obligatorio.' for key, value in (
+                ('formula_id', formula_id), ('formula_version', version), ('animal_ids', animal_ids_raw),
+            ) if value is None or value == ''})
+        try:
+            formula_uuid = UUID(formula_id)
+            if str(formula_uuid) != formula_id.lower() or formula_uuid.version != 4:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            raise ValidationError({'formula_id': 'Se requiere un UUID v4.'})
+        if not version.isascii() or not version.isdecimal() or int(version) < 1:
+            raise ValidationError({'formula_version': 'Se requiere un entero positivo.'})
+        raw_ids = animal_ids_raw.split(',')
+        try:
+            animal_ids = [UUID(value) for value in raw_ids]
+            if any(str(parsed) != raw.lower() or parsed.version != 4 for parsed, raw in zip(animal_ids, raw_ids)):
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            raise ValidationError({'animal_ids': 'Usa UUID v4 separados por coma.'})
+        if not animal_ids or len(set(animal_ids)) != len(animal_ids):
+            raise ValidationError({'animal_ids': 'La lista debe ser no vacía y sin duplicados.'})
+        if len(EstanciaAnimal.objects.filter(ranch_id=ranch_id, animal_id__in=animal_ids).values('animal_id').distinct()) != len(animal_ids):
+            raise NotFound()
+        formula = FormulaVersion.objects.filter(ranch_id=ranch_id, identity=formula_uuid,
+                                                revision=int(version)).prefetch_related('components__ingredient').first()
+        if formula is None:
+            raise NotFound()
+
+        days = (dates['fecha_hasta'] - dates['fecha_desde']).days + 1
+        missing = []
+        daily_kg = formula.daily_kg
+        if daily_kg is None:
+            missing.append('FORMULA_DAILY_QUANTITY_NOT_AVAILABLE')
+        unit_cost = Decimal('0')
+        for component in formula.components.all():
+            price = component.ingredient.price
+            if price is None:
+                missing.append(f'INGREDIENT_PRICE_NOT_AVAILABLE:{component.ingredient.identity}:{component.ingredient.revision}')
+            else:
+                unit_cost += component.fraction * price
+        estimate = None
+        if not missing:
+            estimate = (daily_kg * Decimal(days) * Decimal(len(animal_ids)) * unit_cost).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return Response({
+            'presupuesto_estimado_mxn': str(estimate) if estimate is not None else None,
+            'moneda': 'MXN', 'dias_periodo': days, 'cantidad_animales': len(animal_ids),
+            'supuestos': {
+                'formula_id': str(formula.identity), 'formula_version': formula.revision,
+                'base': formula.base, 'cantidad_diaria_kg_por_animal': str(daily_kg) if daily_kg is not None else None,
+                'costo_estimado_mxn_kg': str(unit_cost) if not any(item.startswith('INGREDIENT_PRICE_NOT_AVAILABLE') for item in missing) else None,
+                'periodo_inclusivo': True,
+            },
+            'faltantes': missing,
+            'is_planned_budget': True, 'is_observed_consumption': False, 'creates_financial_entry': False,
+        })
 
 
 class FinancialPaymentView(FinanceView):

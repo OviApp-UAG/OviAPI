@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.db import transaction
 from django.db.models import Sum
@@ -8,7 +8,7 @@ from rest_framework.exceptions import ValidationError
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 from apps.core.exceptions import IdempotencyConflict, StateConflict
 from apps.ranches.models import Ranch
-from .models import FinancialEntry, FinancialPayment, FinancialPeriod
+from .models import FinancialCostAllocation, FinancialEntry, FinancialPayment, FinancialPeriod
 
 
 def period_for(ranch, day):
@@ -22,9 +22,49 @@ def period_for(ranch, day):
 
 def _entry_payload(values):
     keys = ('fecha_hecho', 'tipo', 'categoria_codigo', 'descripcion', 'importe_mxn', 'estado_pago',
-            'fecha_pago', 'contraparte', 'animal_id', 'lote_id', 'movement_id', 'comprobante_id', 'is_proposal')
+            'fecha_pago', 'contraparte', 'animal_id', 'lote_id', 'movement_id', 'comprobante_id', 'is_proposal', 'reparto')
     normalized = {key: values.get(key, False if key == 'is_proposal' else None) for key in keys}
-    return {key: str(value) if value is not None else None for key, value in normalized.items()}
+    def normalize(value):
+        if isinstance(value, dict):
+            return {key: normalize(sorted(item, key=lambda member: str(member['animal_id']))
+                                   if key == 'miembros' else item)
+                    for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [normalize(item) for item in value]
+        return str(value) if value is not None else None
+    return normalize(normalized)
+
+
+def _allocation_data(entry):
+    rows = list(entry.cost_allocations.all())
+    if not rows:
+        return None
+    first = rows[0]
+    return {
+        'criterio': first.criterio,
+        'criterio_version': first.criterio_version,
+        'miembros': [
+            {'animal_id': str(row.animal_id), 'animal_dias': row.animal_dias,
+             'importe_mxn': str(row.importe_mxn)}
+            for row in rows
+        ],
+    }
+
+
+def _allocation_request_data(entry):
+    rows = list(entry.cost_allocations.all())
+    if not rows:
+        return None
+    first = rows[0]
+    members = []
+    for row in rows:
+        member = {'animal_id': row.animal_id}
+        if row.criterio == FinancialCostAllocation.DIRECT:
+            member['importe_mxn'] = row.importe_mxn
+        else:
+            member['animal_dias'] = row.animal_dias
+        members.append(member)
+    return {'criterio': first.criterio, 'criterio_version': first.criterio_version, 'miembros': members}
 
 
 def _entry_data(entry):
@@ -39,7 +79,11 @@ def _entry_data(entry):
         'lote_id': str(entry.lote_id) if entry.lote_id else None,
         'movement_id': str(entry.movement_id) if entry.movement_id else None,
         'comprobante_id': str(entry.comprobante_id) if entry.comprobante_id else None,
-        'is_proposal': entry.is_proposal, 'paid_amount_mxn': str(entry.paid_amount_mxn),
+        'is_proposal': entry.is_proposal,
+        'clasificacion_egreso': ('INVESTMENT' if entry.tipo == FinancialEntry.EXPENSE and
+                                 entry.categoria_codigo == 'INVESTMENT_EQUIPMENT' else
+                                 'OPERATING_EXPENSE' if entry.tipo == FinancialEntry.EXPENSE else None),
+        'reparto': _allocation_data(entry), 'paid_amount_mxn': str(entry.paid_amount_mxn),
         'outstanding_amount_mxn': str(entry.outstanding_amount_mxn), 'version': entry.version,
         'actor_id': str(entry.actor.public_id), 'created_at': entry.created_at.isoformat(),
         'updated_at': entry.updated_at.isoformat(),
@@ -71,6 +115,7 @@ def create_entry(ranch_id, actor, values, request_id):
                 'fecha_pago': old.fecha_pago, 'contraparte': old.contraparte, 'animal_id': old.animal_id,
                 'lote_id': old.lote_id, 'movement_id': old.movement_id, 'comprobante_id': old.comprobante_id,
                 'is_proposal': old.is_proposal,
+                'reparto': _allocation_request_data(old),
             }
             if _entry_payload(payload) != _entry_payload(old_payload):
                 raise IdempotencyConflict()
@@ -84,10 +129,34 @@ def create_entry(ranch_id, actor, values, request_id):
     payment_period = None
     if values['estado_pago'] == FinancialEntry.PAID:
         payment_period = period_for(ranch, values['fecha_pago'])
+    allocation = values.get('reparto')
+    entry_values = {key: value for key, value in values.items() if key not in ('operation_id', 'reparto')}
     entry = FinancialEntry.objects.create(
         ranch=ranch, period=origin_period, actor=actor, created_by=actor, updated_by=actor,
-        operation_id=op_id, **{key: value for key, value in values.items() if key != 'operation_id'},
+        operation_id=op_id, **entry_values,
     )
+    if allocation:
+        members = allocation['miembros']
+        if allocation['criterio'] == 'DIRECT':
+            assigned = [member['importe_mxn'] for member in members]
+        else:
+            days_total = sum(member['animal_dias'] for member in members)
+            assigned = [(entry.importe_mxn * Decimal(member['animal_dias']) / days_total).quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP) for member in members]
+            residual_cents = int((entry.importe_mxn - sum(assigned)) * 100)
+            order = sorted(range(len(members)), key=lambda index: str(members[index]['animal_id']))
+            if residual_cents < 0:
+                order = [index for index in order if assigned[index] >= Decimal('0.01')]
+            direction = 1 if residual_cents > 0 else -1
+            for offset in range(abs(residual_cents)):
+                assigned[order[offset % len(order)]] += Decimal(direction) / 100
+        FinancialCostAllocation.objects.bulk_create([
+            FinancialCostAllocation(entry=entry, criterio=allocation['criterio'],
+                                    criterio_version=allocation['criterio_version'],
+                                    animal_id=member['animal_id'], animal_dias=member.get('animal_dias'),
+                                    importe_mxn=amount)
+            for member, amount in zip(members, assigned)
+        ])
     if payment_period:
         FinancialPayment.objects.create(
             entry=entry, period=payment_period, fecha_pago=values['fecha_pago'],
