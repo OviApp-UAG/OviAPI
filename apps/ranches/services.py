@@ -188,10 +188,12 @@ def invitation_data(invitation, at, viewer):
     }, invitation, viewer)
 
 
-def audit_snapshot(resource, action, actor, ranch, operation, request_id, after, *, before=None, motivo=''):
+def audit_snapshot(resource, action, actor, ranch, operation, request_id, after, *, before=None, motivo='',
+                   responsable=None, fecha_efectiva=None, hora_efectiva=None):
     context = ContextoAuditoria(
         ambito=ambito_rancho(ranch), actor=actor, accion=action, motivo=motivo,
         operacion=operation, request_id=request_id,
+        responsable=responsable, fecha_efectiva=fecha_efectiva, hora_efectiva=hora_efectiva,
     )
     context.registrar(
         resource, antes=before, despues=after,
