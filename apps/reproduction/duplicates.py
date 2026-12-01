@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import F, OuterRef, Q, Subquery
 from django.utils import timezone
 from rest_framework.exceptions import ErrorDetail, NotAuthenticated, NotFound, PermissionDenied, ValidationError
 from rest_framework.settings import api_settings
@@ -172,13 +172,24 @@ def _instant_of(day, value):
         return None
 
 
-def capture_data(review, receipt=None):
+def display_folio(animal_field, ranch_field='ranch_id', *, at_opening=True):
+    """Último folio registrado del animal en el rancho, opcionalmente al abrir el trámite."""
+    folios = FolioEstancia.objects.filter(
+        ranch_id=OuterRef(ranch_field), estancia__animal_id=OuterRef(animal_field),
+    ).exclude(status='ANNULLED')
+    if at_opening:
+        folios = folios.filter(valid_from__lte=OuterRef('created_at'))
+    return Subquery(folios.order_by('-valid_from', '-pk').values('folio')[:1])
+
+
+def capture_data(review, receipt=None, *, display_names=False):
     payload = review.payload if isinstance(review.payload, dict) else {}
     return {
         **({'receipt': receipt} if receipt is not None else {}),
         'status': review.status, 'motivo_revision': review.reason,
         'revision_institucional': review.institutional_review,
         'actor_id': review.created_by.public_id if review.created_by_id else None,
+        **({'actor_name': review.created_by.nombre if review.created_by_id else None} if display_names else {}),
         'fecha_efectiva': payload.get('fecha_efectiva'),
         'instante_efectivo': _instant_of(payload.get('fecha_efectiva'), payload.get('hora_efectiva')),
         'gestacion_id': payload.get('gestacion_id'), 'responsable_id': payload.get('responsable_id'),
@@ -192,7 +203,8 @@ def capture_data(review, receipt=None):
 class _Page:
     """Lo que una página de revisiones necesita de otras tablas, en un número fijo de consultas."""
 
-    def __init__(self, reviews):
+    def __init__(self, reviews, *, display_names=False):
+        self.display_names = display_names
         # Primer envío de cada revisión: un parto guardado o una captura todavía en revisión.
         births = Parto.objects.select_related('created_by', 'responsible').in_bulk(
             {review.first_birth_id for review in reviews if review.first_birth_id})
@@ -240,7 +252,7 @@ class _Page:
         if review.first_birth_id:
             return self._birth(self.births[review.first_birth_id])
         first = self.reviews[review.first_review_id]
-        return {'tipo': 'REVIEW', **base_data(first), **capture_data(first)}
+        return {'tipo': 'REVIEW', **base_data(first), **capture_data(first, display_names=self.display_names)}
 
     def receipt(self, review):
         """Acuse vigente de la captura (ADR-005; DOC-002 §1.6.2, «Acuse»). El recurso es el
@@ -281,6 +293,10 @@ class _Page:
         return {
             'tipo': 'BIRTH', **base_data(birth), 'status': birth.status,
             'actor_id': birth.created_by.public_id if birth.created_by_id else None,
+            **({
+                'actor_name': birth.created_by.nombre if birth.created_by_id else None,
+                'responsible_name': birth.responsible.nombre,
+            } if self.display_names else {}),
             'fecha_efectiva': birth.effective_date, 'instante_efectivo': instant(birth.effective_time),
             'gestacion_id': birth.pregnancy_id, 'responsable_id': birth.responsible.public_id,
             'evidence_ids': sorted(self.evidence[birth.pk]),
@@ -288,18 +304,19 @@ class _Page:
         }
 
 
-def reviews_data(reviews):
+def reviews_data(reviews, *, display_names=False):
     """Cada posible duplicado con lo que RF-19 pide ver: propuesta, original, evidencia y tiempos."""
     reviews = list(reviews)
-    page = _Page(reviews)
+    page = _Page(reviews, display_names=display_names)
     return [json_data({
         **base_data(review), 'ranch_id': review.ranch_id, 'madre_id': review.mother_id,
         'status': PUBLIC_STATUS[review.decision], 'coincidencia': review.match_basis,
-        'captura': capture_data(review, page.receipt(review)),
+        'captura': capture_data(review, page.receipt(review), display_names=display_names),
         'primer_envio': page.first(review),
         'resolucion': None if not review.decision else {
             'decision': review.decision, 'motivo': review.resolution_reason,
             'resolved_by': review.resolved_by.public_id, 'resolved_at': instant(review.resolved_at),
+            **({'resolved_by_name': review.resolved_by.nombre} if display_names else {}),
             'first_resource_version': review.first_version_reviewed,
         },
     }) for review in reviews]

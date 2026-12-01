@@ -67,13 +67,41 @@ class AssociationMembersTests(TestCase):
         row = members[str(self.member_link.pk)]
         self.assertEqual(set(row), {
             'id', 'version', 'created_at', 'updated_at', 'user_id', 'profile', 'permissions',
-            'status', 'valid_from', 'valid_until', 'ranch_ids',
+            'status', 'valid_from', 'valid_until', 'ranch_ids', 'ranch_names', 'nombre',
         })
         self.assertEqual(row['user_id'], str(self.member.public_id))
+        self.assertEqual(row['nombre'], self.member.nombre)
+        self.assertEqual(row['ranch_names'], {})
         self.assertEqual(row['profile'], 'EVALUATOR')
         self.assertEqual(row['permissions'], ['animal.read'])
         self.assertNotContains(response, self.member.phone)
         self.assertNotContains(response, self.member.email)
+
+    def test_assignments_show_ranch_names_only_within_the_visible_affiliation(self):
+        now = timezone.now()
+        affiliations = []
+        for association, name in ((self.association, 'Rancho afiliado'), (self.other, 'Rancho de otra asociación')):
+            ranch = Ranch.objects.create(
+                name=name, country='MX', state='Jalisco', municipality='QA',
+                locality='QA', descriptive_location='QA', official_owner=self.admin,
+            )
+            affiliations.append(Afiliacion.objects.create(
+                ranch=ranch, association=association, status='ACTIVE', terms_version='1',
+                requested_by=self.admin, requested_at=now, active_from=now,
+            ))
+        visible, other = affiliations
+        self.member_link.delegated_ranches.add(visible.ranch, other.ranch)
+
+        response = self.client.get(self.url, {'profile': 'EVALUATOR'})
+        self.assertEqual(response.status_code, 200, response.content)
+        row, = response.json()['data']
+        self.assertEqual(row['ranch_names'], {str(visible.ranch_id): visible.ranch.name})
+
+        Afiliacion.objects.filter(pk=visible.pk).update(status='ENDED', ended_at=now)
+        response = self.client.get(self.url, {'profile': 'EVALUATOR'})
+        self.assertEqual(response.status_code, 200, response.content)
+        row, = response.json()['data']
+        self.assertEqual(row['ranch_names'], {})
 
     def test_missing_and_invalid_credentials_are_rejected(self):
         anonymous = APIClient()
@@ -170,6 +198,7 @@ class AssociationMembersTests(TestCase):
                 row, = response.json()['data']
                 self.assertEqual(row['status'], status)
                 self.assertEqual(row['permissions'], expected)
+                self.assertEqual(row['nombre'], self.member.nombre if expected else None)
                 self.assertEqual(row['valid_from'], valid_from.isoformat().replace('+00:00', 'Z'))
                 self.assertEqual(row['valid_until'], valid_until.isoformat().replace('+00:00', 'Z') if valid_until else None)
                 self.member_link.refresh_from_db()
@@ -244,7 +273,17 @@ class AssociationMembersTests(TestCase):
         invitation = RanchOwnerInvitation.objects.get(pk=response.json()['data']['id'])
         self.assertFalse(ranch_links.exists())
 
+        sent = self.client.get(f'/api/v1/ranches/{ranch.pk}/invitations/')
+        self.assertEqual(sent.status_code, 200, sent.content)
+        row, = sent.json()['data']
+        self.assertTrue(row['phone_hint'].endswith(self.member.phone[-2:]))
+        self.assertNotEqual(row['phone_hint'], self.member.phone)
+
         authenticate_client(self.client, self.member)
+        inbox = self.client.get('/api/v1/invitations/')
+        self.assertEqual(inbox.status_code, 200, inbox.content)
+        row, = inbox.json()['data']
+        self.assertEqual(row['ranch_name'], ranch.name)
         url = f'/api/v1/invitations/{invitation.pk}/accept/'
         response = self.client.post(url, {
             'operation_id': str(uuid4()), 'base_version': invitation.version,

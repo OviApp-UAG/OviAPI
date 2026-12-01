@@ -1012,6 +1012,7 @@ class ResolucionTests(BaseAfiliacion):
         self.assertEqual(respuesta.status_code, 200)
         cuerpo = respuesta.json()
         self.assertEqual([s['id'] for s in cuerpo['data']], [en_b['id'], en_a['id']])
+        self.assertEqual([s['ranch_name'] for s in cuerpo['data']], [self.rancho_b.name, self.rancho_a.name])
         self.assertEqual(cuerpo['meta']['pagination']['total_items'], 2)
         self.assertEqual([s['id'] for s in self.get(self.admin_s1, self.url_solicitudes(self.s1),
                                                      status='PENDING').json()['data']], [en_a['id']])

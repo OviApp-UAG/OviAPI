@@ -124,6 +124,9 @@ class InstitutionalAdmissionTests(BaseDuplicados, TestCase):
         self.assertEqual(inbox.status_code, 200, inbox.content)
         self.assertEqual([(item['id'], item['association_id']) for item in inbox.json()['data']],
             [(row['id'], str(self.asociacion.pk))])
+        (presented,) = inbox.json()['data']
+        self.assertEqual(presented['madre_folio'], 'QA-MADRE-001')
+        self.assertEqual(presented['captura']['actor_name'], self.duena.nombre)
         self.assertEqual(self.admin_client.get(f'{foreign}/birth-reviews/').json()['data'], [])
         suffix = f'/ranches/{self.rancho.pk}/birth-reviews/{row["id"]}/resolve/'
         payload = {'base_version': row['version'], 'decision': 'REJECT', 'operation_id': str(uuid4()),

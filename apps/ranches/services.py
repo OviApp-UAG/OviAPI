@@ -6,8 +6,9 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotAuthenticated, NotFound, PermissionDenied, ValidationError
 
-from apps.accounts.access_policy import PROFILE_CATALOG, PermissionCode, evaluate_access
+from apps.accounts.access_policy import PROFILE_CATALOG, PermissionCode, evaluate_access, vinculo_is_active
 from apps.accounts.credentials import DatabaseAccreditationReader
+from apps.accounts.delivery import mask_destination
 from apps.associations.models import Afiliacion
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
 from apps.accounts.serializers import instant
@@ -199,6 +200,22 @@ def invitation_data(invitation, at, viewer):
         'profile': PROFILE_PUBLIC.get(invitation.profile, invitation.profile), 'permissions': invitation.permissions,
         'status': invitation_status(invitation, at), 'expires_at': instant(invitation.expires_at),
     }, invitation, viewer)
+
+
+def member_display_name(link, at):
+    user = link.user
+    if vinculo_is_active(link, at) and user.is_active and user.status == 'ACTIVE':
+        return user.nombre
+    return None
+
+
+def invitation_list_data(invitation, at, viewer, *, inbox=False):
+    data = invitation_data(invitation, at, viewer)
+    if inbox:
+        data['ranch_name'] = invitation.ranch.name
+    elif 'telefono' in data:
+        data['phone_hint'] = mask_destination('PHONE', invitation.phone)
+    return data
 
 
 def audit_snapshot(resource, action, actor, ranch, operation, request_id, after, *, before=None, motivo=''):

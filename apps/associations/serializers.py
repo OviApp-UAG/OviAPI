@@ -155,7 +155,7 @@ def datos_afiliacion(afiliacion, ahora):
     }
 
 
-def datos_solicitud(solicitud, ahora):
+def datos_solicitud(solicitud, ahora, *, nombre_rancho=False):
     """Tipo Solicitud de DOC-002 §1.6.2.F, más ``ranch_id`` y ``association_id`` de contexto."""
     afiliacion = solicitud.afiliacion
     surtio_efecto = solicitud.kind == 'WITHDRAWAL' and solicitud.status == 'PENDING' and A.vencida(afiliacion, ahora)
@@ -163,6 +163,7 @@ def datos_solicitud(solicitud, ahora):
         **_base(solicitud),
         'kind': solicitud.kind,
         'ranch_id': str(solicitud.ranch_id),
+        **({'ranch_name': solicitud.ranch.name} if nombre_rancho else {}),
         'association_id': str(solicitud.association_id),
         'resource_id': str(solicitud.afiliacion_id),
         'resource_version': solicitud.resource_version,

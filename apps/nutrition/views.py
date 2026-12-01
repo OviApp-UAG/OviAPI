@@ -59,7 +59,7 @@ class FormulasView(DomainAPIView):
             row = rows.order_by('-revision').first()
             if row is None:
                 raise NotFound()
-            return Response(services.formula_data(row))
+            return Response(services.formula_data(row, include_names=True))
         rows = FormulaVersion.objects.filter(ranch_id=ranch_id).order_by('name', 'revision')
         if 'nombre' in request.query_params:
             rows = rows.filter(name__icontains=request.query_params['nombre'])
@@ -67,7 +67,7 @@ class FormulasView(DomainAPIView):
             rows = rows.filter(status=request.query_params['status'])
         if 'perfil_id' in request.query_params:
             rows = rows.filter(profile__identity=request.query_params['perfil_id'])
-        return self.list_page([services.formula_data(row) for row in rows])
+        return self.list_page([services.formula_data(row, include_names=True) for row in rows])
 
     def post(self, request, ranch_id, formula_id=None):
         values = self.input(inputs.FormulaInput)

@@ -118,7 +118,10 @@ class RanchMembersView(RanchAPIView):
             value = request.query_params.get(name)
             if value:
                 queryset = queryset.filter(**{name: value})
-        return self.page(queryset, ranches.member_data)
+        now = timezone.now()
+        return self.page(queryset, lambda link: {
+            **ranches.member_data(link), 'nombre': ranches.member_display_name(link, now),
+        })
 
 
 class CoOwnerRevokeView(RanchAPIView):
@@ -140,7 +143,7 @@ class InvitationListView(RanchAPIView):
             queryset = queryset.filter(Q(status=status) | pending_expired)
         elif status:
             queryset = queryset.filter(status=status).exclude(pending_expired)
-        return self.page(queryset, lambda invitation: ranches.invitation_data(invitation, now, self.request.user))
+        return self.page(queryset, lambda invitation: ranches.invitation_list_data(invitation, now, self.request.user))
 
 
 class RanchInvitationsView(InvitationListView):
@@ -162,14 +165,15 @@ class OwnInvitationsView(InvitationListView):
         from apps.associations.member_models import InstitutionalInvitation
         from apps.associations.members import invitation_data as institutional_data
         from apps.core.pagination import StrictPageNumberPagination
-        own = list(ranches.inbox(request.user))
+        own = ranches.inbox(request.user).select_related('ranch')
         now = timezone.now()
         recipient = Q(status='ACCEPTED', accepted_link__user=request.user) | Q(status='REJECTED', updated_by=request.user)
         if request.user.phone_verified and request.user.phone:
             recipient |= Q(status='PENDING', expires_at__gt=now, phone=request.user.phone)
-        institutional = InstitutionalInvitation.objects.filter(recipient)
-        records = [(row.created_at, row.pk, ranches.invitation_data(row, now, request.user)) for row in own]
-        records.extend((row.created_at, row.pk, institutional_data(row)) for row in institutional)
+        institutional = InstitutionalInvitation.objects.filter(recipient).select_related('association').prefetch_related('ranches')
+        records = [(row.created_at, row.pk, ranches.invitation_list_data(row, now, request.user, inbox=True)) for row in own]
+        records.extend((row.created_at, row.pk, {**institutional_data(row), 'association_name': row.association.name})
+                       for row in institutional)
         status = request.query_params.get('status')
         if status:
             records = [row for row in records if row[2]['status'] == status]

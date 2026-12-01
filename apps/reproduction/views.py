@@ -69,10 +69,11 @@ class DuplicateReviewsView(DomainAPIView):
         paginator = StrictPageNumberPagination()
         page = paginator.paginate_queryset(
             rows.order_by(('-' if ordering.startswith('-') else '') + field, 'pk'), request, view=self)
-        data = duplicates.reviews_data(page)
+        data = duplicates.reviews_data(page, display_names=association_id is not None)
         if association_id is not None:
             for item, review in zip(data, page, strict=True):
-                item.update(association_id=str(association_id), ranch_name=review.ranch.name)
+                item.update(association_id=str(association_id), ranch_name=review.ranch.name,
+                    madre_folio=review.mother_folio)
         return paginator.get_paginated_response(data)
 
 
@@ -87,7 +88,9 @@ class AssociationDuplicateReviewsView(DuplicateReviewsView):
             affiliations = affiliations.filter(ranch_id=ranch_id)
             if not affiliations.exists():
                 raise NotFound()
-        rows = duplicates.suspected_reviews().select_related('ranch').filter(Exists(
+        rows = duplicates.suspected_reviews().select_related('ranch').annotate(
+            mother_folio=duplicates.display_folio('mother_id'),
+        ).filter(Exists(
             affiliations.filter(ranch_id=OuterRef('ranch_id'), active_from__lte=OuterRef('created_at')),
         ))
         return self.reviews_page(request, rows, association_id=association_id)

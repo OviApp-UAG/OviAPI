@@ -9,10 +9,11 @@ from apps.core.responses import request_id_for
 from apps.ranches.services import operation_replay, confirm_operation, lock_ranch, audit_snapshot
 from apps.ranches.views import options
 from django.db import transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, OuterRef, Prefetch
 from django.utils import timezone
 from . import birth_requests, consolidation, duplicates
 from .correction_models import AnimalConsolidationRequest, BirthCorrectionRequest
+from .models import CriaParto
 from .reservation_models import BirthReview
 from .serializers import InstitutionalResolveInput
 
@@ -160,7 +161,7 @@ class AssociationCorrectionsView(DomainAPIView):
         result = []
         selected = request.query_params.get('kind')
         status = request.query_params.get('status')
-        for affiliation in affiliations:
+        for affiliation in affiliations.select_related('ranch'):
             try:
                 authorized = duplicates.authorize(request.user, affiliation.ranch_id, expected_association_id=association_id)
                 if authorized.pk != affiliation.pk:
@@ -170,13 +171,29 @@ class AssociationCorrectionsView(DomainAPIView):
                     raise
                 continue
             if selected != 'ANIMAL_CONSOLIDATION':
+                offspring = CriaParto.objects.annotate(display_folio=duplicates.display_folio(
+                    'animal_id', 'birth__ranch_id', at_opening=False))
                 rows = BirthCorrectionRequest.objects.filter(affiliation=affiliation).select_related(
-                    'birth', 'affiliation', 'created_by', 'resolved_by')
-                result.extend(birth_requests.data(row) for row in (rows.filter(status=status) if status else rows))
+                    'birth', 'affiliation', 'created_by', 'resolved_by').annotate(
+                    mother_folio=duplicates.display_folio('birth__mother_id', 'birth__ranch_id')).prefetch_related(
+                    Prefetch('birth__crias', queryset=offspring, to_attr='display_offspring'))
+                result.extend({
+                    **birth_requests.data(row), 'ranch_name': affiliation.ranch.name,
+                    'madre_folio': row.mother_folio, 'birth_date': row.birth.effective_date,
+                    'child_folios': {str(child.animal_id): child.display_folio for child in row.birth.display_offspring
+                        if child.display_folio},
+                } for row in (rows.filter(status=status) if status else rows))
             if selected != 'BIRTH_CORRECTION':
                 rows = AnimalConsolidationRequest.objects.filter(ranch_id=affiliation.ranch_id,
-                    created_at__gte=affiliation.active_from).select_related('created_by', 'resolved_by')
-                result.extend(consolidation.data(row) for row in (rows.filter(status=status) if status else rows))
+                    created_at__gte=affiliation.active_from).select_related('created_by', 'resolved_by').annotate(
+                    canonical_folio=duplicates.display_folio('canonical_id'),
+                    duplicate_folio=duplicates.display_folio('duplicate_id'))
+                result.extend({
+                    **consolidation.data(row), 'ranch_name': affiliation.ranch.name,
+                    'canonical_folio': row.canonical_folio, 'duplicate_folio': row.duplicate_folio,
+                    'requested_by_name': row.created_by.nombre if row.created_by_id else None,
+                    'resolved_by_name': row.resolved_by.nombre if row.resolved_by_id else None,
+                } for row in (rows.filter(status=status) if status else rows))
         return self.list_page(result)
 
 
@@ -184,7 +201,8 @@ def birth_review_data(row, association_id):
     return {'id': str(row.pk), 'version': row.version, 'status': row.status,
         'ranch_id': str(row.ranch_id), 'madre_id': str(row.mother_id),
         'association_id': str(association_id), 'ranch_name': row.ranch.name,
-        'created_at': row.created_at, 'motivo_revision': row.reason, 'captura': duplicates.capture_data(row)}
+        'created_at': row.created_at, 'motivo_revision': row.reason, 'madre_folio': row.mother_folio,
+        'captura': duplicates.capture_data(row, display_names=True)}
 
 
 class InstitutionalReviewsView(DomainAPIView):
@@ -205,7 +223,7 @@ class AssociationBirthReviewsView(DomainAPIView):
         affiliations = duplicates.institutional_affiliations(request.user, association_id)
         rows = BirthReview.objects.filter(status='UNDER_REVIEW', reason='INSTITUTIONAL_REVIEW').filter(Exists(
             affiliations.filter(ranch_id=OuterRef('ranch_id'), active_from__lte=OuterRef('created_at')),
-        )).select_related('created_by', 'ranch')
+        )).select_related('created_by', 'ranch').annotate(mother_folio=duplicates.display_folio('mother_id'))
         return self.page(rows, lambda row: birth_review_data(row, association_id))
 
 

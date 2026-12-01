@@ -110,7 +110,10 @@ def _live_page(view, rows, grants, params):
         # A grant on an individual resource permits its own fields even if another
         # resource uses a different grant for the same section.
         base_section = RESOURCE_PERMISSIONS[event.resource_type.upper()][1]
-        records.append(project_event(event, sections | {base_section}))
+        record = project_event(event, sections | {base_section})
+        if event.actor_id and event.actor.nombre:
+            record['actor_name'] = event.actor.nombre
+        records.append(record)
     return paginator.get_paginated_response(records)
 
 

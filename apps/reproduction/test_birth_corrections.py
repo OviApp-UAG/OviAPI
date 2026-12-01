@@ -128,7 +128,10 @@ class DirectBirthTimeCorrectionTests(BaseParto, TestCase):
         row = created.json()['data']
         inbox = reviewer_client.get(f'/api/v1/associations/{affiliation.association_id}/correction-requests/')
         self.assertEqual(inbox.status_code, 200, inbox.content)
-        self.assertIn(row['id'], [item['id'] for item in inbox.json()['data']])
+        displayed = next(item for item in inbox.json()['data'] if item['id'] == row['id'])
+        self.assertEqual(displayed['ranch_name'], self.rancho.name)
+        self.assertEqual(displayed['birth_date'], birth.effective_date.isoformat())
+        self.assertEqual(set(displayed['child_folios'].values()), {'C-INST'})
         decision = {'decision': 'APPROVE', 'operation_id': str(uuid4()), 'base_version': 1,
                     'resource_version': 1, 'motivo': 'Fecha verificada contra la documentación de campo.'}
         resolve = f"{url}{row['id']}/resolve/"

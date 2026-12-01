@@ -2,24 +2,25 @@
 from datetime import timedelta
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, NotAuthenticated, PermissionDenied, ValidationError
 from apps.accounts.access_policy import (
     PROFILE_CATALOG, PermissionCode, ProfileCode, evaluate_access, effective_vinculo_permissions, vinculo_is_active,
 )
+from apps.accounts.delivery import mask_destination
 from apps.accounts.services import _advisory_lock
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
 from apps.accounts.serializers import instant
 from apps.auditing.services import registrar_auditoria, ambito_asociacion
 from apps.core.exceptions import IdempotencyConflict, StateConflict, VersionConflict
-from apps.ranches.models import Vinculo
+from apps.ranches.models import Ranch, Vinculo
 from apps.ranches.services import base_data, metadata, PROFILE_PUBLIC
 from apps.synchronization.models import Operacion
 from apps.synchronization.services import fingerprint_payload
 from .models import Association, Afiliacion
 from .member_models import InstitutionalInvitation
-from .services import estado_efectivo
+from .services import estado_efectivo, q_viva
 
 
 def require_admin(actor, association_id, now):
@@ -77,6 +78,25 @@ def invitation_data(invitation):
         'permissions': invitation.permissions, 'status': status,
         'expires_at': instant(invitation.expires_at),
         'ranch_ids': sorted(str(ranch.pk) for ranch in invitation.ranches.all())}
+
+
+def named_assignment_ranches(association_id, now):
+    affiliations = Afiliacion.objects.filter(association_id=association_id, ranch_id=OuterRef('pk'))
+    return Ranch.objects.annotate(
+        show_assignment_name=Exists(affiliations.filter(q_viva(now) | Q(status='PENDING'))),
+    )
+
+
+def assignment_ranch_names(ranches):
+    return {str(ranch.pk): ranch.name for ranch in ranches if ranch.show_assignment_name}
+
+
+def sent_invitation_data(invitation):
+    return {
+        **invitation_data(invitation),
+        'phone_hint': mask_destination('PHONE', invitation.phone),
+        'ranch_names': assignment_ranch_names(invitation.ranches.all()),
+    }
 
 
 def replay(actor, values, kind, association_id, target):

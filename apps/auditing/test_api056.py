@@ -186,10 +186,12 @@ class API056HistoryAndRetentionTests(TestCase):
     def test_optional_history_stops_at_withdrawal_even_inside_basic_animal_events(self):
         from apps.auditing.history import freeze_business_history
         before = self.event
-        withdrawn_at = timezone.now()
         after = self.audit(self.owner, self.animal, {}, {'observations': 'kept', 'health_result': 'after-withdrawal'})
-        history = freeze_business_history(self.ranch.pk, timezone.now(), {'IDENTIFICATION', 'HEALTH'},
-                                          optional_until=withdrawn_at)
+        # recorded_at usa el reloj de PostgreSQL. Los cortes de la prueba
+        # parten de esos mismos instantes para evitar diferencias de resolución.
+        self.assertGreater(after.recorded_at, before.recorded_at)
+        history = freeze_business_history(self.ranch.pk, after.recorded_at, {'IDENTIFICATION', 'HEALTH'},
+                                          optional_until=before.recorded_at)
         fields = {row['id']: {change['field'] for change in row['changes']} for row in history}
         self.assertIn('health_result', fields[str(before.pk)])
         self.assertEqual(fields[str(after.pk)], {'observations'})

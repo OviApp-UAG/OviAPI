@@ -28,7 +28,9 @@ class TreatmentsView(DomainAPIView):
             rows = rows.filter(effective_date__lte=request.query_params['fecha_hasta'])
         if 'producto_id' in request.query_params:
             rows = rows.filter(product__identity=request.query_params['producto_id'])
-        response = self.list_page([services.treatment_data(row) for row in rows])
+        response = self.list_page([
+            {**services.treatment_data(row), 'producto_nombre': row.product.name} for row in rows
+        ])
         response.data['meta']['retiro'] = services.withdrawal(stay, ranch_today(stay.ranch))
         return response
 

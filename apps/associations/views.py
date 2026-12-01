@@ -136,14 +136,16 @@ class AfiliacionesRanchoView(VistaAfiliacion):
         ahora = timezone.now()
         rancho, asociaciones = P.autorizar_historial_rancho(request.user, ranch_id, ahora)
         consulta = A.anotar_estado_afiliacion(
-            Afiliacion.objects.filter(ranch=rancho).select_related('requested_by'), ahora,
+            Afiliacion.objects.filter(ranch=rancho).select_related('requested_by', 'association'), ahora,
         )
         if asociaciones is not None:
             consulta = consulta.filter(association_id__in=asociaciones)
         estado = self.parametro('status')
         if estado:
             consulta = consulta.filter(estado_efectivo=estado)
-        return self.paginar(consulta.order_by('-created_at', 'id'), lambda a: S.datos_afiliacion(a, ahora))
+        return self.paginar(consulta.order_by('-created_at', 'id'), lambda a: {
+            **S.datos_afiliacion(a, ahora), 'association_name': a.association.name,
+        })
 
     def post(self, request, ranch_id):
         rancho = P.autorizar_solicitar_alta(request.user, ranch_id)
@@ -233,7 +235,7 @@ class SolicitudesAsociacionView(VistaAfiliacion):
         ahora = timezone.now()
         asociacion = P.autorizar_revision(request.user, association_id, ahora)
         consulta = A.anotar_estado_solicitud(
-            Solicitud.objects.filter(association=asociacion).select_related('afiliacion', 'requested_by', 'resolved_by'),
+            Solicitud.objects.filter(association=asociacion).select_related('afiliacion', 'ranch', 'requested_by', 'resolved_by'),
             ahora,
         )
         assigned = P.ranchos_asignados(request.user, association_id, ahora)
@@ -245,7 +247,7 @@ class SolicitudesAsociacionView(VistaAfiliacion):
         rancho = self.parametro('ranch_id')
         if rancho:
             consulta = consulta.filter(ranch_id=rancho)
-        return self.paginar(consulta.order_by('-created_at', 'id'), lambda s: S.datos_solicitud(s, ahora))
+        return self.paginar(consulta.order_by('-created_at', 'id'), lambda s: S.datos_solicitud(s, ahora, nombre_rancho=True))
 
 
 def _solicitud_de(asociacion, request_id):
@@ -327,6 +329,7 @@ class ArchivoAfiliacionView(VistaAfiliacion):
 
 # Institutional member administration (API-014).
 from django.db import transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 from rest_framework.exceptions import NotAuthenticated, NotFound, PermissionDenied
 
@@ -336,7 +339,7 @@ from apps.accounts.access_policy import (
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
 from apps.accounts.serializers import instant
 from apps.ranches.models import Vinculo
-from apps.ranches.services import PROFILE_PUBLIC, base_data
+from apps.ranches.services import PROFILE_PUBLIC, base_data, member_display_name
 from apps.ranches.views import RanchAPIView, options
 
 INSTITUTIONAL_PROFILES = (
@@ -347,8 +350,14 @@ INSTITUTIONAL_PROFILES = (
 PUBLIC_PROFILES = {PROFILE_PUBLIC.get(profile, profile): profile for profile in INSTITUTIONAL_PROFILES}
 
 
-def institutional_member_data(link, now):
+def institutional_member_data(link, now, *, display=False):
     permissions = effective_vinculo_permissions(link) if vinculo_is_active(link, now) else ()
+    assignments = link.delegated_ranches.all()
+    labels = {}
+    if display:
+        from .members import assignment_ranch_names
+
+        labels = {'nombre': member_display_name(link, now), 'ranch_names': assignment_ranch_names(assignments)}
     return {
         **base_data(link),
         'user_id': str(link.user.public_id),
@@ -357,7 +366,8 @@ def institutional_member_data(link, now):
         'status': link.status,
         'valid_from': instant(link.valid_from),
         'valid_until': instant(link.valid_until),
-        'ranch_ids': sorted(str(value) for value in link.delegated_ranches.values_list('id', flat=True)),
+        'ranch_ids': sorted(str(ranch.pk) for ranch in assignments),
+        **labels,
     }
 
 
@@ -392,11 +402,15 @@ class AssociationMembersView(RanchAPIView):
                 raise NotAuthenticated()
             raise PermissionDenied()
 
-        queryset = members.filter(profile__in=INSTITUTIONAL_PROFILES).select_related('user')
+        from .members import named_assignment_ranches
+
+        queryset = members.filter(profile__in=INSTITUTIONAL_PROFILES).select_related('user').prefetch_related(
+            Prefetch('delegated_ranches', queryset=named_assignment_ranches(association_id, now)),
+        )
         profile = request.query_params.get('profile')
         if profile in PUBLIC_PROFILES:
             queryset = queryset.filter(profile=PUBLIC_PROFILES[profile])
         status = request.query_params.get('status')
         if status in dict(Vinculo.STATUS_CHOICES):
             queryset = queryset.filter(status=status)
-        return self.page(queryset, lambda link: institutional_member_data(link, now))
+        return self.page(queryset, lambda link: institutional_member_data(link, now, display=True))

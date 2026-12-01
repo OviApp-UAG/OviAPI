@@ -570,6 +570,9 @@ class RevisionAfiliadaTests(BaseDuplicados, TestCase):
         (fila,) = response.json()['data']
         self.assertEqual((fila['id'], fila['ranch_id'], fila['ranch_name'], fila['association_id']),
             (datos['id'], str(self.rancho.pk), self.rancho.name, str(self.asociacion.pk)))
+        self.assertEqual(fila['madre_folio'], 'QA-MADRE-001')
+        self.assertEqual(fila['captura']['actor_name'], self.duena.nombre)
+        self.assertEqual(fila['primer_envio']['actor_name'], self.duena.nombre)
         self.assertEqual(cliente.get(f'{otra_raiz}/duplicate-reviews/').json()['data'], [])
         self.assertEqual(cliente.get(f'{otra_raiz}/duplicate-reviews/?ranch_id={self.rancho.pk}').status_code, 404)
         self.assertEqual(self.client.get(f'{propia_raiz}/duplicate-reviews/').status_code, 404)
