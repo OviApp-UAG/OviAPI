@@ -4,13 +4,11 @@ API REST compartida de OviApp para el móvil y el portal de asociación. Base in
 
 ## Qué incluye
 
-- Proyecto Django en config y aplicación core con GET /api/health/.
-- Modelo de usuario extensible en accounts y su migración inicial; administrador de Django.
-- Configuración mediante .env, zona America/Mexico_City y español de México.
-- CORS limitado a los orígenes locales del portal. La autenticación JWT consulta cuenta y sesión en línea; los endpoints nuevos requieren autenticación por defecto.
-- Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
+API compartida para cuentas/permisos, ranchos y asociaciones, animales, reproducción, sanidad, nutrición, sincronización, finanzas, indicadores, Excel, evidencias y privacidad.
 
-Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. Las evidencias privadas y su almacén S3 se describen en «API-020: evidencias privadas y archivos pendientes». La sesión del administrador no representa el flujo de acceso del móvil.
+La rama local `integration/api-17-prs-20261201` reúne los PR84 a100 con sus correcciones. El [informe por PR](docs/REVISION_17_PRS.md) detalla los cambios, la conciliación de migraciones, los contratos ajustados y el comando de validación. Las escrituras financieras y las confirmaciones de importación usan `operation_id`; las ediciones y cierres requieren `base_version`.
+
+La integración fue comprobada estáticamente y carga con Django. **Su suite no se ejecutó**: corresponde a la ejecución indicada en el informe. Los resultados históricos de otras ramas no acreditan este conjunto.
 
 ## Arranque con Docker Desktop
 

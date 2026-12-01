@@ -163,8 +163,8 @@ class PartoAtomicoTests(BaseParto, TestCase):
 
     def test_con_evidencia_confirmada_el_acuse_es_confirmado(self):
         archivo = EvidenceFile.objects.create(
-            ranch=self.rancho, uploader=self.duena, purpose='BIRTH', status='CONFIRMED',
-            content_type='image/jpeg', size_bytes=1024, sha256='a' * 64, object_key='ensayo/parto-sintetico.jpg')
+            ranch=self.rancho, uploader=self.duena, purpose='BIRTH', status='AVAILABLE',
+            content_type='image/jpeg', size_bytes=1024, input_size_bytes=1024, input_sha256='a' * 64, stored_sha256='a' * 64, confirmed_at=timezone.now(), object_version='qa-v1', object_key='ensayo/parto-sintetico.jpg')
         cuerpo = self.cuerpo([ficha('QA-CRIA-001'), ficha('QA-CRIA-002')], evidence_ids=[str(archivo.pk)])
         primero = self.confirmar(cuerpo)
         self.assertEqual(primero['meta']['receipt']['status'], 'CONFIRMED')
@@ -175,8 +175,8 @@ class PartoAtomicoTests(BaseParto, TestCase):
     def test_el_acuse_sigue_pendiente_hasta_que_todas_las_crias_tienen_evidencia_de_parto(self):
         def archivo(proposito):
             return EvidenceFile.objects.create(
-                ranch=self.rancho, uploader=self.duena, purpose=proposito, status='CONFIRMED',
-                content_type='image/jpeg', size_bytes=1024, sha256='c' * 64, object_key=f'ensayo/{proposito}.jpg')
+                ranch=self.rancho, uploader=self.duena, purpose=proposito, status='AVAILABLE',
+                content_type='image/jpeg', size_bytes=1024, input_size_bytes=1024, input_sha256='c' * 64, stored_sha256='c' * 64, confirmed_at=timezone.now(), object_version='qa-v1', object_key=f'ensayo/{proposito}.jpg')
         cuerpo = self.cuerpo([ficha('QA-CRIA-001'), ficha('QA-CRIA-002')])
         primero = self.confirmar(cuerpo)
         self.assertEqual(primero['meta']['receipt']['status'], 'EVIDENCE_PENDING')
@@ -230,8 +230,8 @@ class PartoAtomicoTests(BaseParto, TestCase):
         def pendiente(campo):
             return {'field': campo, 'motivo': 'Dato pendiente declarado en el ensayo', 'responsable_id': str(self.duena.public_id)}
         foto = EvidenceFile.objects.create(
-            ranch=self.rancho, uploader=self.duena, purpose='BIRTH', status='CONFIRMED',
-            content_type='image/jpeg', size_bytes=1024, sha256='d' * 64, object_key='ensayo/parto.jpg')
+            ranch=self.rancho, uploader=self.duena, purpose='BIRTH', status='AVAILABLE',
+            content_type='image/jpeg', size_bytes=1024, input_size_bytes=1024, input_sha256='d' * 64, stored_sha256='d' * 64, confirmed_at=timezone.now(), object_version='qa-v1', object_key='ensayo/parto.jpg')
         sin_peso = {k: v for k, v in ficha('QA-CRIA-002').items() if k != 'peso_nacimiento_kg'}
         casos = {
             'campo que no es de la ficha': (ficha('QA-CRIA-002', faltantes=[pendiente('color_codigo')]), {}),

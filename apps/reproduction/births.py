@@ -184,7 +184,8 @@ def _submit(actor, ranch_id, values, device_id, request_id):
     responsible = require_responsible(ranch_id, values['responsable_id'])
     files = evidence_for(ranch_id, values.get('evidence_ids', []), ['BIRTH'])
     today = ranch_today(ranch)
-    affiliated = Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).exists()
+    from apps.associations.services import q_viva
+    affiliated = Afiliacion.objects.filter(ranch=ranch).filter(q_viva(timezone.now())).exists()
     from .duplicates import find_first
     first_birth, first_review, basis = find_first(ranch, stay.animal, values['fecha_efectiva'], values.get('gestacion_id'))
     institutional = affiliated and (values['fecha_efectiva'].replace(day=1) != today.replace(day=1) or not values.get('gestacion_id'))

@@ -61,7 +61,7 @@ def durable_financial_command(kind, resource_kind="entry", permission=Permission
                         **metadata(actor), author=actor, ranch=ranch, kind=kind,
                         operation_id=values["operation_id"], normalized_fingerprint=fingerprint,
                         received_at=timezone.now(), status="CONFLICT" if exc.status_code == 409 else "REJECTED",
-                        base_version=values.get("base_version"), safe_error=body["_financial_error"],
+                        base_version=values.get("base_version"), safe_error={**body["_financial_error"], "http_status": public.status_code},
                         response_data=body,
                     )
                     return body, False
@@ -107,6 +107,10 @@ def require_correction(actor, ranch_id):
 
 
 def financial_response(body, request, status=200):
+    from apps.synchronization.idempotency import PendingReplay, delivery_status
+    if isinstance(body, PendingReplay):
+        from apps.synchronization.views import receipt_response
+        return receipt_response(body.operation, delivery_status(body.operation), request)
     from rest_framework.response import Response
     from apps.synchronization.models import Operacion
     operation = Operacion.objects.get(author=request.user, operation_id=request.data["operation_id"])

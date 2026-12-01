@@ -460,3 +460,8 @@ Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin co
 - No mide capacidad: memoria, CPU y latencias bajo carga corresponden a OPS-010.
 - API-055: la inmutabilidad se comprobó con la cuenta de base de datos de desarrollo y de CI, que es dueña de las tablas; con ella `TRUNCATE` y desactivar disparadores siguen siendo posibles. El rastro de permisos, resoluciones y anulaciones se probó con los modelos y el servicio, no por rutas del producto, que no existen.
 - API-020: las evidencias se probaron con `AlmacenMemoria` y con el modelo de servicio de botocore; **nunca contra un bucket**. Los envíos simultáneos se probaron con hilos y conexiones reales de PostgreSQL en `TransactionTestCase`, no bajo Gunicorn ni dentro de `tools/ensayo_concurrencia.py`. La migración `core.0013` se aplicó y se revirtió sobre una base vacía (pasos 4 y 4b); su paso de datos no se probó con filas previas porque ningún servicio anterior las creaba.
+
+
+## Integración local de los PR84–100, 1 de diciembre de 2026
+
+Revisión por rama y correcciones reunidas en `integration/api-17-prs-20261201`; véase [informe](REVISION_17_PRS.md). Se comprobaron carga/configuración, sintaxis, grafo y estado de migraciones sin aplicarlas, y ascendencia de los17 PR. No se ejecutó la suite integrada, los ensayos de concurrencia ni migraciones en PostgreSQL. Los resultados anteriores son históricos de sus respectivas revisiones.

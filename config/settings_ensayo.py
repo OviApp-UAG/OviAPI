@@ -49,6 +49,8 @@ REST_FRAMEWORK = {
         'ensayo.autenticacion.AutenticacionEnsayoVerificacion',
         # API-021: rutas reales de partos y reservas con la cuenta de ensayo de partos.
         'ensayo.autenticacion.AutenticacionEnsayoPartos',
+        # API-013: rutas reales de afiliación con las cuentas de ensayo de asociación.
+        'ensayo.autenticacion.AutenticacionEnsayoAfiliacion',
     ],
 }
 

@@ -64,6 +64,9 @@ def actor_stay(actor, ranch_id, animal_id, permission, *, on=None, lock=False, s
         Animal.objects.select_for_update().get(pk=animal_id)
         require_access(actor, ranch_id, permission, section=section)
         stay.refresh_from_db()
+        from apps.animals.identities import canonical_id
+        if canonical_id(stay.animal_id) != stay.animal_id:
+            raise StateConflict()
     return stay
 
 
@@ -94,7 +97,7 @@ def write_operation(actor, ranch_id, permission, values, kind, target, request_i
     """Autoriza otra vez bajo locks y confirma resultado/auditoría en la misma TX."""
     with transaction.atomic():
         require_access(actor, ranch_id, permission, section=section)
-        fingerprint, replay = operation_replay(actor, kind, values, target)
+        fingerprint, replay = operation_replay(actor, kind, values, target, ranch_id=ranch_id)
         ranch = lock_ranch(ranch_id)
         require_access(actor, ranch_id, permission, section=section)
         if replay is not None:
@@ -105,7 +108,7 @@ def write_operation(actor, ranch_id, permission, values, kind, target, request_i
         result = json_data(result)
         operation = confirm_operation(actor, ranch, kind, values, fingerprint, resource, result)
         if not audit.get('skip'):
-            audit_snapshot(resource, audit.get('action', 'CREATE'), actor, ranch, operation, request_id,
+            audit_snapshot(audit.get('resource', resource), audit.get('action', 'CREATE'), actor, ranch, operation, request_id,
                            audit.get('after', result), before=audit.get('before'), motivo=values.get('motivo', ''))
         return result
 
@@ -189,6 +192,25 @@ class Command(StrictSerializer):
 
 
 class DomainAPIView(RanchAPIView):
+    def finalize_response(self, request, response, *args, **kwargs):
+        # An offline operation already received for review is a durable replay,
+        # not a new successful online write. Keep its HTTP/result semantics.
+        from apps.synchronization.idempotency import PendingReplay, public_receipt, delivery_status
+        if isinstance(getattr(response, 'data', None), PendingReplay):
+            operation = response.data.operation
+            receipt = public_receipt(operation, request.user, getattr(request, 'auth', None))
+            response.status_code = delivery_status(operation)
+            if operation.status in ('CONFLICT', 'REJECTED') and operation.safe_error:
+                from apps.core.responses import request_id_for
+                safe = operation.safe_error
+                response.data = {'success': False, 'error': {key: safe[key]
+                    for key in ('code', 'message', 'details') if key in safe},
+                    'meta': {'request_id': request_id_for(request), 'receipt': receipt}}
+                response._ovi_normalized_error = True
+            else:
+                response.data = {'success': True, 'data': receipt, 'meta': {'receipt': receipt}}
+        return super().finalize_response(request, response, *args, **kwargs)
+
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         for key, values in request.query_params.lists():

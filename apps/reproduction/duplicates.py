@@ -102,7 +102,8 @@ def authorize(actor, ranch_id, *, capturer_id=None, section='BIRTHS'):
     current = get_user_model().objects.filter(pk=actor.pk).values('is_active', 'status').first()
     if current is None or not current['is_active'] or current['status'] != 'ACTIVE':
         raise NotAuthenticated()
-    if not Afiliacion.objects.filter(ranch_id=ranch_id, status__in=CURRENT_AFFILIATIONS).exists():
+    from apps.associations.services import q_viva
+    if not Afiliacion.objects.filter(ranch_id=ranch_id).filter(q_viva(timezone.now())).exists():
         require_ranch_access(actor, ranch_id, PermissionCode.ANIMAL_EDIT_DIRECT, owner=True)
         return
     decision = evaluate_access(

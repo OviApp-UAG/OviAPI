@@ -108,6 +108,9 @@ def reapply_suppressions(*, backup_cutoff=None):
             model = apps.get_model(tombstone.model_label)
         except (LookupError, ValueError):
             continue
+        if tombstone.model_label == 'core.TemporaryArtifact':
+            for key in model.objects.filter(pk=tombstone.object_id).values_list('object_key', flat=True):
+                default_storage.delete(key)
         deleted, _ = model.objects.filter(pk=tombstone.object_id).delete()
         counts[tombstone.category] += deleted
     return counts
