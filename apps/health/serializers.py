@@ -53,33 +53,6 @@ class TreatmentInput(Command):
         return values
 
 
-class ExcludedAnimalInput(StrictSerializer):
-    animal_id = UUID4Field()
-    motivo = NameField(min_length=10, max_length=1000)
-
-
-class TreatmentBatchInput(TreatmentInput):
-    """Sanidad común más los miembros exactos del lote (DOC-002 §1.6.2.D y §1.6.2.E)."""
-    MAX_MEMBERS = 5000
-
-    animal_ids = serializers.ListField(child=UUID4Field(), min_length=1, max_length=MAX_MEMBERS)
-    excluded_animal_ids = serializers.ListField(child=ExcludedAnimalInput(), max_length=MAX_MEMBERS, required=False)
-
-    def validate(self, values):
-        values = super().validate(values)
-        included = values['animal_ids']
-        excluded = [item['animal_id'] for item in values.get('excluded_animal_ids', [])]
-        if len(set(included)) != len(included):
-            raise serializers.ValidationError({'animal_ids': 'No repitas animales.'})
-        if len(set(excluded)) != len(excluded):
-            raise serializers.ValidationError({'excluded_animal_ids': 'No repitas animales excluidos.'})
-        if set(included) & set(excluded):
-            raise serializers.ValidationError({'excluded_animal_ids': 'Un animal no puede estar aplicado y excluido a la vez.'})
-        if len(included) + len(excluded) > self.MAX_MEMBERS:
-            raise serializers.ValidationError({'animal_ids': 'El lote supera el máximo de miembros por operación.'})
-        return values
-
-
 class TreatmentCorrectionInput(TreatmentInput):
     base_version = BaseVersionField()
 

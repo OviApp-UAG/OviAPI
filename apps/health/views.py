@@ -13,7 +13,6 @@ from apps.animals.domain_models import ReproductiveAssessment
 from . import serializers as inputs
 from .models import HealthProduct, HealthApplication
 from . import services
-from . import lotes
 
 
 class TreatmentsView(DomainAPIView):
@@ -22,8 +21,7 @@ class TreatmentsView(DomainAPIView):
 
     def get(self, request, ranch_id, animal_id):
         stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.HEALTH_READ, section='HEALTH')
-        rows = HealthApplication.objects.filter(stay__ranch_id=ranch_id, animal_id=animal_id).select_related(
-            'product', 'responsible', 'created_by', 'batch_member').order_by('effective_date', 'pk')
+        rows = HealthApplication.objects.filter(stay__ranch_id=ranch_id, animal_id=animal_id).select_related('product', 'responsible').order_by('effective_date', 'pk')
         if 'fecha_desde' in request.query_params:
             rows = rows.filter(effective_date__gte=request.query_params['fecha_desde'])
         if 'fecha_hasta' in request.query_params:
@@ -36,50 +34,17 @@ class TreatmentsView(DomainAPIView):
 
     def post(self, request, ranch_id, animal_id):
         values = self.input(inputs.TreatmentInput)
-        result = write_operation(request.user, ranch_id, PermissionCode.HEALTH_CAPTURE, values,
+        return Response(write_operation(request.user, ranch_id, PermissionCode.HEALTH_CAPTURE, values,
             'TREATMENT_CREATE', str(animal_id), request_id_for(request),
-            lambda ranch: services.create_treatment(request.user, ranch, animal_id, values), section='HEALTH')
-        return Response({'success': True, 'data': result,
-                         'meta': {'receipt': services.receipt_for(request.user, values['operation_id'])}}, status=201)
-
-
-class TreatmentBatchesView(DomainAPIView):
-    """POST R/treatment-batches/: un lote, una operación y un acuse (DOC-002 §1.6.7, ADR-005)."""
-    http_method_names = ['post', 'options']
-
-    def post(self, request, ranch_id):
-        values = self.input(inputs.TreatmentBatchInput)
-        result = write_operation(request.user, ranch_id, PermissionCode.HEALTH_CAPTURE, values,
-            lotes.KIND, str(ranch_id), request_id_for(request),
-            lambda ranch: lotes.create_batch(request.user, ranch, values), section='HEALTH')
-        # El envío y cada reintento leen el mismo lote ya confirmado; nada se vuelve a aplicar.
-        # write_operation ya revisó cuenta y permiso de captura. El detalle del lote se entrega
-        # solo a quien hoy tiene consulta sanitaria; sin ella quedan la identidad y el acuse
-        # (ADR-005: el resultado guardado no es un permiso de lectura).
-        try:
-            data = lotes.batch_data(lotes.get_batch(request.user, ranch_id, result['id']))
-        except (PermissionDenied, NotFound):
-            data = result
-        return Response({'success': True, 'data': data,
-                         'meta': {'receipt': services.receipt_for(request.user, values['operation_id'])}}, status=201)
-
-
-class TreatmentBatchDetailView(DomainAPIView):
-    """GET R/treatment-batches/{id}/: solo lectura; no crea avisos ni toca las cartillas."""
-    http_method_names = ['get', 'options']
-
-    def get(self, request, ranch_id, batch_id):
-        return Response(lotes.batch_data(lotes.get_batch(request.user, ranch_id, batch_id)))
+            lambda ranch: services.create_treatment(request.user, ranch, animal_id, values), section='HEALTH'), status=201)
 
 
 class TreatmentCorrectionView(DomainAPIView):
     def post(self, request, ranch_id, animal_id, treatment_id):
         values = self.input(inputs.TreatmentCorrectionInput)
-        result = write_operation(request.user, ranch_id, PermissionCode.HEALTH_CAPTURE, values,
+        return Response(write_operation(request.user, ranch_id, PermissionCode.HEALTH_CAPTURE, values,
             'TREATMENT_CORRECTION', str(treatment_id), request_id_for(request),
-            lambda ranch: services.correct_treatment(request.user, ranch, animal_id, treatment_id, values), section='HEALTH')
-        return Response({'success': True, 'data': result,
-                         'meta': {'receipt': services.receipt_for(request.user, values['operation_id'])}})
+            lambda ranch: services.correct_treatment(request.user, ranch, animal_id, treatment_id, values), section='HEALTH'))
 
 
 class MissingResolutionView(DomainAPIView):
