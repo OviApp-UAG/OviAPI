@@ -900,7 +900,9 @@ Estados y transiciones (DOC-003 §1.7.16, diagrama «Oferta de un animal»):
 `RESERVED → PAUSED | CLOSED`, `PAUSED → PUBLISHED | CLOSED`. `CLOSED` es terminal:
 el historial del animal son sus ofertas cerradas y otra oferta es un registro
 nuevo. Hay como máximo una oferta sin cerrar por estancia
-(`uniq_open_offer_per_stay`).
+(`uniq_open_offer_per_stay`). El modelo `Offer` llega con la migración
+`core.0013_ofertas_comerciales`, que depende de
+`core.0012_transferproposal_transferproposalmember`.
 
 ### Qué se publica
 
