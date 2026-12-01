@@ -76,6 +76,7 @@ class PermissionCode(str, Enum):
     CORRECTION_RESOLVE = "correction.resolve"
     EXPORT_READ_ALLOWED = "export.read_allowed"
     EXPORT_EXECUTE = "export.execute"
+    DATA_IMPORT = "data.import"
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
             PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
             PermissionCode.CORRECTION_REQUEST, PermissionCode.EXPORT_READ_ALLOWED,
             PermissionCode.EXPORT_EXECUTE,
+            PermissionCode.DATA_IMPORT,
         }), False),
         "WORKER": ProfileVersion("1.0", frozenset({
             PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ,
@@ -121,6 +123,7 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
             PermissionCode.NUTRITION_READ, PermissionCode.NUTRITION_MANAGE_DRAFT,
             PermissionCode.MORTALITY_CAPTURE, PermissionCode.MOVEMENT_READ,
             PermissionCode.MOVEMENT_DRAFT,
+            PermissionCode.DATA_IMPORT,
         }), False),
         "PRIVATE_VET": ProfileVersion("1.0", frozenset({
             PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ,
