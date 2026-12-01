@@ -41,6 +41,7 @@ ISSUES = {
     'INVALID_FORMAT': 'El formato o tipo del dato es incorrecto.',
     'OUT_OF_RANGE': 'El dato está fuera de los límites permitidos.',
     'INVALID_VALUE': 'El valor no está permitido.',
+    'UNSAFE_WORKBOOK': 'El libro contiene contenido no admitido.',
     'ALREADY_EXISTS': 'El valor ya existe.',
 }
 ISSUE_CODES = {
@@ -56,6 +57,7 @@ ISSUE_CODES = {
     'min_length': 'OUT_OF_RANGE',
     'max_length': 'OUT_OF_RANGE',
     'unique': 'ALREADY_EXISTS',
+    'unsafe_workbook': 'UNSAFE_WORKBOOK',
 }
 
 

@@ -21,10 +21,8 @@ from apps.reproduction.models import CriaParto, EventoReproductivo, Gestacion, P
 from apps.synchronization.models import Operacion
 from apps.animals.domain_models import ExternalAncestor, Parentage, AnimalFact, ReproductiveAssessment, ParentageChangeRequest, AnimalCatalogValue
 from apps.reproduction.reservation_models import BirthReservation, BirthReview
-from apps.reproduction.correction_models import AnimalConsolidationRequest, AnimalIdentityAlias
 from apps.health.models import HealthProduct, HealthApplication, WithdrawalAlert, WithdrawalAcknowledgement
 from apps.nutrition.models import IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation
-from apps.storage.models import EvidenceFile, EvidenceLink
+from apps.storage.models import EvidenceFile
 from apps.animals.movement_models import TransferProposal, TransferProposalMember
-from apps.finances.models import (FinancialCostAllocation, FinancialEntry, FinancialPayment, FinancialPeriod,
-                                 FinancialPeriodClosure)
+from apps.imports.models import ImportTemplateOrigin, ImportSimulation, ImportUnit, ImportAppliedIdentity
