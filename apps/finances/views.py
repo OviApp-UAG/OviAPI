@@ -10,6 +10,7 @@ from apps.core.domain import require_access
 from apps.core.pagination import StrictPageNumberPagination
 from apps.core.responses import request_id_for
 from apps.ranches.views import RanchAPIView
+from .commands import financial_response
 from .models import FinancialEntry, FinancialPeriod
 from .serializers import EntryCreate, PaymentCreate, validate_month
 from .services import create_entry, create_payment, period_data
@@ -72,7 +73,7 @@ class FinancialEntryListView(FinanceView):
         serializer = EntryCreate(data=request.data)
         serializer.is_valid(raise_exception=True)
         data, created = create_entry(ranch_id, request.user, serializer.validated_data, request_id_for(request))
-        return Response(data, status=201 if created else 200)
+        return financial_response(data, request, status=201 if created else 200)
 
 
 class FinancialPaymentView(FinanceView):
@@ -82,7 +83,7 @@ class FinancialPaymentView(FinanceView):
         serializer.is_valid(raise_exception=True)
         data, created = create_payment(ranch_id, entry_id, request.user, serializer.validated_data,
                                        request_id_for(request))
-        return Response(data, status=201 if created else 200)
+        return financial_response(data, request, status=201 if created else 200)
 
 
 class FinancialPeriodListView(FinanceView):

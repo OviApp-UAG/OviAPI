@@ -9,6 +9,7 @@ from rest_framework.test import APIClient
 
 from apps.accounts.test_helpers import authenticate_client
 from apps.auditing.models import Auditoria
+from apps.animals.models import Animal, EstanciaAnimal
 from apps.ranches.models import Ranch, Vinculo
 from .models import FinancialEntry, FinancialPayment, FinancialPeriod
 
@@ -54,6 +55,15 @@ class FinancialAPITests(TestCase):
             'categoria_codigo': 'ANIMAL_SALE', 'descripcion': 'Venta de prueba', 'importe_mxn': 100.00,
             'estado_pago': 'PENDING', **overrides,
         }
+
+    def make_animal(self):
+        animal = Animal.objects.create(sex='FEMALE', breed_code='QA', color_code='QA', registered_at=timezone.now(), created_by=self.owner, updated_by=self.owner)
+        EstanciaAnimal.objects.create(animal=animal, ranch=self.ranch, entry_date=date(2026, 4, 1), custodian=self.owner, created_by=self.owner, updated_by=self.owner)
+        return animal
+
+    def make_movement(self):
+        from apps.animals.movement_models import TransferProposal
+        return str(TransferProposal.objects.create(origin=self.ranch, destination=self.other_ranch, created_by=self.owner, updated_by=self.owner).pk)
 
     def post_entry(self, payload=None, status=201):
         response = self.client.post(self.url, payload or self.payload(), format='json')
@@ -101,7 +111,7 @@ class FinancialAPITests(TestCase):
         self.assertEqual(stored_entry.outstanding_amount_mxn, Decimal('0.00'))
 
     def test_proposal_does_not_count_until_payment(self):
-        entry = self.post_entry(self.payload(is_proposal=True, movement_id=str(uuid4())))
+        entry = self.post_entry(self.payload(is_proposal=True, movement_id=self.make_movement()))
         self.assertEqual(entry['estado_pago'], 'PENDING')
         self.assertEqual(entry['paid_amount_mxn'], '0.00')
         self.assertEqual(self.client.get(BASE.format(self.ranch.pk) + 'financial-periods/?periodo=2026-04')
