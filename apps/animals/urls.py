@@ -2,8 +2,11 @@ from django.urls import path
 from .views import AnimalCollectionView, AnimalDetailView, InventoryView, GenealogyView, ExternalAncestorView, CompletionView
 from .weaning import WeaningsView
 from .views import AnimalCatalogView
+from .captures import WeightsView, CorralAssignmentView
 
 urlpatterns = [
+    path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/weights/', WeightsView.as_view()),
+    path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/corral-assignments/', CorralAssignmentView.as_view()),
     path('catalogs/', AnimalCatalogView.as_view()),
     path('ranches/<uuid:ranch_id>/weanings/', WeaningsView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/', AnimalCollectionView.as_view()),

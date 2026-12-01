@@ -2,8 +2,10 @@ from django.urls import path
 from apps.accounts.access_policy import PermissionCode as P
 from .views import TreatmentsView, AlertsView, FactView, ExternalExitView, HealthProductsView, HealthProductDetailView, AssessmentsView
 from .views import TreatmentCorrectionView, MissingResolutionView
+from .batches import TreatmentBatchesView
 
 urlpatterns = [
+    path('ranches/<uuid:ranch_id>/treatment-batches/', TreatmentBatchesView.as_view()),
     path('health-products/', HealthProductsView.as_view()),
     path('health-products/<uuid:product_id>/', HealthProductDetailView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/treatments/', TreatmentsView.as_view()),

@@ -25,3 +25,6 @@ from apps.health.models import HealthProduct, HealthApplication, WithdrawalAlert
 from apps.nutrition.models import IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation
 from apps.storage.models import EvidenceFile
 from apps.animals.movement_models import TransferProposal, TransferProposalMember
+from apps.animals.capture_models import WeightMilestone, WeightCapture, CorralAssignment
+from apps.health.batch_models import TreatmentBatch, TreatmentBatchMember
+from apps.finances.models import FinancialPeriod, FinancialEntry, FinancialPayment
