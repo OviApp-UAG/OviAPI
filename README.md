@@ -1006,19 +1006,68 @@ resolver los permisos efectivos por ámbito y fija el vencimiento al menor entre
 siete días y el vencimiento absoluto de la sesión. La respuesta incluye ámbitos,
 permisos, referencia temporal y vencimiento.
 
+La selección `sections` se valida y limita los permisos de captura emitidos. Se
+conserva el contexto de vínculos, revisiones y afiliaciones en la autorización
+para contrastar cortes posteriores sin depender de los permisos actuales.
+
 `POST /api/v1/sync/operations/` recibe `operation_id`, `authorization_id`,
 `base_version`, `fecha_efectiva`, `capture_context` y `payload`. La identidad de
 operación es `(author, operation_id)` y la huella canónica excluye `request_id` y
-credenciales. Un reintento idéntico devuelve el acuse persistido; contenido distinto
+credenciales. Se calcula con el esquema de negocio normalizado, compartido con
+las rutas en línea; cambiar la autorización o el contexto de entrega no crea otra
+intención de negocio. Un reintento idéntico devuelve el acuse persistido; contenido distinto
 devuelve 409 `IDEMPOTENCY_CONFLICT`. `GET /api/v1/sync/operations/{operation_id}/`
 solo consulta operaciones de la cuenta autenticada y responde 404 para ids ajenos
 o inexistentes.
+
+Una operación confirmada en línea puede recuperar su acuse mínimo por el canal
+de sincronización. Si primero se recibió por sincronización y sigue en revisión,
+reenviarla por su ruta en línea devuelve el mismo acuse con 202 y no aplica el
+hecho. Los conflictos de identidad usan el código `IDEMPOTENCY_CONFLICT`.
 
 El contexto de captura conserva `declared_at`, `server_reference_at`,
 `monotonic_elapsed_ms`, `boot_context_id` y `time_confidence`. Una captura cuya
 ventana cruza vencimiento/revocación o tiene discrepancia superior a cinco minutos
 se rechaza o queda `UNDER_REVIEW`, según pueda probarse que ocurrió después del
-corte. Actualmente toda operación recibida queda `UNDER_REVIEW`: el despachador de
-hechos de negocio aún no está conectado, por lo que el acuse no afirma que se creó
-un parto, peso u otro hecho. El registro durable y su auditoría sí se escriben en la
-misma transacción.
+corte. Las capturas con continuidad temporal contrastable, autorización vigente y
+permisos sin cambios se aplican con los mismos servicios de negocio de las rutas
+en línea. Hecho, operación y auditoría se confirman en una transacción. Las capturas
+históricas o inciertas permanecen `UNDER_REVIEW`; un 202 no afirma aplicación.
+Los rechazos y conflictos conocidos conservan acuse durable y el estado HTTP de
+su resultado terminal en los reintentos. Un fallo inesperado revierte todo.
+
+El registro admite `ANIMAL_CREATE`, `BIRTH_CREATE`, `WEIGHT_CREATE`,
+`TREATMENT_CREATE`, `TREATMENT_BATCH_CREATE`, `WEANING_CREATE`,
+`CORRAL_ASSIGNMENT`, `ISOLATION_CREATE`, `REINTEGRATION_CREATE`, `DEATH_CREATE`,
+`MISSING_REPORT_CREATE` y `FINANCIAL_ENTRY_CREATE`. Corral exige la versión del
+animal; los eventos independientes exigen `base_version: null`. Un parto y sus
+crías, o un lote con sus participantes/exclusiones, conservan su indivisibilidad.
+
+Las rutas en línea de pesos, asignaciones de corral, lotes sanitarios y asientos
+ordinarios reutilizan estos servicios. Los asientos separan compromiso y pago,
+revalidan ambos periodos y calculan repartos en decimal, con residuo determinista.
+Los catálogos `FinancialCategory` y `WeightMilestone` son datos administrados del
+servidor; no se crean códigos de negocio a partir de una captura. Las pruebas
+utilizan exclusivamente categorías e hitos sintéticos.
+
+Un nuevo inicio de sesión de la misma cuenta y dispositivo puede entregar
+capturas históricas con su autorización original; no extiende su vencimiento.
+Las capturas anteriores o inciertas pasan a revisión, mientras que las
+comprobablemente posteriores al corte se rechazan. Esto no restituye permisos
+actuales de consulta o escritura. Los acuses públicos, tanto nuevos como
+reintentados o consultados, omiten el payload y las referencias privadas cuando
+el autor perdió la consulta correspondiente. Con consulta vigente, un acuse
+aplicado identifica el recurso/versión y su resultado; por ejemplo, las crías de
+un parto. El contenido pendiente permanece en el registro interno para revisión.
+
+La emisión y la recepción consultan las acreditaciones profesionales vigentes en
+el servidor. Una acreditación no concede permisos por sí sola ni reemplaza un
+vínculo/afiliación requerido. Si se revoca, no se emiten nuevas autorizaciones y
+las capturas históricas no se aplican automáticamente ni permiten consultar
+resultados clínicos retirados. La captura sanitaria offline es factual: declarar
+o confirmar retiros profesionales requiere la ruta en línea. Recuperar por sync
+el acuse de una validación ya realizada en línea no ejecuta otra validación.
+
+Cada tipo registrado valida su payload con el esquema de dominio, exige
+coherencia entre la fecha del sobre y la del hecho y verifica el ámbito de sus
+referencias antes de crear un acuse. Los tiempos no comprobables permanecen null.

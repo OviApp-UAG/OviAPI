@@ -13,6 +13,7 @@ class AutorizacionOffline(BaseRegistro):
     device_id = models.UUIDField()
     scopes = models.JSONField(default=list)
     effective_permissions = models.JSONField(default=dict)
+    context_snapshot = models.JSONField(default=dict)
     access_revision = models.PositiveIntegerField(default=1)
     server_reference_at = models.DateTimeField()
     issued_at = models.DateTimeField()
