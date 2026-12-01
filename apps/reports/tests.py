@@ -1,9 +1,11 @@
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
 from hashlib import sha256
 from io import BytesIO
+from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.test import SimpleTestCase
 from django.utils import timezone
 from openpyxl import load_workbook
 from rest_framework.test import APIClient
@@ -16,6 +18,17 @@ from apps.core.models import DataExport
 from apps.ranches.models import Ranch, Vinculo
 from apps.ranches.services import OWNER_PERMISSIONS
 from apps.reproduction.models import EventoReproductivo
+
+
+class ExportPartitionTests(SimpleTestCase):
+    def test_partitions_all_event_rows_without_truncation(self):
+        from .portability import bounded_rows
+        rows = {"Mediciones": [[str(index), "a"] for index in range(7600)], "Animales": [["001"]]}
+        parts = list(bounded_rows(rows))
+        self.assertGreater(len(parts), 2)
+        self.assertEqual([row for part in parts for row in part["Mediciones"]], rows["Mediciones"])
+        self.assertEqual(sum(len(part["Animales"]) for part in parts), 1)
+        self.assertTrue(all(sum(map(len, part.values())) <= 3500 for part in parts))
 
 
 class DataExportTests(TestCase):
@@ -52,7 +65,7 @@ class DataExportTests(TestCase):
         return animal
 
     def create_payload(self, **changes):
-        payload = {"sections": ["ANIMALS", "STAYS", "MEASUREMENTS", "REPRODUCTION"], "fecha_corte": self.cut.isoformat()}
+        payload = {"operation_id": str(uuid4()), "sections": ["ANIMALS", "STAYS", "MEASUREMENTS", "REPRODUCTION"], "fecha_corte": self.cut.isoformat()}
         payload.update(changes)
         response = self.client.post(self.path, payload, format="json")
         self.assertEqual(response.status_code, 201, response.content)
@@ -62,12 +75,12 @@ class DataExportTests(TestCase):
         self.animal.breed_code = "=1+1"
         self.animal.save(update_fields=["breed_code"])
         manifest = self.create_payload()
-        self.assertEqual(manifest["schema_version"], "oviapp-export-v1")
+        self.assertEqual(manifest["schema_version"], "DOC-005-1.0")
         self.assertEqual(manifest["alcance"]["ranch_id"], str(self.ranch.pk))
         self.assertEqual(manifest["conteos"]["Animales"], 1)
-        self.assertEqual(manifest["conteos"]["Estancias"], 1)
-        self.assertEqual(manifest["conteos"]["Mediciones"], 1)
-        self.assertEqual(manifest["conteos"]["Reproduccion"], 1)
+        self.assertEqual(manifest["conteos"]["Movimientos"], 1)
+        self.assertEqual(manifest["conteos"]["Pesos"], 1)
+        self.assertEqual(len(manifest["eventos_reproductivos"]), 1)
         self.assertEqual(len(manifest["parts"][0]["sha256"]), 64)
         self.assertEqual(Auditoria.objects.filter(resource_type="DataExport", resource_id=manifest["id"], action="CREATE").count(), 1)
 
@@ -79,13 +92,16 @@ class DataExportTests(TestCase):
         workbook = load_workbook(BytesIO(response.content), data_only=True)
         self.assertEqual(workbook["Metadatos"].sheet_state, "veryHidden")
         metadata = {row[0]: row[1] for row in workbook["Metadatos"].iter_rows(min_row=1, values_only=True)}
-        self.assertEqual(metadata["schema_version"], "oviapp-export-v1")
+        self.assertEqual(metadata["schema_version"], "DOC-005-1.0")
         self.assertEqual(metadata["export_id"], manifest["id"])
         self.assertEqual(workbook["Animales"].cell(2, 3).value, "OVI-053")
         self.assertEqual(workbook["Animales"].cell(2, 5).value, "=1+1")
         self.assertEqual(workbook["Animales"].cell(2, 5).data_type, "s")
-        self.assertEqual(workbook["Mediciones"].cell(2, 5).value, 42.5)
-        self.assertEqual(workbook["Reproduccion"].cell(2, 1).value, "EVENT")
+        self.assertEqual(workbook["Pesos"].cell(2, 4).value, 42.5)
+        from apps.imports.workbook import SHEETS
+        self.assertEqual(set(workbook.sheetnames), set(SHEETS))
+        for name, headers in SHEETS.items():
+            self.assertEqual(tuple(cell.value for cell in workbook[name][1]), headers)
         self.assertNotIn("nota", str(response.content))
 
     def test_export_snapshot_excludes_records_from_another_ranch(self):
@@ -106,7 +122,7 @@ class DataExportTests(TestCase):
                                valid_from=timezone.now() - timedelta(days=1))
         client = APIClient()
         authenticate_client(client, worker)
-        response = client.post(self.path, {"sections": ["ANIMALS"], "fecha_corte": self.cut.isoformat()}, format="json")
+        response = client.post(self.path, {"operation_id": str(uuid4()), "sections": ["ANIMALS"], "fecha_corte": self.cut.isoformat()}, format="json")
         self.assertEqual(response.status_code, 403)
         self.assertEqual(DataExport.objects.count(), 0)
 
@@ -114,7 +130,7 @@ class DataExportTests(TestCase):
         other_owner = get_user_model().objects.create_user(nombre="Otro dueño QA", phone="+12025550893", phone_verified=True)
         other_ranch = self.make_ranch(other_owner, "Otro rancho")
         other_animal = self.make_animal(other_owner, other_ranch, "PRIVADO")
-        response = self.client.post(self.path, {"sections": ["ANIMALS"], "fecha_corte": self.cut.isoformat(),
+        response = self.client.post(self.path, {"operation_id": str(uuid4()), "sections": ["ANIMALS"], "fecha_corte": self.cut.isoformat(),
                                                 "animal_ids": [str(other_animal.pk)]}, format="json")
         self.assertEqual(response.status_code, 404)
         self.assertEqual(DataExport.objects.count(), 0)
@@ -130,6 +146,6 @@ class DataExportTests(TestCase):
         self.assertEqual(download.status_code, 403)
 
     def test_unknown_fields_and_duplicate_sections_are_rejected(self):
-        base = {"sections": ["ANIMALS"], "fecha_corte": self.cut.isoformat()}
+        base = {"operation_id": str(uuid4()), "sections": ["ANIMALS"], "fecha_corte": self.cut.isoformat()}
         self.assertEqual(self.client.post(self.path, {**base, "incluir_secretos": True}, format="json").status_code, 400)
         self.assertEqual(self.client.post(self.path, {**base, "sections": ["ANIMALS", "ANIMALS"]}, format="json").status_code, 400)

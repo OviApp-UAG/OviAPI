@@ -13,8 +13,9 @@ from .exports import create_export, get_export, get_part
 
 
 class ExportCreateInput(StrictSerializer):
-    sections = serializers.ListField(child=serializers.ChoiceField(choices=("ANIMALS", "STAYS", "MEASUREMENTS", "REPRODUCTION")),
-                                     allow_empty=False, max_length=4)
+    operation_id = UUID4Field()
+    sections = serializers.ListField(child=serializers.ChoiceField(choices=("ANIMALS", "STAYS", "MEASUREMENTS", "REPRODUCTION", "HEALTH", "FINANCES")),
+                                     allow_empty=False, max_length=6)
     fecha_corte = StrictDate()
     animal_ids = serializers.ListField(child=UUID4Field(), required=False, allow_empty=False, max_length=5000)
     fecha_desde = StrictDate(required=False)
