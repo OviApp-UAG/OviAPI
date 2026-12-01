@@ -19,6 +19,7 @@ class Gestacion(BaseRegistro):
     mother = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name="gestaciones")
     ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="gestaciones")
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default="NO_DIAGNOSIS")
+    cohort_id = models.UUIDField(null=True, blank=True, db_index=True)
     breeding_event = models.ForeignKey("EventoReproductivo", on_delete=models.PROTECT, null=True, blank=True, related_name="gestaciones_emparejadas")
     diagnosis_event = models.ForeignKey("EventoReproductivo", on_delete=models.PROTECT, null=True, blank=True, related_name="gestaciones_diagnosticadas")
     father_reference = models.CharField(max_length=120, blank=True, default="")
