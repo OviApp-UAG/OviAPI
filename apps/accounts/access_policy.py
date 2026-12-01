@@ -624,14 +624,14 @@ def evaluate_access(
             # deciding whether an offline capture is before or after revocation.
             if lower <= valid_until <= upper:
                 review = True
-                return _decision(True, 200, None, "offline_requires_review", effective, offline_capture.access_revision, review)
+                return _decision(True, 200, None, "offline_requires_review", effective, vinculo.access_revision, review)
             if lower > valid_until:
                 return _decision(False, 403, "PERMISSION_DENIED", "offline_revocation_elapsed", effective, vinculo.access_revision)
             reason = "offline_requires_review" if review else "offline_delivery_allowed"
-            return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
+            return _decision(True, 200, None, reason, effective, vinculo.access_revision, review)
 
         reason = "offline_requires_review" if review else "offline_delivery_allowed"
-        return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
+        return _decision(True, 200, None, reason, effective, vinculo.access_revision, review)
 
     return _decision(True, 200, None, "allowed", effective, vinculo.access_revision)
 

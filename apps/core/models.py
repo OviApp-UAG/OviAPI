@@ -8,9 +8,7 @@ from apps.animals.models import (
     FOLIO_PATTERN, Animal, Corral, EstanciaAnimal, Faltante, FolioEstancia, IdentificadorAnimal, Medicion,
     normalize_folio, validate_weight,
 )
-from apps.associations.models import (
-    Afiliacion, ArchivoAfiliacion, ArchivoAfiliacionQuerySet, ArchivoInmutable, Association, Solicitud,
-)
+from apps.associations.models import Afiliacion, Association
 from apps.auditing.models import (
     AUDIT_ACTION_REGEX, AUDIT_CHANGE_ACTIONS, AUDIT_CHANGES_SECRET_PATH, AUDIT_CHANGES_SHAPE_PATH,
     AUDIT_CREATION_ACTIONS, AUDIT_MAX_CHANGES_TEXT, AUDIT_MAX_REASON, AUDIT_MIN_REASON,
@@ -27,5 +25,6 @@ from apps.health.models import HealthProduct, HealthApplication, WithdrawalAlert
 from apps.nutrition.models import IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation
 from apps.storage.models import EvidenceFile
 from apps.animals.movement_models import TransferProposal, TransferProposalMember
-
-from apps.associations.member_models import InstitutionalInvitation
+from apps.animals.capture_models import WeightMilestone, WeightCapture, CorralAssignment
+from apps.health.batch_models import TreatmentBatch, TreatmentBatchMember
+from apps.finances.models import FinancialPeriod, FinancialEntry, FinancialPayment

@@ -16,8 +16,32 @@ from .services import create_birth_atomic, BirthDomainError
 from .reservation_models import BirthReview
 
 
+def birth_payload(ranch, values, responsible, *, evidence_pending, resolve_person, validate_catalogs=True):
+    offspring = []
+    for child in values['crias']:
+        from apps.animals.registration import check_catalogs
+        if validate_catalogs:
+            check_catalogs(child)
+        missing = []
+        for item in child.get('faltantes', []):
+            person = resolve_person(item['responsable_id'])
+            missing.append({**item, 'responsable_id': person.pk})
+        offspring.append({'client_ref': str(child['client_ref']), 'folio': child['folio'],
+            'sex': child['sexo'], 'breed_code': child['raza_codigo'], 'color_code': child['color_codigo'],
+            'birth_condition': child['condicion_nacimiento'], 'birth_weight': child.get('peso_nacimiento_kg'),
+            'father': child['padre'], 'faltantes': missing})
+    payload = {'effective_date': values['fecha_efectiva'], 'effective_time': values.get('hora_efectiva'),
+        'pregnancy_id': values.get('gestacion_id'), 'responsible': responsible, 'custodian': ranch.official_owner,
+        'offspring': offspring, 'evidence_pending': evidence_pending,
+        'extra_count_confirmed': values.get('cantidad_extra_confirmada', False),
+        'reason': values.get('motivo') or values.get('motivo_sin_gestacion') or values.get('motivo_historico') or ''}
+    payload['request_fields'] = json_data({k: v for k, v in values.items() if k != 'operation_id'})
+    return payload
+
+
 @transaction.atomic
 def submit(actor, ranch_id, values, device_id, request_id):
+    _advisory_lock('business-operation', f'{actor.pk}:{values["operation_id"]}')
     _advisory_lock('birth-submit', f'{actor.pk}:{values["operation_id"]}')
     ranch = lock_ranch(ranch_id)
     _advisory_lock('parentage-graph', 'global')
@@ -29,6 +53,13 @@ def submit(actor, ranch_id, values, device_id, request_id):
     normalized = json_data({k: v for k, v in values.items() if k != 'operation_id'})
     fingerprint = fingerprint_payload(normalized)
     previous = Operacion.objects.filter(author=actor, operation_id=values['operation_id']).first()
+    if previous is not None:
+        from apps.synchronization.idempotency import pending_online_replay
+        if str(previous.ranch_id) != str(ranch_id):
+            raise IdempotencyConflict()
+        pending = pending_online_replay(previous, 'BIRTH_CREATE', values['madre_id'], values)
+        if pending is not None:
+            return pending, 202
     if previous is not None and previous.kind == 'BIRTH_REVIEW':
         if previous.normalized_fingerprint != fingerprint:
             raise IdempotencyConflict()
@@ -47,29 +78,16 @@ def submit(actor, ranch_id, values, device_id, request_id):
         review = BirthReview.objects.create(**metadata(actor), ranch=ranch, mother=stay.animal, reason=reason, payload=normalized)
         body = {'id': str(review.pk), 'version': review.version, 'status': 'UNDER_REVIEW', 'motivo_revision': reason}
         op = confirm_operation(actor, ranch, 'BIRTH_REVIEW', values, fingerprint, review, body)
+        op.status = 'UNDER_REVIEW'
+        op.save(update_fields=['status'])
         audit_snapshot(review, 'CREATE', actor, ranch, op, request_id, {'status': review.status, 'reason': reason})
         return body, 202
-    offspring = []
-    for child in values['crias']:
-        from apps.animals.registration import check_catalogs
-        check_catalogs(child)
-        missing = []
-        for item in child.get('faltantes', []):
-            person = require_responsible(ranch_id, item['responsable_id'])
-            missing.append({**item, 'responsable_id': person.pk})
-        offspring.append({'client_ref': str(child['client_ref']), 'folio': child['folio'],
-            'sex': child['sexo'], 'breed_code': child['raza_codigo'], 'color_code': child['color_codigo'],
-            'birth_condition': child['condicion_nacimiento'], 'birth_weight': child.get('peso_nacimiento_kg'),
-            'father': child['padre'], 'faltantes': missing})
-    payload = {'effective_date': values['fecha_efectiva'], 'effective_time': values.get('hora_efectiva'),
-        'pregnancy_id': values.get('gestacion_id'), 'responsible': responsible, 'custodian': ranch.official_owner,
-        'offspring': offspring, 'evidence_pending': not bool(files),
-        'extra_count_confirmed': values.get('cantidad_extra_confirmada', False),
-        'reason': values.get('motivo') or values.get('motivo_sin_gestacion') or values.get('motivo_historico') or ''}
-    payload['request_fields'] = normalized
+    payload = birth_payload(ranch, values, responsible, evidence_pending=not bool(files),
+        resolve_person=lambda public_id: require_responsible(ranch_id, public_id))
     try:
         birth_id, version, op = create_birth_atomic(author=actor, device_id=device_id, ranch=ranch, mother=stay.animal,
-            payload=payload, operation_id=values['operation_id'], reservation_id=values.get('reservation_id'))
+            payload=payload, operation_id=values['operation_id'], reservation_id=values.get('reservation_id'),
+            request_fingerprint=fingerprint)
     except BirthDomainError as exc:
         from apps.core.exceptions import AnimalFolioConflict, StateConflict
         if exc.code == 'ANIMAL_FOLIO_CONFLICT':
