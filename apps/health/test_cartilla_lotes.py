@@ -287,6 +287,8 @@ class LoteSanitarioTests(Escenario, TestCase):
         self.assertEqual(len(card), 1)
         self.assertEqual((card[0]['cantidad'], card[0]['unidad'], card[0]['tipo']), (2.5, 'mL', 'TREATMENT'))
         self.assertEqual((card[0]['actor_id'], card[0]['responsable_id']), (created['actor_id'], created['responsable_id']))
+        self.assertEqual((card[0]['created_at'], card[0]['updated_at']), (created['created_at'], created['updated_at']))
+        self.assertTrue(card[0]['created_at'].endswith('Z'))
         event = Auditoria.objects.get(resource_type='HealthApplication')
         self.assertEqual((event.actor, event.responsable, event.effective_date), (self.worker, self.vet, date(2026, 11, 15)))
 
@@ -316,6 +318,27 @@ class LoteSanitarioTests(Escenario, TestCase):
         self.assertEqual((TreatmentBatch.objects.count(), HealthApplication.objects.count()), (0, 0))
         self.assertFalse(Operacion.objects.filter(kind__in=('TREATMENT_BATCH_CREATE', 'TREATMENT_CREATE')).exists())
 
+    def test_correccion_administrativa_devuelve_acuse_y_audita_al_nuevo_responsable(self):
+        self.post(self.lote())
+        treatment = HealthApplication.objects.get(animal=self.a)
+        url = f'{self.treatments(self.a)}{treatment.pk}/corrections/'
+        correction = {'operation_id': str(uuid4()), 'base_version': 1, 'motivo': 'Aplicó otra persona; se corrige',
+                      'responsable_id': str(self.worker.public_id)}
+        response = self.owner_client.post(url, correction, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual((body['data']['responsable_id'], body['data']['actor_id'], body['data']['version']),
+                         (str(self.worker.public_id), str(self.worker.public_id), 2))
+        self.assertEqual((body['meta']['receipt']['status'], body['meta']['receipt']['resource_id'],
+                          body['meta']['receipt']['resource_version']), ('CONFIRMED', str(treatment.pk), 2))
+        event = Auditoria.objects.get(resource_type='HealthApplication', action='CORRECT')
+        self.assertEqual((event.actor, event.responsable, event.before_version, event.after_version, event.effective_date),
+                         (self.owner, self.worker, 1, 2, date(2026, 11, 15)))
+        self.assertEqual([change['field'] for change in event.changes], ['responsable_id', 'version'])
+        again = self.owner_client.post(url, correction, format='json')
+        self.assertEqual((again.status_code, again.json()['data'], again.json()['meta']['receipt']),
+                         (200, body['data'], body['meta']['receipt']))
+
     def test_trabajador_no_corrige_la_cartilla_clinica(self):
         data = self.post(self.lote())['data']
         treatment = HealthApplication.objects.get(animal=self.a)
@@ -326,9 +349,28 @@ class LoteSanitarioTests(Escenario, TestCase):
         self.assertEqual((treatment.version, float(treatment.amount)), (1, 2.5))
         self.assertEqual(self.owner_client.get(f'{self.batches}{data["id"]}/').json()['data']['cantidad'], 2.5)
 
-    def test_dueno_sin_acreditacion_tampoco_registra_retiro(self):
+    def test_dueno_no_registra_retiro_porque_su_perfil_no_valida_clinicamente(self):
         self.error(self.owner_client.post(self.batches, self.lote(retiro_carne_dias=30), format='json'), 403, 'PERMISSION_DENIED')
+        self.error(self.owner_client.post(self.treatments(self.a), self.sanidad(retiro_carne_dias=30), format='json'), 403, 'PERMISSION_DENIED')
         self.nothing_saved()
+
+    def test_retiro_nulo_es_desconocido_y_no_queda_verificado(self):
+        # Capturista: null equivale a ausente; no valida nada y no se le rechaza.
+        data = self.post(self.lote(retiro_carne_dias=None, retiro_leche_dias=None))['data']
+        self.assertEqual((data['retiro_carne_dias'], data['retiro_leche_dias']), (None, None))
+        response = self.worker_client.post(self.treatments(self.b), self.sanidad(retiro_carne_dias=None), format='json')
+        self.assertEqual(response.status_code, 201, response.content)
+        # Veterinaria: tampoco firma un retiro que no declaró.
+        self.post(self.lote(retiro_carne_dias=None, retiro_leche_dias=None), client=self.vet_client)
+        self.assertEqual(HealthApplication.objects.count(), 5)
+        self.assertFalse(HealthApplication.objects.exclude(withdrawal_verified_by=None).exists())
+        self.assertFalse(TreatmentBatch.objects.exclude(withdrawal_verified_by=None).exists())
+        status = self.owner_client.get(self.treatments(self.a)).json()['meta']['retiro']
+        self.assertEqual((status['CARNE']['estado'], status['LECHE']['estado']), ('NOT_VERIFIED', 'NOT_VERIFIED'))
+        # Con un destino declarado y el otro desconocido, firma el declarado.
+        partial = self.post(self.lote(fecha_efectiva='2026-11-16', retiro_carne_dias=30, retiro_leche_dias=None), client=self.vet_client)['data']
+        self.assertEqual((partial['retiro_carne_dias'], partial['retiro_leche_dias']), (30, None))
+        self.assertEqual(TreatmentBatch.objects.get(pk=partial['id']).withdrawal_verified_by, self.vet)
 
     def test_veterinaria_acreditada_registra_retiro_en_lote(self):
         data = self.post(self.lote(retiro_carne_dias=30, retiro_leche_dias=0), client=self.vet_client)['data']
@@ -512,8 +554,20 @@ class LoteSanitarioTests(Escenario, TestCase):
         for _ in range(2):
             body = self.post(data, client=client)
             self.assertEqual(body['meta']['receipt']['status'], 'CONFIRMED')
+            # Sin consulta sanitaria recibe la identidad y el acuse, no el detalle del lote.
+            self.assertEqual(body['data'], {'id': body['meta']['receipt']['resource_id'], 'version': 1})
         self.assertEqual((TreatmentBatch.objects.count(), HealthApplication.objects.count()), (1, 2))
         self.error(client.get(f'{self.batches}{body["data"]["id"]}/'), 403, 'PERMISSION_DENIED')
+
+    def test_quien_pierde_la_consulta_deja_de_recibir_el_detalle_al_reintentar(self):
+        data = self.lote()
+        self.assertIn('animal_ids', self.post(data)['data'])
+        self.worker_link.permissions = ['ranch.read', 'animal.read', 'health.capture']
+        self.worker_link.access_revision += 1
+        self.worker_link.save()
+        again = self.post(data)
+        self.assertEqual(set(again['data']), {'id', 'version'})
+        self.assertEqual(again['meta']['receipt']['status'], 'CONFIRMED')
 
     def test_consulta_del_lote_respeta_permiso_y_ambito(self):
         batch_id = self.post(self.lote())['data']['id']
@@ -568,13 +622,24 @@ class LoteSanitarioTests(Escenario, TestCase):
 
     # --- Restricciones en la base -------------------------------------------------------------
 
-    def _batch(self):
-        return TreatmentBatch.objects.create(ranch=self.ranch, product=self.product, effective_date=date(2026, 11, 15),
+    def _batch(self, ranch=None):
+        return TreatmentBatch.objects.create(ranch=ranch or self.ranch, product=self.product, effective_date=date(2026, 11, 15),
             responsible=self.vet, amount=1, unit='mL', route='SC', reason='Lote sintético de restricciones')
 
     def _application(self, animal, stay):
         return HealthApplication.objects.create(animal=animal, stay=stay, product=self.product,
             effective_date=date(2026, 11, 15), responsible=self.vet, amount=1, unit='mL', route='SC', reason='Aplicación sintética')
+
+    def _member(self, batch, **fields):
+        fields.setdefault('ranch', batch.ranch)
+        return TreatmentBatchMember.objects.create(batch=batch, **fields)
+
+    def _rejected(self, batch, **fields):
+        """La base rechaza la fila; las referencias compuestas son diferidas y se fuerzan aquí."""
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self._member(batch, **fields)
+            with connection.cursor() as cursor:
+                cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
 
     def test_base_rechaza_participaciones_incoherentes(self):
         batch = self._batch()
@@ -588,31 +653,41 @@ class LoteSanitarioTests(Escenario, TestCase):
                                             application=application, reason='Excluido por indicación sintética'),
         }
         for label, fields in cases.items():
-            with self.subTest(caso=label), self.assertRaises(IntegrityError), transaction.atomic():
-                TreatmentBatchMember.objects.create(batch=batch, **fields)
-        TreatmentBatchMember.objects.create(batch=batch, animal=self.a, stay=self.stay_a, inclusion_status='INCLUDED', application=application)
-        with self.assertRaises(IntegrityError), transaction.atomic():
-            TreatmentBatchMember.objects.create(batch=batch, animal=self.a, stay=self.stay_a,
-                inclusion_status='EXCLUDED', reason='El mismo animal dos veces en el lote')
+            with self.subTest(caso=label):
+                self._rejected(batch, **fields)
+        # La misma fila, coherente, sí entra: los rechazos de arriba son por la regla y no por otro dato.
+        self._member(batch, animal=self.a, stay=self.stay_a, inclusion_status='INCLUDED', application=application)
+        self._member(batch, animal=self.b, stay=self.stay_b, inclusion_status='EXCLUDED', reason='Excluido por indicación sintética')
+        with connection.cursor() as cursor:
+            cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+        self._rejected(batch, animal=self.a, stay=self.stay_a, inclusion_status='EXCLUDED', reason='El mismo animal dos veces en el lote')
         with self.assertRaises(IntegrityError), transaction.atomic():
             TreatmentBatch.objects.create(ranch=self.ranch, product=self.product, effective_date=date(2026, 11, 15),
                 responsible=self.vet, amount=0, unit='mL', route='SC', reason='Dosis cero')
 
-    def test_base_rechaza_estancia_de_otro_animal(self):
+    def test_base_rechaza_referencias_que_no_son_del_mismo_animal_estancia_o_rancho(self):
+        other_owner, other_ranch = ranch_with_owner('Rancho ajeno sintético')
+        foreign, foreign_stay = animal_in(other_ranch, other_owner, 'X-1')
         batch = self._batch()
-        with self.assertRaises(IntegrityError), transaction.atomic():
-            TreatmentBatchMember.objects.create(batch=batch, animal=self.b, stay=self.stay_a,
-                inclusion_status='EXCLUDED', reason='Estancia que no es del animal')
-            with connection.cursor() as cursor:
-                cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+        reason = 'Excluido por indicación sintética'
+        cases = {
+            'estancia de otro animal': dict(animal=self.b, stay=self.stay_a, inclusion_status='EXCLUDED', reason=reason),
+            'estancia de otro rancho': dict(animal=foreign, stay=foreign_stay, inclusion_status='EXCLUDED', reason=reason),
+            'rancho distinto al del lote': dict(ranch=other_ranch, animal=foreign, stay=foreign_stay,
+                                                inclusion_status='EXCLUDED', reason=reason),
+            'aplicación de otro animal': dict(animal=self.b, stay=self.stay_b, inclusion_status='INCLUDED',
+                                              application=self._application(self.a, self.stay_a)),
+        }
+        for label, fields in cases.items():
+            with self.subTest(caso=label):
+                self._rejected(batch, **fields)
+        self.assertEqual(TreatmentBatchMember.objects.count(), 0)
 
     def test_una_aplicacion_pertenece_a_un_solo_lote(self):
         first, second = self._batch(), self._batch()
         application = self._application(self.a, self.stay_a)
-        TreatmentBatchMember.objects.create(batch=first, animal=self.a, stay=self.stay_a, inclusion_status='INCLUDED', application=application)
-        with self.assertRaises(IntegrityError), transaction.atomic():
-            TreatmentBatchMember.objects.create(batch=second, animal=self.a, stay=self.stay_a,
-                inclusion_status='INCLUDED', application=application)
+        self._member(first, animal=self.a, stay=self.stay_a, inclusion_status='INCLUDED', application=application)
+        self._rejected(second, animal=self.a, stay=self.stay_a, inclusion_status='INCLUDED', application=application)
 
 
 class LoteSanitarioConcurrenteTests(Escenario, TransactionTestCase):

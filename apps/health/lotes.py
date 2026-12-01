@@ -80,9 +80,9 @@ def create_batch(actor, ranch, values):
     applications = [HealthApplication(**metadata(actor), animal_id=identity, stay=stays[identity], **common)
                     for identity in included]
     HealthApplication.objects.bulk_create(applications, batch_size=CHUNK)
-    members = [TreatmentBatchMember(**metadata(actor), batch=batch, animal_id=row.animal_id, stay=row.stay,
+    members = [TreatmentBatchMember(**metadata(actor), batch=batch, ranch=ranch, animal_id=row.animal_id, stay=row.stay,
                                     inclusion_status=INCLUDED, application=row) for row in applications]
-    members += [TreatmentBatchMember(**metadata(actor), batch=batch, animal_id=item['animal_id'],
+    members += [TreatmentBatchMember(**metadata(actor), batch=batch, ranch=ranch, animal_id=item['animal_id'],
                                      stay=stays[item['animal_id']], inclusion_status=EXCLUDED, reason=item['motivo'])
                 for item in excluded]
     TreatmentBatchMember.objects.bulk_create(members, batch_size=CHUNK)
