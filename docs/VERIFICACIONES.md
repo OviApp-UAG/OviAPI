@@ -120,75 +120,85 @@ La verificación reproducible es `python tools/verificar.py --concurrencia hilos
 con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
 queda acreditado por una ejecución con hilos en Windows.
 
-## API-027 · Posibles duplicados de parto
+## API-020 · Evidencias privadas y archivos pendientes
 
-[OviAPI #57](https://github.com/OviApp-UAG/OviAPI/issues/57) aplica REGLAS 3.5 sobre la ruta real de partos y agrega las rutas `duplicate-reviews` de DOC-002 §1.6.6. El comportamiento y los límites están en el README, «API-027 · Posibles duplicados de parto».
+[OviAPI #25](https://github.com/OviApp-UAG/OviAPI/issues/25) implementa las rutas `files/` de
+DOC-002 §1.6.12 conforme a ADR-006: carga `multipart` de JPEG, PNG y WebP reales de hasta
+5,000,000 bytes, consulta y enlace temporal de S3 de máximo 300 segundos. El detalle está en
+el README, «API-020: evidencias privadas y archivos pendientes».
 
-```powershell
-python manage.py test apps.reproduction.test_duplicados --noinput
+```bash
+python manage.py makemigrations --check --dry-run
+python manage.py test apps.storage --noinput
 ```
 
-Las pruebas usan las vistas reales, sesiones reales (`authenticate_client`) y PostgreSQL. Los datos son sintéticos.
+`apps/storage/test_evidencias.py` corre contra PostgreSQL con las vistas reales y sesiones
+JWT. El almacén es `AlmacenMemoria`, que imita la escritura condicional y las versiones de S3
+y permite provocar fallos; `AlmacenS3` se comprueba contra el modelo de servicio de botocore.
+**Ninguna prueba toca un bucket real.**
 
 | Comprobación | Casos | Esperado |
 |---|---|---|
-| Segundo envío del mismo parto | A-11, RF-06, RF-16 | 202 `UNDER_REVIEW` / `POSSIBLE_DUPLICATE`; ninguna fila nueva de parto, cría, animal, estancia o folio; `inventory/` devuelve los mismos vivos |
-| Bases de coincidencia | REGLAS 3.5 | Misma gestación con otra fecha: posible duplicado (`PREGNANCY`). Misma madre y fecha sin gestación: `MOTHER_DATE`. Otra fecha sin gestación, otra madre o primer parto anulado: parto nuevo |
-| Primer envío todavía en revisión | REGLAS 3.2, 3.5 | En un rancho afiliado sin gestación, la segunda captura apunta a la primera, que espera a la asociación; ninguna crea animales |
-| Lista de posibles duplicados | RF-19, ADR-003, ADR-008 | Propuesta, primer envío, instantes y acuse con la forma de ADR-005; filtro por estado; parámetro, orden o página inválidos 400 (nunca 500); la consulta no escribe y hace el mismo número de consultas con 1 revisión que con 8 de 4 primeros envíos |
-| `LINK_DUPLICATE` | A-11, RF-19, ADR-005 | El primer parto conserva versión y crías; la captura queda `REJECTED` y su acuse apunta al primer parto; 1 evento `RESOLVE` con motivo, responsable y versiones 1 → 2; repetir la captura devuelve `400` con `ALREADY_EXISTS` sin escribir |
-| `ADMIT_DISTINCT` | A-11, RF-06, ADR-005 | 1 parto y 2 crías nuevos a nombre de quien capturó; `BIRTH_CREATED` de esa cuenta y `RESOLVE` de quien resolvió; repetir la captura devuelve `201` con ese parto, sin otra alta |
-| `ADMIT_DISTINCT` con revisión institucional pendiente | REGLAS 3.2/3.3 | No crea parto; la captura sigue `UNDER_REVIEW` con `INSTITUTIONAL_REVIEW` |
-| Repetición de la resolución | ADR-005, RNF-07 | Mismo `operation_id`: mismo resultado y cero filas nuevas; con otro contenido, `409 IDEMPOTENCY_CONFLICT`; otra operación sobre una revisión resuelta, `409 STATE_CONFLICT` |
-| Versiones revisadas | RF-19, ADR-005, DOC-002 §1.6.1 | Con `first_resource_version` o `base_version` que ya cambiaron, `409 VERSION_CONFLICT` y nada cambia |
-| Captura que ya no puede admitirse | RF-06, ADR-004 | Folio ocupado `409 ANIMAL_FOLIO_CONFLICT`; gestación con parto, catálogo retirado o responsable que ya no está vigente `409 STATE_CONFLICT`; la revisión sigue pendiente |
-| Autoridad | REGLAS 3.5, ADR-004 | Independiente: dueño 200, trabajadora 403, cuenta ajena 404, sin sesión 401. Afiliado: administración de la asociación 200, dueño 403, otra asociación 404, quien capturó 403. Salida pendiente sigue siendo afiliado; afiliación terminada, no |
-| Entrada estricta | ADR-002, ADR-008 | Motivo corto o nulo, decisión fuera del catálogo, versión no entera, campo desconocido o dato faltante: 400 sin escribir |
-| Reversión | RNF-07, RNF-08 | Si la auditoría falla después de crear el parto admitido: 500 y ninguna fila nueva; la revisión y el acuse quedan como estaban |
-| Restricciones de la base | DOC-003 §1.7.13 | PostgreSQL rechaza estado o decisión desconocidos, dos primeros envíos, una decisión sin responsable, fecha, motivo y versión, una captura confirmada sin parto y un duplicado enlazado con parto propio |
-| Paso de datos de la migración | — | Una revisión previa recibe su primer parto y su marca institucional sin cambiar de versión; una captura ilegible se queda igual |
-| Seis capturas simultáneas del mismo parto | A-11, RNF-07, SRS §1.3.1 | Con una conexión real por petición: exactamente 1 × 201 y 5 × 202; 1 parto, 1 cría y 5 revisiones que apuntan a ese parto |
-| Resoluciones simultáneas | RF-19, RNF-07 | Seis decisiones distintas a la vez: 1 × 200 y 5 × `409 STATE_CONFLICT`, 1 evento `RESOLVE`. La misma resolución seis veces a la vez: 6 × 200 iguales, 1 parto admitido. Una resolución y cuatro capturas nuevas a la vez en el mismo rancho: 200 y 4 × 202, sin interbloqueo |
+| Foto de parto fallida y después agregada | A-12, RF-06, REGLAS 3.5, RNF-07 | Con el almacén caído: 503 con `Retry-After`, archivo `UPLOADING`, las dos crías siguen `EVIDENCE_PENDING` con la misma versión y no hay acuse. Al reintentar la misma petición: 201, las mismas dos crías `COMPLETE`, un vínculo con el parto, ningún parto ni animal nuevo. Repetirla otra vez devuelve lo mismo sin otra escritura |
+| Compra pendiente de evidencia | A-12, RF-05, REGLAS 5.1 | Ficha `PROVISIONAL` con faltante `evidence_ids`; al subir la foto, faltante `RESOLVED`, ficha `COMPLETE`, versión +1, misma ficha y estancia |
+| No se fuerza `COMPLETE` | DOC-003 §1.7.13 | Con otro faltante pendiente la ficha sigue `PROVISIONAL`; una foto `ANIMAL` no completa una cría pendiente de la evidencia del parto |
+| Bytes guardados y respuesta perdida; fallo de la base al confirmar | ADR-006, RNF-07 | Archivo `UPLOADING` con su objeto; el reintento adopta el objeto sin reescribirlo: 1 escritura, 1 vínculo |
+| Objeto previo que no es de esta carga | ADR-006 | 503; el objeto no se adopta ni se sobrescribe y el archivo sigue `UPLOADING` |
+| Ocho envíos simultáneos de la misma carga | ADR-005, ADR-006, RNF-07 | Ocho 201 idénticos; 1 archivo, 1 objeto, 1 vínculo, 1 acuse, 2 eventos `LINK_EVIDENCE` de ficha |
+| Tres fotos distintas del mismo parto a la vez | RNF-07 | Tres 201; cada cría queda con 3 evidencias y su versión sube exactamente 3 |
+| Límite exacto | ADR-006 | 5,000,000 bytes: 201. 5,000,001: 413 sin archivo ni acuse. Petición muy grande: 413 por `Content-Length` |
+| Tipo falso | ADR-006, REGLAS 6.2 | GIF, PDF, SVG, HTML, ejecutable y texto enviados como `foto.jpg`/`image/jpeg`: 415, archivo `REJECTED`, acuse rechazado; repetir da 415; el mismo `file_id` con otros bytes da 409 |
+| Contenido ilegible, huella incorrecta y dimensiones excesivas | ADR-006 | 400 `VALIDATION_ERROR` en `file` o en `sha256`; nada se escribe en el almacén; la ficha sigue pendiente. El acuse rechazado conserva código, mensaje e incidencias |
+| Fallo técnico al procesar | ADR-005, ADR-006 | Falta de memoria o error al reescribir: 500 sin archivo ni acuse; la misma identidad se acepta después |
+| Ubicación eliminada | ADR-006, REGLAS 6.2 | El JPEG de entrada trae GPS, marca y orientación EXIF; el objeto guardado no tiene EXIF ni la marca, conserva los píxeles ya orientados y su huella difiere de la de entrada. Igual con textos de PNG y EXIF de WebP |
+| Identidad repetida | ADR-005, ADR-006 | Mismo `file_id` y contenido con otra operación: mismo archivo, sin otro vínculo. Otros bytes, otro registro, otro propósito u otra operación reutilizada: 409 `IDEMPOTENCY_CONFLICT` |
+| Otro rancho | RNF-02, A-03 | Consultar o pedir el enlace de un archivo ajeno, y cargar sobre un registro ajeno, devuelven el mismo 404 que uno inexistente, sin dejar filas ni emitir enlaces. Cargar a un registro propio con un `file_id` ajeno devuelve 409 `IDEMPOTENCY_CONFLICT` y el archivo sigue siendo de su rancho |
+| Traslado y anulación de la estancia | RNF-02, ADR-006 | Tras el traslado, el origen conserva la consulta y el destino recibe 404 de la evidencia cargada en el origen; la evidencia nueva solo se adjunta en el destino; con la estancia de origen anulada, el origen recibe 404 |
+| Permiso del registro y su retiro | RNF-02, ADR-006 | Con `birth.read` se consulta y se obtiene enlace pero no se adjunta (403); sin `birth.read`, 403; con el vínculo revocado, 404 y ningún enlace nuevo. Una carga en curso solo la ve su autor |
+| Enlace temporal | REGLAS 6.2, ADR-006 | `url`, `expires_at`, `file_id`, `version`; vigencia de 300 s; `Cache-Control: no-store`; firmado con la versión confirmada del objeto; no cambia la versión del archivo |
+| Respuestas sin ubicación | Issue #25, DOC-003 §1.7 | Ni la carga ni la consulta ni la auditoría contienen la clave del objeto o la versión de S3 |
+| Restricciones y disparador | DOC-003 §1.7.13 | SQL directo no puede cambiar la clave, la huella de entrada, el propósito ni la identidad; ni reescribir o borrar un archivo `AVAILABLE`; un vínculo sin destino o con dos se rechaza |
+| `AlmacenS3` | ADR-006 | `put_object` con `IfNoneMatch='*'`, `ChecksumSHA256`, metadato de entrada y `CacheControl: private`; 412 y 409 condicionales no sobrescriben; `head_object` con `ChecksumMode`; URL SigV4 con `versionId` y `X-Amz-Expires` de 300 aunque se pidan 900 |
+| Configuración | ADR-006 | `EVIDENCE_URL_TTL_SECONDS` fuera de 1–300 y el almacén de pruebas impiden arrancar; sin almacén, 503 y ficha pendiente |
 
 ### Cómo se sabe que estas pruebas detectan fallos
 
-El 2026-12-01 se quitó un control a la vez en el árbol de trabajo (cada archivo se restauró al terminar su corrida) y se corrió `manage.py test apps.reproduction.test_duplicados` en Windows 11 con Python 3.13.7 y PostgreSQL 17.12. Los 24 casos terminaron con código 1; con todos los controles en su lugar, las 41 pruebas pasan.
+El 2026-11-30, sobre `9ec722f`, se quitó un control a la vez en el árbol de trabajo (cada
+archivo se restauró enseguida) y se corrió `manage.py test apps.storage`. Los 30 casos
+terminaron con código 1:
 
-| Control quitado | Lo detectó |
+| Control quitado | Pruebas que fallan |
 |---|---|
-| Detección: no se busca el primer envío | Código 1 (fallas: 36): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_admitir_con_un_folio_ya_ocupado_no_cambia_nada_y_despues_se_puede_enlazar` y 34 más |
-| Detección: no se compara la gestación | Código 1 (fallas: 2): `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no`, `test_la_misma_gestacion_con_otra_fecha_tambien_es_posible_duplicado` |
-| Detección: una captura en revisión no cuenta como primer envío | Código 1 (fallas: 2): `test_enlazar_a_una_captura_en_revision_no_inventa_un_parto`, `test_sin_gestacion_el_primer_envio_es_la_captura_que_espera_a_la_asociacion` |
-| Detección: un parto anulado cuenta como primer envío | Código 1 (fallas: 1): `test_un_parto_anulado_no_es_primer_envio` |
-| Captura: la revisión no guarda la necesidad institucional | Código 1 (fallas: 1): `test_sin_gestacion_el_primer_envio_es_la_captura_que_espera_a_la_asociacion` |
-| Autoridad: en afiliados decide el dueño (se ignora la afiliación) | Código 1 (fallas: 4, errores: 2): `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no`, `test_enlazar_a_una_captura_en_revision_no_inventa_un_parto` y 4 más |
-| Autoridad: no se exige ser dueño en un rancho independiente | Código 1 (fallas: 1): `test_solo_el_dueno_ve_y_resuelve_en_un_rancho_independiente` |
-| Autoridad: quien capturó puede resolver su captura | Código 1 (fallas: 1): `test_quien_capturo_no_resuelve_su_propia_captura_aunque_sea_de_la_asociacion` |
-| Lista: no se comprueba la autoridad | Código 1 (fallas: 4): `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no`, `test_salida_pendiente_sigue_siendo_afiliado_y_afiliacion_terminada_ya_no` y 1 más |
-| Resolución: no se comprueba la versión del primer envío | Código 1 (errores: 1): `test_si_el_primer_parto_cambio_hay_que_revisar_su_version_actual` |
-| Resolución: una revisión resuelta se puede volver a decidir | Código 1 (fallas: 2): `test_resoluciones_simultaneas_distintas_solo_aplican_una`, `test_una_resolucion_no_se_reabre` |
-| Resolución: admite revisiones que no son posible duplicado | Código 1 (errores: 1): `test_una_captura_solo_institucional_no_aparece_ni_se_resuelve_como_duplicado` |
-| Resolución: no se limita al rancho de la ruta | Código 1 (fallas: 1): `test_la_revision_de_otro_rancho_o_inexistente_no_se_encuentra` |
-| Resolución: admitir aprueba también la excepción institucional | Código 1 (fallas: 1): `test_sin_gestacion_el_primer_envio_es_la_captura_que_espera_a_la_asociacion` |
-| Resolución: el parto admitido queda a nombre de otra cuenta (el dueño) | Código 1 (fallas: 1): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora` |
-| Resolución: el acuse de la captura no cambia | Código 1 (fallas: 3): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura` y 1 más |
-| Resolución: no se comprueba la versión de la revisión (base_version) | Código 1 (errores: 1): `test_si_la_revision_cambio_hay_que_revisar_su_version_actual` |
-| Resolución: al admitir no se vuelve a comprobar al responsable | Código 1 (errores: 1): `test_admitir_vuelve_a_comprobar_al_responsable_de_la_captura` |
-| Resolución: el rechazo no deja su error en el acuse guardado | Código 1 (fallas: 1): `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura` |
-| Lista: el orden del cliente llega sin traducir a la consulta | Código 1 (errores: 1): `test_la_lista_filtra_por_estado_y_rechaza_parametros_desconocidos` |
-| Lista: el acuse no trae la identidad de la operación | Código 1 (fallas: 4): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura` y 2 más |
-| Resolución: sin auditoría | Código 1 (fallas: 5, errores: 1): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora`, `test_con_gestacion_y_en_el_mes_la_asociacion_resuelve_y_el_dueno_no` y 4 más |
-| Repetición: la captura enlazada vuelve a responder 202 | Código 1 (fallas: 1, errores: 1): `test_enlazar_el_duplicado_conserva_el_primer_parto_y_rechaza_la_captura`, `test_repetir_la_captura_enlazada_devuelve_el_rechazo_sin_ejecutar_nada` |
-| Repetición: la captura admitida sigue respondiendo 202 | Código 1 (fallas: 1): `test_admitir_como_distinto_guarda_el_parto_de_la_captura_con_su_autora` |
-
-Quitar el bloqueo del rancho de `resolve` no se probó por separado: la fila de la revisión también se bloquea (`select_for_update`) y por sí sola ya impide dos decisiones.
-
-### Qué no cubre
-
-- **La consolidación de dos fichas del mismo animal (A-14) no se implementó**: depende de las solicitudes de corrección de API-025 y API-026 (ver «Casos pendientes»).
-- Estas comprobaciones corren en la suite de pruebas, con hilos y una conexión por petición, no bajo el servidor del ensayo de concurrencia. La ruta real de partos entra al ensayo con API-021, que trae su autenticación y sus datos sintéticos; no se duplicaron aquí.
-- La autoridad del técnico evaluador no se prueba porque hoy no puede llegar a estas rutas (README, «Límites y pendientes»).
-- `meta.receipt` y la consulta del acuse por `sync/operations/` no existen en `testing`; el acuse se comprueba en la fila `Operacion` de la captura, en `captura.receipt` y al repetir el envío.
+| Comprobación del objeto previo (entrada, huella y versión) | Bucket sin versionado; objeto previo de otra entrada (2 fallas) |
+| Permiso de consulta del registro asociado | Otro rancho; permiso y su retiro; traslado (3) |
+| Permiso de adjuntar sobre el rancho del parto | Otro rancho; permiso y su retiro (2) |
+| Carga sin vínculo visible solo para su autor | Carga en curso (1) |
+| Reescritura sin metadatos (se guarda lo recibido) | Ubicación eliminada; metadatos de PNG y WebP; fallo técnico (5) |
+| Orientación aplicada a los píxeles | Ubicación eliminada (1) |
+| Tablas de cuantización del JPEG original | JPEG ya comprimido no se infla (3 subpruebas) |
+| Fallo técnico separado del rechazo de contenido | Fallo técnico no durable (2) |
+| Firma de tipo admitido | Tipo falso; rechazos (7) |
+| Límite explícito de píxeles | Dimensiones excesivas, por la ruta y en el módulo (1 falla y 2 errores) |
+| Registro todavía en el rancho del archivo | Traslado y anulación de la estancia (1) |
+| Acuse propio de otra operación sobre una carga rechazada | Tipo falso (6 errores) |
+| Región obligatoria para firmar | Configuración de S3 (1) |
+| Límite de 5,000,000 bytes | Límite exacto (1 error) |
+| Rechazo de campos repetidos | Petición estricta (1) |
+| Comparación de la huella declarada | Huella incorrecta (1 error) |
+| Identidad de la carga (mismo `file_id`, otro contenido) | Tipo falso, tramo de corrección con el mismo `file_id` (1) |
+| Huella de la operación (misma `operation_id`, otro contenido) | Identidad repetida (1 error) |
+| Completitud calculada (se fuerza `COMPLETE`) | Otros faltantes (1) |
+| Evidencia de parto exigida para la cría pendiente | Foto de ficha no sustituye la del parto (1) |
+| Registro vigente (parto anulado) | Parto anulado; repetición tras anular (1 falla y 1 error) |
+| Enlace solo para archivo disponible y vinculado | Tipo falso; carga en curso (7) |
+| `Cache-Control: no-store` del enlace | Enlace temporal (1 error) |
+| Tope de 300 s al firmar | URL firmada de `AlmacenS3` (1) |
+| Versión del objeto en el enlace | URL firmada de `AlmacenS3` (3 errores) |
+| Escritura condicional `If-None-Match` | `put_object` contra el modelo de botocore (1 error) |
+| Tope de 300 s en la configuración | Vigencia de enlaces (1) |
+| Almacén de pruebas rechazado por configuración | Configuración (1) |
+| Disparador de inmutabilidad (quitado de la migración) | Clave e identidad; archivo disponible (11) |
+| Estado `AVAILABLE` exigido en `evidence_ids` | Alta con archivo en carga (1) |
 
 ## Ensayo de concurrencia
 
@@ -375,9 +385,12 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Mantenimiento excepcional y disociación de la auditoría (REGLAS 7.1) | No hay vía para saltarse los disparadores; requerirá un procedimiento propio con su rastro |
 | Roles de base de datos separados (migración y ejecución) | El rol de ejecución no debe ser superusuario, ni dueño de `core_auditoria` ni de sus funciones, ni tener `TRUNCATE` sobre tablas que la referencien o que ella referencie. Tarea de OPS; el ensayo lo informa |
 | Hecho y auditoría en bloques atómicos distintos | `set_rollback` solo alcanza el bloque en curso: si alguien aísla la auditoría en un `atomic()` interno y captura el error, el hecho se confirma sin rastro. Regla de uso fijada con una prueba, no garantía técnica |
-| A-14: consolidar dos fichas del mismo animal (tercer criterio de API-027) | DOC-002 la define como solicitud `ANIMAL_CONSOLIDATION` de `correction-requests`; esas rutas y su resolución son de API-025 y API-026 y no existen |
-| A-11 bajo el servidor del ensayo, con `duplicate-reviews` | El ensayo no entra a la ruta real de partos: su autenticación y sus datos sintéticos llegan con API-021. API-027 lo comprueba en la suite con una conexión real por petición |
-| Resolución de duplicados por el técnico evaluador | El catálogo 1.0 de API-009 no le concede `correction.resolve` y las rutas de dominio no reciben su ámbito delegado |
+| Carga, consulta y descarga contra un bucket S3 real (API-020) | No hay bucket ni credenciales. La escritura condicional, la huella de `head_object`, el versionado y la descarga con el enlace se comprobaron contra un almacén en memoria y contra el modelo de servicio de botocore, no contra AWS |
+| RNF-05: envío de foto de 5 MB en ≤40 s | Requiere el bucket real y la conexión especificada; corresponde a OPS-010 |
+| Vencimiento real de un enlace a los 300 s y enlace ya emitido tras retirar el permiso (API-020) | Requiere el bucket real; aquí se comprueba el parámetro firmado y que no se emiten enlaces nuevos |
+| Limpieza de objetos huérfanos tras 24 horas (ADR-006) | No se implementó el proceso de mantenimiento |
+| Foto pendiente por `sync/operations/` y canal restringido (A-12 sin conexión) | No existe esa ruta ni el «acuse propio» de `POST files/` |
+| Lista de pendientes, recordatorio y escalación de la evidencia faltante (REGLAS 3.5) | No existen esas rutas ni las notificaciones |
 
 ## Defectos encontrados en otros componentes
 
@@ -429,9 +442,9 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 | 2026-11-23 01:43 | Merge de la rama de API-005 corregida (`0665563`, que ya trae `testing`) en la de API-055, más el ajuste de la revisión del PR #71 (hora efectiva del parto en la bitácora), sin commit; copia limpia sin `.env` (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 272 ejecutadas, 3 omitidas (las que consultan git). Ensayo: 27 pasan, 17 pendientes, 1 informativa; 2 procesos × 2 hilos. Auditoría del parto reenviado: 1 evento `BIRTH_CREATED` con hora efectiva `2026-11-10T18:00:00Z`, la misma que el parto en la base. Mismo teléfono en disputa: 1×200, 1×409 y 6×400. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261123-014301.md) |
 | 2026-11-23 01:43 | La misma, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Pruebas: 275 ejecutadas, 0 omitidas. Ensayo: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261123-014356.md) |
 | 2026-11-23 01:50 | La misma, quitando a propósito `hora_efectiva=birth.effective_time` de `create_birth_atomic` (se restauró enseguida) | Windows 11, igual | `manage.py test core.test_audit.PartoYAltasAuditadasTests` | Código 1: falla `test_hora_efectiva_conocida_es_el_mismo_instante_en_el_parto_y_en_la_bitacora`; las otras 5 pasan |
-| 2026-12-01 05:38–05:55 | Rama de API-027 con la revisión independiente ya atendida, sin commit; un control quitado a la vez (cada archivo se restauró al terminar su corrida) | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `manage.py test apps.reproduction.test_duplicados` | Código 1 en los 24 casos; ver «API-027», «Cómo se sabe que estas pruebas detectan fallos» |
-| 2026-12-01 06:10 | `f5b99e9` (rama `feature/luis_api027`: API-027 sobre `testing` `b365419`), sin cambios sin commit | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos`, con las variables del flujo de CI y una base propia | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero (incluye `core.0013_revision_duplicados_parto`). Pruebas: 640 ejecutadas, 0 omitidas; 41 son de API-027. Ensayo en modo `hilos`: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261201-061023.md) |
-| 2026-12-01 06:20 | La misma (`f5b99e9`), con el árbol montado en el contenedor, sin `.env` ni git (la evidencia dice commit `None`) | Docker Desktop sobre WSL 2: `python:3.12-slim` (Python 3.12.16) y `postgres:17` | `python tools/verificar.py --concurrencia gthread`, con las variables del flujo de CI | Código 0. Pasos 1–4b pasan. Pruebas: 637 ejecutadas, 3 omitidas (las que consultan git). Ensayo en modo `gthread` con Gunicorn 27.0.1: 27 pasan, 17 pendientes, 1 informativa; reparto observado 2 procesos × 2 hilos. El ensayo no ejercita `duplicate-reviews` (ver «API-027», «Qué no cubre»). [Evidencia](evidencia/ensayo_concurrencia_gthread_20261201-062039.md) |
+| 2026-11-30 17:25 | `9ec722f` (API-020), quitando un control a la vez en el árbol de trabajo (cada archivo se restauró enseguida) | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `manage.py test apps.storage` | Código 1 en los 30 casos; ver la tabla de API-020 en «Cómo se sabe que estas pruebas detectan fallos» |
+| 2026-11-30 17:44 | `aba6200` (API-020), árbol limpio | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | **Código 1.** Pruebas: 651 ejecutadas, 1 falla: `ensayo.tests.ConductorTests.test_el_entorno_del_ensayo_no_depende_del_env_de_desarrollo`, porque el conductor del ensayo no fijaba las variables `EVIDENCE_*` nuevas de `settings.py`. Además falló el paso 2, pero por la forma de lanzar la corrida y no por el código: las variables de desarrollo (`PRIVACY_NOTICE_VERSION=dev-…`) iban en el entorno del proceso en vez de en un `.env`. El ensayo se omitió |
+| 2026-11-30 18:00 | `c56c211` (API-020, con las variables `EVIDENCE_*` fijadas en el conductor del ensayo), árbol limpio, sin `.env` y con el entorno mínimo del flujo de CI (`DB_*`, clave de Django y `DJANGO_DEBUG=false`) | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero (con `core.0013_evidencias_privadas`) y revertidas a cero. Pruebas: 651 ejecutadas, 0 omitidas (52 de `apps.storage`). Ensayo en modo `hilos`: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261130-181351.md) |
 
 Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin commit; la evidencia del ensayo ya lo incluye.
 
@@ -446,3 +459,4 @@ Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin co
 - La imagen Docker se construyó y se revisó a mano una vez; la prueba automática de `.dockerignore` interpreta sus reglas, no construye la imagen.
 - No mide capacidad: memoria, CPU y latencias bajo carga corresponden a OPS-010.
 - API-055: la inmutabilidad se comprobó con la cuenta de base de datos de desarrollo y de CI, que es dueña de las tablas; con ella `TRUNCATE` y desactivar disparadores siguen siendo posibles. El rastro de permisos, resoluciones y anulaciones se probó con los modelos y el servicio, no por rutas del producto, que no existen.
+- API-020: las evidencias se probaron con `AlmacenMemoria` y con el modelo de servicio de botocore; **nunca contra un bucket**. Los envíos simultáneos se probaron con hilos y conexiones reales de PostgreSQL en `TransactionTestCase`, no bajo Gunicorn ni dentro de `tools/ensayo_concurrencia.py`. La migración `core.0013` se aplicó y se revirtió sobre una base vacía (pasos 4 y 4b); su paso de datos no se probó con filas previas porque ningún servicio anterior las creaba.

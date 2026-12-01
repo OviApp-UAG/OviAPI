@@ -10,7 +10,7 @@ API REST compartida de OviApp para el móvil y el portal de asociación. Base in
 - CORS limitado a los orígenes locales del portal. La autenticación JWT consulta cuenta y sesión en línea; los endpoints nuevos requieren autenticación por defecto.
 - Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
 
-Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. La sesión del administrador no representa el flujo de acceso del móvil.
+Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. Las evidencias privadas y su almacén S3 se describen en «API-020: evidencias privadas y archivos pendientes». La sesión del administrador no representa el flujo de acceso del móvil.
 
 ## Arranque con Docker Desktop
 
@@ -861,6 +861,237 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
   quita el servicio pero la `CHECK` de la base depende de la configuración de
   caracteres de PostgreSQL.
 
+## API-020: evidencias privadas y archivos pendientes
+
+Implementa la carga, la consulta y el acceso temporal a las fotos de evidencia
+([OviAPI #25](https://github.com/OviApp-UAG/OviAPI/issues/25); RF-05, RF-06, RF-07, RNF-02,
+RNF-07; ADR-006 v1.0, DOC-002 §1.6.12, DOC-003 §1.7.6, REGLAS 3.5 y 6.2; A-12). Usa los
+permisos por vínculo de API-009 y las fichas y partos de API-015 que ya están en `testing`.
+El código vive en `apps/storage/`; los modelos conservan la etiqueta `core`.
+
+Regla central: **el registro y su evidencia tienen identidades separadas**. Una foto que
+falla no repite el alta ni cambia la ficha: el parto o la compra siguen siendo el mismo
+registro, pendiente de evidencia, y al llegar la foto se completa ese mismo registro.
+
+### Rutas
+
+Todas exigen Bearer de API-006, usan el envoltorio común y rechazan campos, parámetros y
+valores repetidos que no estén enumerados.
+
+| Ruta bajo `/api/v1/` | Permiso | Entrada | Resultado |
+|---|---|---|---|
+| `POST files/` | El de adjuntar del propósito, sobre el rancho del registro | `multipart/form-data`: `file_id`, `operation_id`, `resource_id`, `purpose`, `sha256`, `file` | 201 con el Archivo `AVAILABLE` |
+| `GET files/{file_id}/` | El de consulta del registro asociado, hoy | Sin filtros | 200 Archivo |
+| `POST files/{file_id}/download/` | El de consulta del registro asociado, hoy | `{}` | 200 `url`, `expires_at`, `file_id`, `version`; `Cache-Control: no-store` |
+
+Archivo es el tipo de DOC-002 §1.6.2.F: `id`, `status` (`UPLOADING`, `AVAILABLE`, `REJECTED`),
+`content_type`, `size_bytes`, `sha256` (huella del objeto almacenado, `null` mientras no hay
+objeto confirmado) y `version`. La carga y la consulta no incluyen la clave del objeto, la
+versión de S3 ni un enlace. La única salida que lleva la ubicación es la URL temporal de
+`download`, que la contiene por construcción; por eso la clave no lleva el rancho ni datos del
+cliente. La auditoría tampoco guarda la clave.
+
+| `purpose` | `resource_id` | Adjuntar | Consultar | Efecto al quedar disponible |
+|---|---|---|---|---|
+| `BIRTH` | Parto | `birth.attach_evidence` | `birth.read` | Vínculo con el parto; la foto queda en las fichas de todas sus crías |
+| `PURCHASE` | Animal | `animal.capture` | `animal.read` | Vínculo con el animal; resuelve su faltante `evidence_ids` |
+| `ANIMAL` | Animal | `animal.capture` | `animal.read` | Igual que `PURCHASE` (foto de ficha) |
+
+`PURCHASE` y `ANIMAL` resuelven el mismo faltante porque el alta de compra ya admite ambos
+propósitos como evidencia (`apps/animals/registration.py`). Para un animal, el rancho es el
+de su estancia más reciente no anulada: la evidencia nueva se adjunta donde está el animal.
+
+El servidor obtiene el rancho del registro, nunca de la petición. Un `resource_id` de otro
+rancho responde el mismo `404 NOT_FOUND` que uno que no existe, y lo mismo al consultar o
+pedir el enlace de un `file_id` ajeno. Con vínculo vigente en el rancho pero sin el permiso,
+la respuesta es `403 PERMISSION_DENIED` (ADR-002). Cargar con un `file_id` que ya existe con
+otro contenido, registro o autor responde `409 IDEMPOTENCY_CONFLICT`, también si el archivo
+es de otro rancho: ADR-006 pide ese código para «otra huella con el mismo identificador».
+
+### Qué se valida
+
+1. **Tamaño.** 5 MB = 5,000,000 bytes, inclusivo, sobre los bytes recibidos del archivo.
+   Una petición mayor que eso más 64 KiB de margen del multipart se rechaza por su
+   `Content-Length` sin leer el cuerpo. `413 PAYLOAD_TOO_LARGE`.
+2. **Huella.** El servidor calcula SHA-256 sobre los bytes recibidos y la compara con
+   `sha256`. `400 VALIDATION_ERROR` en `sha256`.
+3. **Tipo real.** La firma de los bytes debe ser de JPEG, PNG o WebP. El nombre y el
+   `Content-Type` de la parte no se usan. `415 UNSUPPORTED_MEDIA_TYPE` para GIF, PDF, SVG,
+   HTML, ejecutables o texto, aunque se llamen `foto.jpg`.
+4. **Lectura.** Pillow debe decodificar la imagen completa, solo con los decodificadores de
+   esos tres formatos. `400 VALIDATION_ERROR` en `file` (`INVALID_FORMAT`).
+5. **Dimensiones.** El límite de píxeles de Pillow contra imágenes descomprimidas excesivas
+   (`Image.MAX_IMAGE_PIXELS`) no se desactiva y se aplica de forma explícita, también en el
+   tramo en que Pillow solo advierte. `400 VALIDATION_ERROR` en `file` (`OUT_OF_RANGE`).
+
+Después la imagen se **reescribe** en su mismo formato: se aplica la orientación EXIF a los
+píxeles y se guarda sin EXIF, GPS, XMP ni textos; solo se conservan el perfil de color y la
+transparencia. Un JPEG se reescribe con sus mismas tablas de cuantización, para no inflarlo
+(si el codificador no las acepta, con calidad 90).
+De un JPEG de varias tomas o una imagen animada se conserva la imagen principal. Por eso hay
+dos huellas: `input_sha256` (lo recibido) y `stored_sha256` (lo guardado, que es la `sha256`
+de las respuestas). El límite de 5 MB se aplica a los bytes recibidos; el objeto reescrito
+puede medir algo distinto.
+
+Un rechazo por huella, tipo, lectura o dimensiones es **durable**: el archivo queda
+`REJECTED` y la operación queda rechazada en el registro central con su código, mensaje e
+incidencias; repetirla devuelve el mismo error, y otra operación sobre esa misma carga
+recibe el mismo resultado y su propio acuse. Corregir los bytes exige otro `file_id` y otra
+`operation_id`. No son rechazos: el 413 (se decide antes de registrar nada; el diagrama de
+estados de DOC-003 solo lleva a `REJECTED` por tipo, contenido o huella) y un fallo del
+servidor al procesar (falta de memoria o error al reescribir), que responde 500 sin
+consumir la identidad.
+
+### Cómo se guarda sin transacción común con S3
+
+PostgreSQL y S3 no comparten transacción. `apps.storage.services.cargar_evidencia` separa
+tres pasos:
+
+1. **Carga en curso** (transacción corta): autoriza bajo bloqueo del rancho, consulta el
+   registro central de operaciones (ADR-005) y crea el archivo `UPLOADING` con su clave
+   `evidencias/{file_id}/{aleatorio}`, generada por el servidor.
+2. **Bytes** (sin transacción abierta): los escribe con `If-None-Match: *` y
+   `ChecksumSHA256`, de modo que S3 verifica la huella y nunca sobrescribe. Si la clave ya
+   tenía bytes, los consulta, comprueba que provienen de la misma entrada y traen huella y
+   versión, y los adopta; si no puede comprobarlos, no confirma (503).
+3. **Confirmación** (una transacción): vuelve a autorizar, marca `AVAILABLE` con huella,
+   tamaño y versión del objeto, crea el vínculo, actualiza las fichas, registra el acuse
+   `FILE_UPLOAD` y escribe la auditoría (API-055): `CREATE` del archivo y `LINK_EVIDENCE` del
+   parto y de cada ficha, con su cambio de `estado_registro` y de versión.
+
+| Fallo | Qué queda | Qué hace el reintento |
+|---|---|---|
+| S3 no responde o no hay almacén configurado | Archivo `UPLOADING`, sin objeto; ficha intacta; `503` con `Retry-After` | Escribe y confirma |
+| S3 guardó pero la respuesta se perdió | Archivo `UPLOADING`, objeto guardado; ficha intacta; `503` | Adopta el objeto sin reescribirlo y confirma |
+| La base falla al confirmar | Lo mismo: la transacción del paso 3 se revierte entera | Igual |
+| Dos envíos simultáneos de la misma carga | Un objeto, un archivo, un vínculo, un acuse | Todos reciben el mismo 201 |
+
+La misma identidad y contenido con otra `operation_id` devuelve el mismo archivo sin crear
+otro vínculo. El mismo `file_id` con otros bytes, otro registro, otro propósito u otra cuenta
+es `409 IDEMPOTENCY_CONFLICT`, igual que una `operation_id` repetida con otro contenido.
+
+### Qué pasa con la ficha
+
+- **Parto.** Las crías sin evidencia nacen `EVIDENCE_PENDING` (o `PROVISIONAL` si además
+  falta un dato). Al quedar disponible una foto `BIRTH`, cada cría `EVIDENCE_PENDING` pasa a
+  `COMPLETE` y sube su `version`. No se crean partos, crías ni estancias.
+- **Compra.** La ficha sin foto es `PROVISIONAL` con un faltante `evidence_ids`. Al quedar
+  disponible una foto `PURCHASE` o `ANIMAL`, ese faltante se resuelve; la ficha pasa a
+  `COMPLETE` solo si no queda otro faltante pendiente.
+- Nunca se fuerza `COMPLETE`: una ficha provisional por otra causa sigue provisional aunque
+  reciba la foto, y una foto de ficha (`ANIMAL`) no sustituye la evidencia del parto.
+- `evidence_ids` de las altas existentes (`apps.core.domain.evidence_for`) ahora exige
+  archivos `AVAILABLE` del mismo rancho y propósito; antes buscaba un estado `CONFIRMED` que
+  ningún servicio producía.
+
+### Acceso y enlaces temporales
+
+Cada consulta y cada enlace vuelven a evaluar, con `evaluate_access` de API-009, el permiso
+**actual** del actor sobre el rancho donde el registro quedó respaldado, y comprueban que el
+registro siga siendo de ese rancho: el parto ocurrió ahí, o el animal conserva ahí una
+estancia no anulada (la misma regla con que se consulta su ficha). Una cuenta cuyo vínculo
+con el rancho se retiró deja de obtener enlaces. Una carga sin vínculo de evidencia durable
+(`UPLOADING` o `REJECTED`) solo la ve su autor, y pedir su enlace responde
+`409 STATE_CONFLICT`. Un registro anulado conserva su evidencia consultable.
+
+El enlace es una URL prefirmada de S3 (SigV4) de solo lectura, con el `VersionId` del objeto
+confirmado y vigencia de `EVIDENCE_URL_TTL_SECONDS`, que no puede superar 300: el servidor
+no arranca con un valor mayor y el almacén vuelve a acotarlo al firmar. `expires_at` se
+calcula antes de firmar. Con las credenciales temporales de un rol, el enlace puede vencer
+antes si vence la sesión del rol; nunca dura más de lo configurado. Un enlace ya emitido
+funciona hasta vencer aunque después se retire el permiso (ADR-006 no promete revocación
+instantánea). El enlace no se guarda ni se escribe en registros.
+
+### Base de datos
+
+Migración `core.0013_evidencias_privadas`:
+
+- `EvidenceFile` («Archivo»): huellas de entrada y almacenada, versión del objeto, huella de
+  la carga, confirmación y motivo de rechazo; estados de DOC-002; clave única.
+- `EvidenceLink` («VinculoEvidencia»): un archivo, un propósito y **exactamente un** destino
+  con llave foránea (`animal` o `birth`), más los campos de sustitución de DOC-003 §1.7.6.
+- Disparador `core_evidencefile_inmutable`, activo también en modo réplica: la identidad de
+  la carga y la clave del objeto no cambian nunca; un archivo `AVAILABLE` o `REJECTED` no
+  cambia de estado, tipo, tamaño ni huellas; un archivo `AVAILABLE` no se borra.
+- Filas previas: ningún servicio anterior creaba archivos. Si existieran, `PENDING` pasa a
+  `UPLOADING` y `CONFIRMED` a `AVAILABLE`.
+
+`testing` terminaba en `0012` al preparar esta rama. API-013 y API-021 también agregan una
+migración `0013`: la que se integre después debe renumerarse y apuntar su dependencia a la
+anterior.
+
+### Configuración
+
+| Variable | Valor |
+|---|---|
+| `EVIDENCE_STORAGE_BACKEND` | Vacío: sin almacén, `files/` responde 503 y ninguna ficha cambia. `apps.storage.backends.AlmacenS3` para S3 |
+| `EVIDENCE_S3_BUCKET`, `EVIDENCE_S3_REGION` | Bucket privado y su región; ambos obligatorios con `AlmacenS3` (sin región no se firma) |
+| `EVIDENCE_S3_ENDPOINT_URL` | Solo para un servicio compatible con S3 en desarrollo |
+| `EVIDENCE_URL_TTL_SECONDS` | 1 a 300; por omisión 300 |
+
+Las credenciales de AWS no se declaran en `.env.example` ni en el repositorio: boto3 usa el
+rol de la instancia o las variables estándar de AWS del proceso. El bucket debe tener
+**versionado** (sin `VersionId` la carga no se confirma) y **bloqueo de acceso público**. El
+rol necesita `s3:PutObject`, `s3:GetObject` y `s3:GetObjectVersion` sobre los objetos; no
+necesita listar el bucket. Crear el bucket, su política y el rol es tarea de OPS y no se hizo
+ni se probó aquí.
+`apps.storage.almacen_memoria.AlmacenMemoria` existe solo para las pruebas y no puede
+elegirse por configuración. Dependencias nuevas: Pillow y boto3.
+
+### Cómo se prueba
+
+```powershell
+python manage.py test apps.storage
+```
+
+`apps/storage/test_evidencias.py` usa PostgreSQL, las vistas reales y sesiones JWT de
+API-006. Cubre A-12 para parto y compra (foto fallida, respuesta perdida, fallo de la base
+al confirmar, reintento sin duplicar), el límite exacto de bytes, tipo falso, contenido
+ilegible, huella incorrecta, dimensiones excesivas, ubicación eliminada, fallo técnico que
+no consume la identidad, identidad repetida con otro contenido, envíos simultáneos (la misma
+carga y fotos distintas del mismo parto), otro rancho, traslado y anulación de la estancia,
+permiso insuficiente y retirado, enlace de 300 segundos con versión fijada, restricciones y
+disparador, y la configuración. `AlmacenS3` se
+comprueba contra el modelo de servicio de botocore (parámetros de `put_object` y
+`head_object`, errores y URL firmada), sin red.
+
+### Límites y pendientes
+
+- **No se probó contra un bucket real.** No hay bucket ni credenciales en este entorno. La
+  escritura condicional, la huella que devuelve `head_object` y la descarga con el enlace
+  quedan por comprobar en AWS (o en un servicio compatible) antes de aceptar información real.
+- **Sin PDF.** ADR-006 admite PDF de hasta 10 MB para documentos; el issue pide imágenes y
+  solo se aceptan JPEG, PNG y WebP.
+- **Propósitos.** Solo `BIRTH`, `PURCHASE` y `ANIMAL`. Corrección, filiación, evaluación
+  clínica y foto comercial no tienen todavía destino tipado: sus altas siguen aceptando
+  `evidence_ids` de archivos disponibles, pero no hay cómo subir un archivo con ese propósito.
+- **«Acuse propio».** `POST files/` exige `resource_id`. La alternativa de referir un acuse
+  (una captura en revisión, sin registro todavía) y el canal restringido de ADR-005 dependen
+  de `sync/operations/`, que no existe.
+- **Evidencia tras un traslado.** El archivo pertenece al rancho donde se cargó. Si el
+  animal se traslada, el rancho de origen conserva la consulta mientras exista su estancia y
+  el rancho destino **no** ve la evidencia cargada en el origen. Decidir si la evidencia de
+  ficha viaja con el animal corresponde al contrato de transferencias (RF-16).
+- **`evidence_ids` en las altas.** Las altas de otros módulos que reciben `evidence_ids`
+  (compra, filiación, sanidad) guardan la relación en su campo `evidence` y **no** crean
+  `EvidenceLink`; además permiten reutilizar un archivo disponible del mismo rancho y
+  propósito en otro registro. Llevar esas relaciones al vínculo tipado es trabajo de cada
+  módulo. La consulta y el enlace solo consideran los vínculos tipados.
+- **Sustitución.** El modelo tiene `replaces_link` y `unlinked_at`, pero el contrato no
+  define la entrada para sustituir una evidencia y no se publicó esa operación: hoy un
+  archivo nuevo se agrega, no reemplaza. `version` del Archivo es la del registro (1).
+- **Limpieza de huérfanos.** El proceso que elimina objetos sin vínculo ni carga activa tras
+  24 horas no se implementó. Las cargas `UPLOADING` abandonadas y sus objetos permanecen.
+- **Acuse.** La operación `FILE_UPLOAD` queda en el registro central, pero las respuestas no
+  llevan `meta.receipt` (ninguna ruta de `testing` lo emite) y el acuse del parto no pasa de
+  `EVIDENCE_PENDING` a `CONFIRMED`: `Operacion` no tiene ese estado.
+- **Ficha.** `GET animals/{id}/` muestra `estado_registro`, pero no `evidence_ids` ni
+  `faltantes`; exponerlos corresponde a la proyección de animales. Tampoco se implementaron
+  la lista de pendientes, el recordatorio del día siguiente ni la escalación a 7 días (REGLAS 3.5).
+- **Análisis de contenido.** Decodificar y reescribir la imagen no es un antimalware.
+- **Concurrencia bajo `gthread`.** Los envíos simultáneos se probaron con hilos y conexiones
+  reales en `TransactionTestCase`, no dentro de `tools/ensayo_concurrencia.py`.
+
 ## Estructura
 
 ```text
@@ -875,7 +1106,7 @@ apps/
   finances/, reports/       Paquetes reservados para finanzas y reportes
   synchronization/          Operaciones e idempotencia
   auditing/                 Eventos y escritura de auditoría
-  storage/                  Paquete reservado para almacenamiento
+  storage/                  Evidencias privadas: carga, consulta y enlaces temporales
   core/                     Infraestructura HTTP, migraciones y registro de modelos
 .env.example       Plantilla de configuración local
 requirements.in    Dependencias directas y rangos compatibles

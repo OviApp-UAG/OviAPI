@@ -64,12 +64,6 @@ def actor_stay(actor, ranch_id, animal_id, permission, *, on=None, lock=False, s
         Animal.objects.select_for_update().get(pk=animal_id)
         require_access(actor, ranch_id, permission, section=section)
         stay.refresh_from_db()
-        # A consolidated identity is still readable for its history, but new
-        # captures must explicitly target the canonical animal. Never mutate
-        # the retired duplicate or silently change an operation's target.
-        from apps.animals.identities import canonical_id
-        if canonical_id(stay.animal_id) != stay.animal_id:
-            raise StateConflict()
     return stay
 
 
@@ -100,7 +94,7 @@ def write_operation(actor, ranch_id, permission, values, kind, target, request_i
     """Autoriza otra vez bajo locks y confirma resultado/auditoría en la misma TX."""
     with transaction.atomic():
         require_access(actor, ranch_id, permission, section=section)
-        fingerprint, replay = operation_replay(actor, kind, values, target, ranch_id=ranch_id)
+        fingerprint, replay = operation_replay(actor, kind, values, target)
         ranch = lock_ranch(ranch_id)
         require_access(actor, ranch_id, permission, section=section)
         if replay is not None:
@@ -111,7 +105,7 @@ def write_operation(actor, ranch_id, permission, values, kind, target, request_i
         result = json_data(result)
         operation = confirm_operation(actor, ranch, kind, values, fingerprint, resource, result)
         if not audit.get('skip'):
-            audit_snapshot(audit.get('resource', resource), audit.get('action', 'CREATE'), actor, ranch, operation, request_id,
+            audit_snapshot(resource, audit.get('action', 'CREATE'), actor, ranch, operation, request_id,
                            audit.get('after', result), before=audit.get('before'), motivo=values.get('motivo', ''))
         return result
 
@@ -134,9 +128,9 @@ def evidence_for(ranch_id, ids, purposes):
     from apps.storage.models import EvidenceFile
     if len(set(ids)) != len(ids):
         raise ValidationError({'evidence_ids': 'No repitas evidencias.'})
-    files = list(EvidenceFile.objects.filter(pk__in=ids, ranch_id=ranch_id, status__in=('AVAILABLE', 'CONFIRMED'), purpose__in=purposes))
+    files = list(EvidenceFile.objects.filter(pk__in=ids, ranch_id=ranch_id, status='AVAILABLE', purpose__in=purposes))
     if len(files) != len(ids):
-        raise ValidationError({'evidence_ids': 'La evidencia no está confirmada o no corresponde al ámbito/propósito.'})
+        raise ValidationError({'evidence_ids': 'La evidencia no está disponible o no corresponde al ámbito/propósito.'})
     return files
 
 
@@ -195,21 +189,6 @@ class Command(StrictSerializer):
 
 
 class DomainAPIView(RanchAPIView):
-    def finalize_response(self, request, response, *args, **kwargs):
-        from apps.synchronization.idempotency import PendingReplay, public_receipt, delivery_status
-        if isinstance(getattr(response, 'data', None), PendingReplay):
-            operation = response.data.operation
-            receipt = public_receipt(operation, request.user, getattr(request, 'acting_session', None))
-            response.status_code = delivery_status(operation)
-            if response.status_code >= 400:
-                from apps.core.exceptions import error_payload
-                response.data = error_payload(request, operation.safe_error['code'], operation.safe_error.get('details', []))
-                response.data['meta']['receipt'] = receipt
-                response._ovi_normalized_error = True
-            else:
-                response.data = {'success': True, 'data': receipt, 'meta': {'receipt': receipt}}
-        return super().finalize_response(request, response, *args, **kwargs)
-
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         for key, values in request.query_params.lists():

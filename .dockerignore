@@ -20,6 +20,7 @@ tools
 ensayo
 config/settings_ensayo.py
 apps/core/management/commands/load_d4_parto.py
+apps/storage/almacen_memoria.py
 **/tests.py
 **/test_*.py
 **/tests
