@@ -904,6 +904,9 @@ El modelo `accounts.User` se configura desde la primera migración para permitir
 El flujo de alta de ranchos independientes y administración de codueños se
 describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-codueños).
 
+La corrección de folio, los identificadores oficiales (SINIIGA único y declarada/verificada) y el
+catálogo inicial de animales se describen en [API-015](docs/VERIFICACIONES.md#api-015--identidad-folio-e-identificación-oficial).
+
 ### API-009: perfiles versionados y permisos por ámbito
 
 La política de dominio vive en `apps/accounts/access_policy.py` y reutiliza los

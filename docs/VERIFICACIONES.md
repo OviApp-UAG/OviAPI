@@ -120,6 +120,78 @@ La verificación reproducible es `python tools/verificar.py --concurrencia hilos
 con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
 queda acreditado por una ejecución con hilos en Windows.
 
+## API-015 · Identidad, folio e identificación oficial
+
+API-015 completa el módulo de animales ya integrado (alta, listado, detalle,
+catálogo y genealogía, de otros issues) con la parte de identidad, folio e
+identificación oficial de RF-05 y RF-15, y RNF-07 (reintentos sin duplicar),
+conforme a DOC-002 §1.6.5, DOC-003 y REGLAS DE NEGOCIO 5.1–5.3 y 7.4. Depende de
+API-011 y de DOC-003. El identificador es local y se vinculará al issue de GitHub
+cuando exista el backlog.
+
+| Ruta bajo `/api/v1/` | Permiso | Comportamiento |
+|---|---|---|
+| POST `ranches/{ranch_id}/animals/{animal_id}/folio-corrections/` | `animal.edit_direct` | Cambia el folio vigente de la estancia. El anterior queda retirado y reservado. Exige `base_version`, `folio` y `motivo`. |
+| GET `ranches/{ranch_id}/animals/{animal_id}/identifiers/` | `animal.read` | Identificadores del animal en el rancho, con `estado_verificacion`, y filtros `tipo` y `status`. |
+
+DOC-002 nombra los permisos `animals.view` y `animals.edit`; el código usa los
+equivalentes `animal.read` y `animal.edit_direct`.
+
+### Reglas aplicadas
+
+- **Folio.** De 1 a 20 caracteres (letras, dígitos, guion y guion bajo). Se
+  compara recortado y en mayúsculas, y es único por rancho; el mismo folio puede
+  existir en otro rancho. Un folio retirado sigue reservado y no vuelve a
+  quedar libre. El conflicto responde `409 ANIMAL_FOLIO_CONFLICT`. Los ceros
+  iniciales se conservan.
+- **Identidad permanente.** La identidad del animal es su UUID; corregir el folio
+  no la cambia, y la corrección sube la versión del animal.
+- **SINIIGA.** El valor completo es único entre animales sin importar el emisor
+  capturado, también frente a identificadores retirados. Para otros
+  identificadores oficiales la unicidad sigue incluyendo al emisor. La regla se
+  aplica en el servicio, en la restricción `uniq_active_siniiga` y en el
+  disparador de reserva de PostgreSQL. El texto se conserva tal cual, con sus
+  ceros iniciales.
+- **Declarada y verificada.** Todo identificador nuevo es `DECLARED`. Los campos
+  `verification_status`, `verified_at` y `verified_by` son coherentes por
+  restricción de base de datos. Pasar a `VERIFIED` corresponde a la resolución
+  de solicitudes, que aún no existe (ver pendientes).
+- **Escrituras.** Incluyen `operation_id` y `base_version`. Un reintento devuelve
+  el mismo resultado sin duplicar, y el mismo `operation_id` con otro contenido
+  responde `409 IDEMPOTENCY_CONFLICT`. Cada corrección queda auditada en la misma
+  transacción.
+
+### Catálogo inicial
+
+El catálogo versionado (`AnimalCatalogValue`) y `GET /api/v1/catalogs/` ya
+existían. API-015 agrega el comando idempotente
+`python manage.py load_animal_catalog`, que carga la versión `1.0` con solo los
+códigos que aparecen en los ejemplos de DOC-002 y en los datos de prueba:
+`PELIBUEY` y `KATAHDIN` (razas) y `BLANCO` y `NEGRO` (colores). No es una
+migración porque las pruebas del módulo de animales crean esos mismos valores y la
+combinación tipo, código y versión es única. El resto de las razas y colores de
+REGLAS 5.1 se agrega cuando se definan sus códigos oficiales.
+
+### Migraciones
+
+`core.0013_verificacion_identificadores` agrega los campos de verificación y las
+restricciones de SINIIGA y de coherencia. `core.0014_siniiga_sin_emisor`
+reemplaza la función del disparador de reserva para que el SINIIGA no dependa del
+emisor, y se revierte a la versión anterior.
+
+### Cómo se prueba
+
+```bash
+python manage.py makemigrations --check --dry-run
+python manage.py test apps.core.test_identificacion_api015 --noinput
+```
+
+La prueba cubre el comando del catálogo, el SINIIGA duplicado con otro emisor (por
+servicio y por base de datos), los ceros iniciales, la coherencia
+declarada/verificada, y las dos rutas con vistas reales y PostgreSQL: aislamiento
+por rancho, permisos, folio único sin distinguir mayúsculas, folio retirado
+reservado, mismo folio en otro rancho, reintentos, versiones y validación de entradas.
+
 ## Ensayo de concurrencia
 
 ```powershell
@@ -305,6 +377,11 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Mantenimiento excepcional y disociación de la auditoría (REGLAS 7.1) | No hay vía para saltarse los disparadores; requerirá un procedimiento propio con su rastro |
 | Roles de base de datos separados (migración y ejecución) | El rol de ejecución no debe ser superusuario, ni dueño de `core_auditoria` ni de sus funciones, ni tener `TRUNCATE` sobre tablas que la referencien o que ella referencie. Tarea de OPS; el ensayo lo informa |
 | Hecho y auditoría en bloques atómicos distintos | `set_rollback` solo alcanza el bloque en curso: si alguien aísla la auditoría en un `atomic()` interno y captura el error, el hecho se confirma sin rastro. Regla de uso fijada con una prueba, no garantía técnica |
+| Edición de la ficha (`PATCH animals/{id}/`) (API-015) | No existe en el módulo de animales integrado y no se incluyó en API-015 |
+| Solicitudes de identificador (`identifier-requests`) y su resolución; paso real a `VERIFIED` (API-015) | Falta la entidad de solicitud. El modelo ya guarda declarada/verificada |
+| Catálogo completo de razas y colores de REGLAS 5.1 (API-015) | Solo se cargan los códigos de ejemplo con `load_animal_catalog`; faltan los códigos definitivos |
+| Versión de catálogo guardada en el animal al darlo de alta (API-015) | El alta valida contra la versión `1.0` fija y no registra la versión usada en el animal; pertenece al módulo de alta |
+| Concurrencia HTTP de la corrección de folio (API-015) | No se añadió al ensayo. La unicidad se prueba con la restricción de base de datos y por servicio |
 
 ## Defectos encontrados en otros componentes
 
