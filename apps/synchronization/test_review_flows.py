@@ -1,5 +1,5 @@
 """Domain outcomes for the reviewed sync implementation; not executed in review."""
-from decimal import Decimal
+from datetime import timedelta
 from uuid import uuid4
 
 from django.test import override_settings
@@ -119,3 +119,49 @@ class ReviewedBatchTests(APITestCase):
         self.assertEqual(response.data['data']['confirmed'], 1)
         self.assertEqual(response.data['data']['rejected'], 1)
         self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 1)
+
+
+@override_settings(ALLOWED_HOSTS=['testserver'])
+class ReviewedRestrictedDeliveryTests(APITestCase):
+    setUp = OfflineDispatchTests.setUp
+    make_session = OfflineDispatchTests.make_session
+    authorize = OfflineDispatchTests.authorize
+    envelope = OfflineDispatchTests.envelope
+    event = OfflineDispatchTests.event
+    send = OfflineDispatchTests.send
+
+    def test_revoked_capture_before_cutoff_receives_durable_private_acknowledgement(self):
+        data = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        self.auth.revoked_at = self.auth.issued_at + timedelta(seconds=1)
+        self.auth.save(update_fields=['revoked_at'])
+        response = self.send(data)
+        self.assertEqual(response.status_code, 202, response.data)
+        self.assertEqual(set(response.data['data']), {'operation_id', 'status', 'received_at',
+                                                      'restricted_channel', 'purge_local_copy'})
+        self.assertTrue(response.data['data']['purge_local_copy'])
+        self.assertNotIn(str(self.ranch.pk), str(response.data))
+        self.assertFalse(Medicion.objects.filter(animal=self.animal, type='WEIGHT').exists())
+        repeated = self.send(data)
+        self.assertEqual(repeated.status_code, 200, repeated.data)
+        self.assertEqual(repeated.data['data'], response.data['data'])
+
+    def test_capture_after_cutoff_is_rejected_durably_without_applying_weight(self):
+        data = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        self.auth.revoked_at = self.auth.issued_at + timedelta(seconds=1)
+        self.auth.save(update_fields=['revoked_at'])
+        captured = self.auth.server_reference_at + timedelta(seconds=2)
+        data['capture_context'].update(declared_at=captured.isoformat(), monotonic_elapsed_ms=2000)
+        response = self.send(data)
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(response.data['meta']['receipt']['status'], 'REJECTED')
+        self.assertFalse(Medicion.objects.filter(animal=self.animal, type='WEIGHT').exists())
+        self.assertEqual(Operacion.objects.get(author=self.user, operation_id=data['operation_id']).status, 'REJECTED')
+
+    def test_global_suspension_cannot_deliver_or_inspect_receipts(self):
+        data = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        self.user.status, self.user.is_active = 'SUSPENDED', False
+        self.user.save(update_fields=['status', 'is_active'])
+        response = self.send(data)
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(response.data['error']['code'], 'GLOBAL_SUSPENSION_REQUIRES_SUPPORT')
+        self.assertFalse(Operacion.objects.filter(author=self.user).exists())

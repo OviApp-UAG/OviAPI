@@ -29,6 +29,8 @@ class OperationsBatchView(APIView):
 
     def post(self, request):
         from .views import OperationsView
+        from .restricted import require_active_account
+        require_active_account(request)
         incoming = OperationsBatchInput(data=request.data)
         incoming.is_valid(raise_exception=True)
         results = []

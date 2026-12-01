@@ -31,6 +31,9 @@ def terminal_status(op):
 def receipt_response(op, status_code=200, request=None):
     # Whitelist every public route, including historical rows and idempotent replays.
     receipt = public_receipt(op, request.user, getattr(request, 'acting_session', None))
+    from .restricted import delivery_is_restricted, minimal_restricted_receipt
+    if delivery_is_restricted(op):
+        receipt = minimal_restricted_receipt(op)
     if status_code >= 400:
         from apps.core.exceptions import error_payload
         payload = error_payload(request, op.safe_error['code'], op.safe_error.get('details', []))
@@ -104,6 +107,8 @@ class OperationsView(APIView):
         return self.process_operation(request, incoming.validated_data)
 
     def process_operation(self, request, data):
+        from .restricted import require_active_account
+        require_active_account(request)
         now = timezone.now()
         try:
             auth = AutorizacionOffline.objects.select_related("session").get(
@@ -229,6 +234,9 @@ class OperationsView(APIView):
                     op.save(update_fields=['device_id', 'offline_authorization', 'declared_client_at',
                         'server_reference_at', 'monotonic_elapsed_ms', 'boot_context_id', 'time_confidence',
                         'pending_evidence', 'status'])
+                    from .restricted import delivery_is_restricted
+                    if delivery_is_restricted(op):
+                        review_reasons.extend(('restricted_channel', 'purge_local_copy_after_durable_receipt'))
                     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion='CREATE',
                         actor=request.user, operacion=op, despues={'operation_id': str(op.operation_id),
                             'authorization_id': str(auth.pk), 'kind': kind, 'ranch_id': str(ranch_id),
@@ -249,6 +257,8 @@ class OperationReceiptView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request, operation_id):
+        from .restricted import require_active_account
+        require_active_account(request)
         op = Operacion.objects.filter(author=request.user, operation_id=operation_id).first()
         if op is None:
             raise Http404
