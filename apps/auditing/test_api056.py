@@ -114,6 +114,22 @@ class API056HistoryAndRetentionTests(TestCase):
         foreign_history = self.get_as(self.owner, f"/api/v1/ranches/{self.ranch.pk}/animals/{self.other_animal.pk}/history/")
         self.assertEqual(foreign_history.status_code, 404)
 
+    def test_institutional_audit_uses_only_the_selected_association_grants(self):
+        active = Association.objects.create(name='Historial institucional QA')
+        other = Association.objects.create(name='Otro historial institucional QA')
+        for association in (active, other):
+            Vinculo.objects.create(user=self.owner, association=association, scope_type='ASSOCIATION',
+                profile='ASSOCIATION_ADMIN', profile_version='1.1', permissions=[PermissionCode.ANIMAL_READ.value],
+                status='ACTIVE', valid_from=self.now - timedelta(days=1))
+        Afiliacion.objects.create(ranch=self.ranch, association=active, status='ACTIVE',
+            active_from=self.now - timedelta(hours=1), requested_at=self.now - timedelta(days=1),
+            requested_by=self.owner, shared_sections=['HEALTH', 'FINANCE'], terms_version='qa-v1')
+        suffix = f'/ranches/{self.ranch.pk}/audit-events/?resource_id={self.animal.pk}'
+        response = self.get_as(self.owner, f'/api/v1/associations/{active.pk}{suffix}')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual({item['field'] for item in response.json()['data'][0]['changes']}, {'observations'})
+        self.assertEqual(self.get_as(self.owner, f'/api/v1/associations/{other.pk}{suffix}').status_code, 404)
+
     def test_revoked_worker_cannot_read_history_even_for_prior_events(self):
         self.worker_link.status = "REVOKED"
         self.worker_link.valid_until = timezone.now()

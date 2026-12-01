@@ -359,6 +359,7 @@ def evaluate_access(
     accreditation_reader: AccreditationReader | None = None,
     catalog=None,
     now=None,
+    institutional_association_id=None,
 ):
     now = _now(now)
     offline_interval = (
@@ -409,6 +410,8 @@ def evaluate_access(
 
     if scope.kind is ScopeKind.RANCH:
         direct_vinculos = Vinculo.objects.filter(user=actor, scope_type="RANCH", ranch_id=scope.id)
+        if institutional_association_id is not None:
+            direct_vinculos = direct_vinculos.none()
         vinculo = None
         for candidate in direct_vinculos:
             if offline_interval is not None:
@@ -430,13 +433,13 @@ def evaluate_access(
 
         afiliacion = None
         if vinculo is None:
+            institutional_links = Vinculo.objects.filter(
+                user=actor, scope_type="ASSOCIATION", status="ACTIVE", association__status="ACTIVE",
+            )
+            if institutional_association_id is not None:
+                institutional_links = institutional_links.filter(association_id=institutional_association_id)
             institutional = [
-                candidate for candidate in Vinculo.objects.filter(
-                    user=actor,
-                    scope_type="ASSOCIATION",
-                    status="ACTIVE",
-                    association__status="ACTIVE",
-                ).order_by("pk")
+                candidate for candidate in institutional_links.order_by("pk")
                 if offline_capture is not None or vinculo_is_active(candidate, now)
             ]
             if archive_requested and event_effective_at is not None:
@@ -523,14 +526,17 @@ def evaluate_access(
             if direct is None:
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_reachable", effective, vinculo.access_revision)
 
+            veterinary_links = Vinculo.objects.filter(
+                user=actor,
+                scope_type="ASSOCIATION",
+                profile=ProfileCode.ASSOCIATION_VET.value,
+                status="ACTIVE",
+                association__status="ACTIVE",
+            )
+            if institutional_association_id is not None:
+                veterinary_links = veterinary_links.filter(association_id=institutional_association_id)
             institutional_candidates = [
-                candidate for candidate in Vinculo.objects.filter(
-                    user=actor,
-                    scope_type="ASSOCIATION",
-                    profile=ProfileCode.ASSOCIATION_VET.value,
-                    status="ACTIVE",
-                    association__status="ACTIVE",
-                ).order_by("pk")
+                candidate for candidate in veterinary_links.order_by("pk")
                 if vinculo_is_active(candidate, now)
                 and candidate.delegated_ranches.filter(pk=ranch_id).exists()
             ]

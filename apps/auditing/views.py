@@ -49,7 +49,7 @@ def _parse_query(request, allowed):
     return parsed
 
 
-def _current_access(actor, ranch_id):
+def _current_access(actor, ranch_id, association_id=None):
     # Resolve each distinct permission/section once per request, including resources
     # that share a section but require different grants (animal/measurement).
     allowed = set()
@@ -57,7 +57,7 @@ def _current_access(actor, ranch_id):
         (permission, section) for section, permission in SECTION_PERMISSIONS.items()
     }:
         try:
-            require_access(actor, ranch_id, permission, section=section)
+            require_access(actor, ranch_id, permission, section=section, institutional_association_id=association_id)
         except (PermissionDenied, NotFound):
             continue
         allowed.add((permission, section))
@@ -153,10 +153,12 @@ class RanchAuditEventsView(DomainAPIView):
     filters = {key: (lambda value: value) for key in ("resource_type", "resource_id", "fecha_desde", "fecha_hasta")}
     ordering = {"fecha_registro": "fecha_registro", "created_at": "fecha_registro"}
 
-    def get(self, request, ranch_id):
+    def get(self, request, ranch_id, association_id=None):
         params = _parse_query(request, {"resource_type", "resource_id", "fecha_desde", "fecha_hasta"})
-        grants = _current_access(request.user, ranch_id)
+        grants = _current_access(request.user, ranch_id, association_id)
         if not grants:
+            if association_id is not None:
+                raise NotFound()
             return self.list_page(_filter_archive(_archive(request.user, ranch_id), params))
         rows = Auditoria.objects.filter(scope=f'ranch:{ranch_id}')
         if params.get('resource_type'):

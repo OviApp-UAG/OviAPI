@@ -25,12 +25,13 @@ from apps.ranches.views import RanchAPIView
 from apps.ranches.serializers import OperationId
 
 
-def require_access(actor, ranch_id, permission, *, section=None, professional=False):
+def require_access(actor, ranch_id, permission, *, section=None, professional=False, institutional_association_id=None):
     current = get_user_model().objects.filter(pk=actor.pk).values('is_active', 'status').first()
     if current is None or not current['is_active'] or current['status'] != 'ACTIVE':
         raise NotAuthenticated()
     scope = Scope(ScopeKind.RANCH, ranch_id)
-    decision = evaluate_access(actor, scope, permission, section=section, accreditation_reader=DatabaseAccreditationReader())
+    decision = evaluate_access(actor, scope, permission, section=section, accreditation_reader=DatabaseAccreditationReader(),
+        institutional_association_id=institutional_association_id)
     if not decision.allowed:
         if decision.http_status == 404:
             raise NotFound()
