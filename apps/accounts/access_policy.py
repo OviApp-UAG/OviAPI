@@ -107,7 +107,8 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
             PermissionCode.MOVEMENT_CONFIRM, PermissionCode.MOVEMENT_ACCEPT,
             PermissionCode.AFFILIATION_REQUEST, PermissionCode.AFFILIATION_REQUEST_WITHDRAWAL,
             PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-            PermissionCode.CORRECTION_REQUEST, PermissionCode.EXPORT_READ_ALLOWED,
+            PermissionCode.CORRECTION_REQUEST, PermissionCode.CORRECTION_RESOLVE,
+            PermissionCode.EXPORT_READ_ALLOWED,
             PermissionCode.EXPORT_EXECUTE,
         }), False),
         "WORKER": ProfileVersion("1.0", frozenset({

@@ -156,19 +156,27 @@ class OperationsView(APIView):
                 'resource_id': str(data['resource_id']) if data['resource_id'] else None,
                 'fecha_efectiva': data['fecha_efectiva'].isoformat(), 'payload': data['payload']}
             op, safe_error, http_status = None, cutoff_error, 403 if cutoff_error else 202
+            conflict_detail = None
             review_reasons = []
             if safe_error is None and may_apply(auth, ranch_id, interval, access, now):
                 try:
                     # A known business rejection rolls back facts before its durable receipt.
                     with transaction.atomic():
-                        result, http_status = apply_capture(request, data)
+                        from .conflicts import prepare_capture
+                        execution = prepare_capture(request.user, data)
+                        result, http_status = apply_capture(request, execution)
                         op = Operacion.objects.get(author=request.user, operation_id=data['operation_id'])
+                        # A disjoint-field merge rebases execution only; retain
+                        # the exact submitted identity for every later replay.
+                        op.base_version = data['base_version']
+                        op.normalized_fingerprint = fingerprint
                         if http_status == 202:
                             op.status = 'UNDER_REVIEW'
                         if not op.response_data:
                             op.response_data = result
-                        op.save(update_fields=['status', 'response_data'])
+                        op.save(update_fields=['status', 'response_data', 'base_version', 'normalized_fingerprint'])
                 except APIException as exc:
+                    conflict_detail = getattr(exc, 'conflict', None)
                     if exc.status_code >= 500 or exc.status_code == 401:
                         raise
                     if exc.status_code == 403:
@@ -208,7 +216,7 @@ class OperationsView(APIView):
                             status=('CONFLICT' if http_status == 409 else 'REJECTED') if safe_error else 'UNDER_REVIEW',
                             received_at=timezone.now(), base_version=data['base_version'],
                             resource_id=data['resource_id'], offline_authorization=auth, safe_error=safe_error,
-                            response_data={'review_data': review_data})
+                            response_data={'review_data': review_data, 'conflict': conflict_detail})
                     op.device_id, op.offline_authorization = request.auth.device_id, auth
                     op.declared_client_at, op.server_reference_at = declared, reference
                     op.monotonic_elapsed_ms = context.get('monotonic_elapsed_ms')
@@ -239,3 +247,28 @@ class OperationReceiptView(APIView):
         if op is None:
             raise Http404
         return receipt_response(op, 200, request)
+
+
+class ConflictListView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request):
+        from apps.core.pagination import StrictPageNumberPagination
+        from .conflicts import conflict_data, may_read
+        candidates = Operacion.objects.filter(status='CONFLICT').order_by('-received_at', 'pk')
+        allowed = [row.pk for row in candidates if may_read(request, row)]
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(candidates.filter(pk__in=allowed), request, view=self)
+        return paginator.get_paginated_response([conflict_data(row) for row in page])
+
+
+class ConflictResolveView(APIView):
+    authentication_classes = (OviJWTAuthentication,)
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, operation_id):
+        from .conflicts import ResolutionInput, resolve_conflict
+        incoming = ResolutionInput(data=request.data)
+        incoming.is_valid(raise_exception=True)
+        return Response({'success': True, 'data': resolve_conflict(request, operation_id, incoming.validated_data)})
