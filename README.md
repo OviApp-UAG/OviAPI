@@ -875,10 +875,11 @@ Todas bajo `/api/v1/` y con Ovi JWT (API-006).
 
 | Método y ruta | Permiso | Qué hace |
 |---|---|---|
-| GET `ranches/{ranch_id}/animals/{animal_id}/treatments/` | `health.read` | Cartilla del animal. Cada aplicación trae ahora `tipo`, `animal_id`, `lote_id` (nulo si se capturó individualmente), `responsable_id` (quien aplicó) y `actor_id` (quien transcribió) |
+| GET `ranches/{ranch_id}/animals/{animal_id}/treatments/` | `health.read` | Cartilla del animal. Cada aplicación trae ahora `created_at`, `updated_at`, `tipo`, `animal_id`, `lote_id` (nulo si se capturó individualmente), `responsable_id` (quien aplicó) y `actor_id` (quien transcribió) |
 | POST `ranches/{ranch_id}/animals/{animal_id}/treatments/` | `health.capture` | Aplicación individual. Ya existía; ahora responde y audita a los dos responsables y agrega `meta.receipt` |
 | POST `ranches/{ranch_id}/treatment-batches/` | `health.capture` | Aplicación por lote: los datos de Sanidad una vez, `animal_ids!` y `excluded_animal_ids?`. Responde 201 con el lote y `meta.receipt` |
 | GET `ranches/{ranch_id}/treatment-batches/{id}/` | `health.read` | El lote con incluidos, excluidos y el resultado de cada miembro. No escribe nada |
+| POST `ranches/{ranch_id}/animals/{animal_id}/treatments/{id}/corrections/` | `health.capture`; campos clínicos solo veterinario acreditado | Ya existía; ahora agrega `meta.receipt` y su auditoría anota responsable y fecha efectiva |
 
 Ejemplo de entrada del lote, con datos ficticios:
 
@@ -903,7 +904,9 @@ Ejemplo de entrada del lote, con datos ficticios:
 
 La respuesta repite esos datos y agrega `id`, `version`, `created_at`,
 `updated_at`, `tipo: "TREATMENT_BATCH"`, `actor_id`, `total_incluidos`,
-`total_excluidos` y `resultados`, con una entrada por miembro:
+`total_excluidos` y `resultados`, con una entrada por miembro. Las listas salen
+ordenadas por identidad del animal, no en el orden enviado, y `hora_efectiva`
+en UTC:
 
 ```json
 [
@@ -915,8 +918,12 @@ La respuesta repite esos datos y agrega `id`, `version`, `created_at`,
 ```
 
 `meta.receipt` es el acuse de ADR-005: `operation_id`, `status: "CONFIRMED"`,
-`received_at`, `resource_id` (el lote, o la aplicación en la ruta individual) y
-`resource_version`.
+`received_at`, `resource_id` (el lote, o la aplicación en la ruta individual y
+en la corrección) y `resource_version`.
+
+Quien captura sin tener `health.read` recibe en `data` solo `id` y `version`,
+junto con su acuse: el detalle del lote se entrega a quien hoy puede consultar
+sanidad, también en un reintento (ADR-005).
 
 ### Reglas aplicadas
 
@@ -952,11 +959,17 @@ La respuesta repite esos datos y agrega `id`, `version`, `created_at`,
   lote, en cada aplicación y en la auditoría, que anota `responsable` cuando no
   es la misma persona que el actor.
 - **Validación profesional.** Enviar `retiro_carne_dias` o `retiro_leche_dias`
-  es registrar el retiro que REGLAS 6.1 reserva al veterinario. Exige
-  `health.validate_clinical` y acreditación vigente de quien transcribe, en la
-  ruta individual y en el lote. Un trabajador recibe 403 aunque nombre a una
-  veterinaria como responsable, y un dueño sin acreditación también. Tampoco
-  corrige la cartilla: `corrections/` le responde 403.
+  con un valor, incluido 0, es registrar el retiro que REGLAS 6.1 reserva al
+  veterinario. Exige `health.validate_clinical` y acreditación vigente de quien
+  transcribe, en la ruta individual y en el lote. Un trabajador recibe 403
+  aunque nombre a una veterinaria como responsable, y un dueño también, porque
+  su perfil no incluye esa facultad. El trabajador tampoco corrige la cartilla:
+  `corrections/` le responde 403.
+- **Retiro desconocido.** Omitir el campo o enviarlo en `null` significa lo
+  mismo: retiro no verificado, nunca cero. No exige validación profesional y no
+  deja a nadie como verificador. Esto cambia la ruta individual, que antes
+  trataba un `null` como validación (403 para el capturista y verificador
+  asignado para la veterinaria).
 - **Acuse e idempotencia.** El lote es una sola operación
   (`TREATMENT_BATCH_CREATE`) con unicidad por cuenta y `operation_id`. Repetir
   el mismo contenido devuelve 201 con el mismo lote y el mismo acuse, después de
@@ -978,9 +991,13 @@ La respuesta repite esos datos y agrega `id`, `version`, `created_at`,
 
 `TreatmentBatch` y `TreatmentBatchMember` viven en `apps/health/models.py` con la
 etiqueta `core`. La base impide repetir un animal en un lote, una participación
-incluida sin aplicación o excluida sin motivo, una aplicación en dos lotes y una
-estancia que no sea del animal. La migración es `core.0013_lotes_sanitarios` y
-depende de `0012_transferproposal_transferproposalmember`.
+incluida sin aplicación o excluida sin motivo y una aplicación en dos lotes. Con
+referencias compuestas diferidas impide además una estancia que no sea de ese
+animal o del rancho del lote, una participación con un rancho distinto al de su
+lote y una aplicación que no sea de esa misma estancia. Para la última,
+`HealthApplication` recibe una restricción única sobre `(id, stay)`; no cambia
+sus datos. La migración es `core.0013_lotes_sanitarios` y depende de
+`0012_transferproposal_transferproposalmember`.
 
 ### Cómo se prueba
 
@@ -1011,6 +1028,11 @@ El detalle y la evidencia están en
   unidades que ya admitía la ruta individual.
 - No hay ruta para anular una aplicación ni un lote; la corrección individual
   ya existente conserva su historial.
+- Las aplicaciones creadas por un lote no tienen evento `CREATE` propio: su alta
+  consta en el evento del lote. Un evento por aplicación llevó el envío de 5,000
+  miembros de 3 s a 26 s en la medición de `docs/VERIFICACIONES.md`.
+- La ruta individual sigue entregando su resultado guardado completo a quien
+  capturó, aunque no tenga consulta; solo el lote reduce la respuesta.
 - El lote no se agregó al ensayo de concurrencia (`tools/ensayo_concurrencia.py`).
   Su unicidad descansa en el registro central de operaciones que comparte con
   las demás escrituras; las dos pruebas simultáneas del módulo lo ejercitan con
