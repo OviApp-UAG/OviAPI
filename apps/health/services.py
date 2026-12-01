@@ -46,7 +46,8 @@ WITHDRAWAL_FIELDS = ('retiro_carne_dias', 'retiro_leche_dias')
 
 
 def declares_withdrawal(values):
-    return any(name in values for name in WITHDRAWAL_FIELDS)
+    """Solo un retiro con valor es una validación; ausente o ``null`` es «no verificado»."""
+    return any(values.get(name) is not None for name in WITHDRAWAL_FIELDS)
 
 
 def require_clinical_validation(actor, ranch, values):
@@ -115,7 +116,8 @@ def create_treatment(actor, ranch, animal_id, values):
     row = HealthApplication.objects.create(
         **metadata(actor), animal_id=animal_id, stay=stay, **application_fields(actor, values, product, responsible),
     )
-    return row, treatment_data(row, batch_id=None), audit_context(actor, row)
+    data = treatment_data(row, batch_id=None)
+    return row, data, {'after': audited(data), **audit_context(actor, row)}
 
 
 def batch_of(row):
@@ -125,6 +127,11 @@ def batch_of(row):
         return None
 
 
+def audited(data):
+    """Lo que entra a la auditoría: el hecho, sin las marcas de tiempo del registro."""
+    return {key: value for key, value in json_data(data).items() if key not in ('created_at', 'updated_at')}
+
+
 _UNSET = object()
 
 
@@ -132,7 +139,9 @@ def treatment_data(row, batch_id=_UNSET):
     """Evento/Sanidad de DOC-002 §1.6.2.F: ``actor_id`` transcribió y ``responsable_id`` aplicó."""
     if batch_id is _UNSET:
         batch_id = batch_of(row)
-    return {'id': str(row.pk), 'version': row.version, 'tipo': 'TREATMENT', 'animal_id': str(row.animal_id),
+    return {'id': str(row.pk), 'version': row.version,
+            'created_at': instant(row.created_at), 'updated_at': instant(row.updated_at),
+            'tipo': 'TREATMENT', 'animal_id': str(row.animal_id),
             'lote_id': str(batch_id) if batch_id else None,
             'fecha_efectiva': row.effective_date,
             'hora_efectiva': row.effective_time,
@@ -188,7 +197,8 @@ def correct_treatment(actor, ranch, animal_id, treatment_id, values):
     row.version += 1
     row.updated_by = actor
     row.save()
-    return row, treatment_data(row), {'action': 'CORRECT', 'before': before, 'after': json_data(treatment_data(row))}
+    after = treatment_data(row)
+    return row, after, {'action': 'CORRECT', 'before': audited(before), 'after': audited(after), **audit_context(actor, row)}
 
 
 def resolve_missing(actor, ranch, animal_id, report_id, values):

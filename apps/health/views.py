@@ -53,10 +53,14 @@ class TreatmentBatchesView(DomainAPIView):
             lotes.KIND, str(ranch_id), request_id_for(request),
             lambda ranch: lotes.create_batch(request.user, ranch, values), section='HEALTH')
         # El envío y cada reintento leen el mismo lote ya confirmado; nada se vuelve a aplicar.
-        # write_operation ya revisó cuenta y permiso de captura: el acuse de quien capturó no
-        # depende de que además tenga consulta sanitaria.
-        batch = lotes.load_batch(ranch_id, result['id'])
-        return Response({'success': True, 'data': lotes.batch_data(batch),
+        # write_operation ya revisó cuenta y permiso de captura. El detalle del lote se entrega
+        # solo a quien hoy tiene consulta sanitaria; sin ella quedan la identidad y el acuse
+        # (ADR-005: el resultado guardado no es un permiso de lectura).
+        try:
+            data = lotes.batch_data(lotes.get_batch(request.user, ranch_id, result['id']))
+        except (PermissionDenied, NotFound):
+            data = result
+        return Response({'success': True, 'data': data,
                          'meta': {'receipt': services.receipt_for(request.user, values['operation_id'])}}, status=201)
 
 
@@ -71,9 +75,11 @@ class TreatmentBatchDetailView(DomainAPIView):
 class TreatmentCorrectionView(DomainAPIView):
     def post(self, request, ranch_id, animal_id, treatment_id):
         values = self.input(inputs.TreatmentCorrectionInput)
-        return Response(write_operation(request.user, ranch_id, PermissionCode.HEALTH_CAPTURE, values,
+        result = write_operation(request.user, ranch_id, PermissionCode.HEALTH_CAPTURE, values,
             'TREATMENT_CORRECTION', str(treatment_id), request_id_for(request),
-            lambda ranch: services.correct_treatment(request.user, ranch, animal_id, treatment_id, values), section='HEALTH'))
+            lambda ranch: services.correct_treatment(request.user, ranch, animal_id, treatment_id, values), section='HEALTH')
+        return Response({'success': True, 'data': result,
+                         'meta': {'receipt': services.receipt_for(request.user, values['operation_id'])}})
 
 
 class MissingResolutionView(DomainAPIView):
