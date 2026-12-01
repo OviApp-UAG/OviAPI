@@ -1,6 +1,7 @@
 """Aplicaciones reales, avisos derivados y reconocimiento atómico con el movimiento."""
 from datetime import date
 from uuid import uuid4
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -9,6 +10,8 @@ from apps.accounts.access_policy import PermissionCode
 from apps.core.domain import actor_stay, require_access, metadata, json_data, ranch_today, require_responsible, evidence_for
 from apps.core.domain import effective_time
 from apps.core.exceptions import StateConflict, VersionConflict
+from apps.accounts.serializers import instant
+from apps.synchronization.models import Operacion
 from apps.synchronization.services import fingerprint_payload
 from apps.animals.domain_models import AnimalFact
 from .models import HealthProduct, HealthApplication, WithdrawalAlert, WithdrawalAcknowledgement
@@ -39,14 +42,25 @@ def alerts(stay, cut, movement='VENTA'):
     return result
 
 
-def create_treatment(actor, ranch, animal_id, values):
-    stay = actor_stay(actor, ranch.pk, animal_id, PermissionCode.HEALTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='HEALTH')
-    if values['fecha_efectiva'] > ranch_today(ranch):
-        raise ValidationError({'fecha_efectiva': 'No declares una aplicación futura como realizada.'})
-    if stay.animal.facts.filter(kind='DEATH', annulled=False, effective_date__lt=values['fecha_efectiva']).exists():
-        raise StateConflict()
-    if 'retiro_carne_dias' in values or 'retiro_leche_dias' in values:
+WITHDRAWAL_FIELDS = ('retiro_carne_dias', 'retiro_leche_dias')
+
+
+def declares_withdrawal(values):
+    return any(name in values for name in WITHDRAWAL_FIELDS)
+
+
+def require_clinical_validation(actor, ranch, values):
+    """El retiro es validación profesional (REGLAS 6.1): la firma quien transcribe.
+
+    Nombrar a un veterinario como responsable de la aplicación no le da al capturista la
+    facultad de registrar el retiro en su nombre.
+    """
+    if declares_withdrawal(values):
         require_access(actor, ranch.pk, PermissionCode.HEALTH_VALIDATE_CLINICAL, professional=True, section='HEALTH')
+
+
+def application_product(values):
+    """Versión exacta del producto, compatible con la unidad y la vía capturadas."""
     product = HealthProduct.objects.filter(identity=values['producto_id'], revision=values['producto_version'], active=True).first()
     if product is None:
         raise ValidationError({'producto_id': 'Producto/versión no disponible.'})
@@ -57,25 +71,77 @@ def create_treatment(actor, ranch, animal_id, values):
         raise ValidationError({'unidad': 'La unidad no corresponde a la versión del producto; no se convierte la dosis implícitamente.'})
     if product.details.get('via') and values['via'] != product.details['via']:
         raise ValidationError({'via': 'La vía no corresponde a la versión del producto.'})
+    return product
+
+
+def application_fields(actor, values, product, responsible):
+    """Campos comunes de una aplicación individual y de un lote, tal como se capturaron."""
+    return {
+        'product': product, 'effective_date': values['fecha_efectiva'], 'responsible': responsible,
+        'effective_time': effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
+        'amount': values['cantidad'], 'unit': values['unidad'], 'route': values['via'], 'reason': values['motivo'],
+        'next_date': values.get('proxima_fecha'),
+        'withdrawal_meat_days': values.get('retiro_carne_dias'), 'withdrawal_milk_days': values.get('retiro_leche_dias'),
+        'withdrawal_verified_by': actor if declares_withdrawal(values) else None,
+    }
+
+
+def audit_context(actor, row):
+    """Datos del hecho para la auditoría: el responsable se anota cuando no es quien transcribe."""
+    return {'responsable': row.responsible if row.responsible_id != actor.pk else None,
+            'fecha_efectiva': row.effective_date, 'hora_efectiva': row.effective_time}
+
+
+def receipt_for(actor, operation_id):
+    """Acuse de ADR-005: la base común de la operación ya confirmada, sin el expediente."""
+    operation = Operacion.objects.get(author=actor, operation_id=operation_id)
+    return {
+        'operation_id': str(operation.operation_id), 'status': operation.status,
+        'received_at': instant(operation.received_at),
+        'resource_id': str(operation.resource_id) if operation.resource_id else None,
+        'resource_version': operation.resource_version,
+    }
+
+
+def create_treatment(actor, ranch, animal_id, values):
+    stay = actor_stay(actor, ranch.pk, animal_id, PermissionCode.HEALTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='HEALTH')
+    if values['fecha_efectiva'] > ranch_today(ranch):
+        raise ValidationError({'fecha_efectiva': 'No declares una aplicación futura como realizada.'})
+    if stay.animal.facts.filter(kind='DEATH', annulled=False, effective_date__lt=values['fecha_efectiva']).exists():
+        raise StateConflict()
+    require_clinical_validation(actor, ranch, values)
+    product = application_product(values)
     responsible = require_responsible(ranch.pk, values['responsable_id'])
     row = HealthApplication.objects.create(
-        **metadata(actor), animal_id=animal_id, stay=stay, product=product,
-        effective_date=values['fecha_efectiva'], responsible=responsible, amount=values['cantidad'],
-        effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
-        unit=values['unidad'], route=values['via'], reason=values['motivo'], next_date=values.get('proxima_fecha'),
-        withdrawal_meat_days=values.get('retiro_carne_dias'), withdrawal_milk_days=values.get('retiro_leche_dias'),
-        withdrawal_verified_by=actor if ('retiro_carne_dias' in values or 'retiro_leche_dias' in values) else None,
+        **metadata(actor), animal_id=animal_id, stay=stay, **application_fields(actor, values, product, responsible),
     )
-    return row, treatment_data(row)
+    return row, treatment_data(row, batch_id=None), audit_context(actor, row)
 
 
-def treatment_data(row):
-    return {'id': str(row.pk), 'version': row.version, 'fecha_efectiva': row.effective_date,
+def batch_of(row):
+    try:
+        return row.batch_member.batch_id
+    except ObjectDoesNotExist:
+        return None
+
+
+_UNSET = object()
+
+
+def treatment_data(row, batch_id=_UNSET):
+    """Evento/Sanidad de DOC-002 §1.6.2.F: ``actor_id`` transcribió y ``responsable_id`` aplicó."""
+    if batch_id is _UNSET:
+        batch_id = batch_of(row)
+    return {'id': str(row.pk), 'version': row.version, 'tipo': 'TREATMENT', 'animal_id': str(row.animal_id),
+            'lote_id': str(batch_id) if batch_id else None,
+            'fecha_efectiva': row.effective_date,
             'hora_efectiva': row.effective_time,
             'producto_id': str(row.product.identity), 'producto_version': row.product.revision,
             'cantidad': row.amount, 'unidad': row.unit, 'via': row.route, 'motivo': row.reason,
             'retiro_carne_dias': row.withdrawal_meat_days, 'retiro_leche_dias': row.withdrawal_milk_days,
-            'responsable_id': str(row.responsible.public_id), 'proxima_fecha': row.next_date}
+            'responsable_id': str(row.responsible.public_id),
+            'actor_id': str(row.created_by.public_id) if row.created_by_id else None,
+            'proxima_fecha': row.next_date}
 
 
 def correct_treatment(actor, ranch, animal_id, treatment_id, values):

@@ -106,7 +106,9 @@ def write_operation(actor, ranch_id, permission, values, kind, target, request_i
         operation = confirm_operation(actor, ranch, kind, values, fingerprint, resource, result)
         if not audit.get('skip'):
             audit_snapshot(resource, audit.get('action', 'CREATE'), actor, ranch, operation, request_id,
-                           audit.get('after', result), before=audit.get('before'), motivo=values.get('motivo', ''))
+                           audit.get('after', result), before=audit.get('before'), motivo=values.get('motivo', ''),
+                           responsable=audit.get('responsable'), fecha_efectiva=audit.get('fecha_efectiva'),
+                           hora_efectiva=audit.get('hora_efectiva'))
         return result
 
 
