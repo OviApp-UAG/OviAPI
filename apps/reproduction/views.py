@@ -1,8 +1,10 @@
 from rest_framework.response import Response
 from apps.accounts.serializers import StrictSerializer
 from apps.core.domain import DomainAPIView, session_device
-from . import reservations
-from .serializers import BirthInput
+from apps.core.pagination import StrictPageNumberPagination
+from apps.ranches.views import options
+from . import duplicates, reservations
+from .serializers import BirthInput, DuplicateResolveInput
 from .births import submit
 from apps.core.responses import request_id_for
 
@@ -31,3 +33,26 @@ class ReservationReleaseView(DomainAPIView):
         self.input(StrictSerializer)
         reservations.release(request.user, ranch_id, animal_id, reservation_id, session_device(request))
         return Response(status=204)
+
+
+class DuplicateReviewsView(DomainAPIView):
+    """Capturas de parto que coinciden con un envío anterior; ninguna tiene crías en el inventario."""
+    filters = {'status': options(duplicates.DECISION_OF)}
+
+    def get(self, request, ranch_id):
+        duplicates.authorize(request.user, ranch_id)
+        rows = duplicates.suspected_reviews(ranch_id)
+        status = request.query_params.get('status')
+        if status:
+            rows = rows.filter(decision=duplicates.DECISION_OF[status])
+        ordering = request.query_params.get('ordering', '-created_at')
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(rows.order_by(ordering, 'pk'), request, view=self)
+        return paginator.get_paginated_response(duplicates.reviews_data(page))
+
+
+class DuplicateReviewResolveView(DomainAPIView):
+    def post(self, request, ranch_id, review_id):
+        values = self.input(DuplicateResolveInput)
+        return Response(duplicates.resolve(
+            request.user, ranch_id, review_id, values, session_device(request), request_id_for(request)))

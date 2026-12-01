@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from apps.accounts.serializers import NameField, StrictCharField, StrictBooleanField, StrictSerializer
 from apps.core.domain import Command, UUID4Field, StrictDate, StrictNumber
+from apps.ranches.serializers import BaseVersion
 from apps.animals.serializers import ParentInput, MissingInput
 
 
@@ -35,3 +36,10 @@ class BirthInput(Command):
         if len(values['crias']) > 10 and (not values.get('cantidad_extra_confirmada') or not values.get('motivo')):
             raise serializers.ValidationError('Más de diez crías requieren confirmación y motivo.')
         return values
+
+
+class DuplicateResolveInput(Command):
+    """DOC-002 §1.6.6: decisión, versión revisada del primer envío y Motivo."""
+    decision = serializers.ChoiceField(choices=['LINK_DUPLICATE', 'ADMIT_DISTINCT'])
+    first_resource_version = BaseVersion()
+    motivo = NameField(min_length=10, max_length=1000)

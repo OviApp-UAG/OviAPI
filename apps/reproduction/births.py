@@ -30,23 +30,41 @@ def submit(actor, ranch_id, values, device_id, request_id):
     if previous is not None and previous.kind == 'BIRTH_REVIEW':
         if previous.normalized_fingerprint != fingerprint:
             raise IdempotencyConflict()
-        return previous.response_data, 202
+        # API-027: la captura en revisión se repite con el resultado que tenga hoy (ADR-005).
+        from .duplicates import capture_result
+        return capture_result(previous)
     today = ranch_today(ranch)
     affiliated = Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).exists()
-    reason = None
-    if Parto.objects.filter(mother=stay.animal, ranch=ranch, effective_date=values['fecha_efectiva']).exclude(status='ANNULLED').exists() and previous is None:
-        reason = 'POSSIBLE_DUPLICATE'
-    if affiliated and (values['fecha_efectiva'].replace(day=1) != today.replace(day=1) or not values.get('gestacion_id')):
-        reason = 'INSTITUTIONAL_REVIEW'
-    if reason and previous is None:
-        if values.get('reservation_id'):
-            from .reservations import consume_for_birth
-            consume_for_birth(actor, ranch_id, stay.animal_id, values['reservation_id'], device_id)
-        review = BirthReview.objects.create(**metadata(actor), ranch=ranch, mother=stay.animal, reason=reason, payload=normalized)
-        body = {'id': str(review.pk), 'version': review.version, 'status': 'UNDER_REVIEW', 'motivo_revision': reason}
-        op = confirm_operation(actor, ranch, 'BIRTH_REVIEW', values, fingerprint, review, body)
-        audit_snapshot(review, 'CREATE', actor, ranch, op, request_id, {'status': review.status, 'reason': reason})
-        return body, 202
+    institutional = affiliated and (values['fecha_efectiva'].replace(day=1) != today.replace(day=1) or not values.get('gestacion_id'))
+    if previous is None:
+        # API-027 (REGLAS 3.5): otra operación del mismo parto. Con el rancho bloqueado, dos
+        # capturas simultáneas no pueden pasar las dos por aquí sin verse.
+        from .duplicates import find_first
+        first_birth, first_review, basis = find_first(ranch, stay.animal, values['fecha_efectiva'], values.get('gestacion_id'))
+        # El posible duplicado se decide primero: si lo es, la excepción institucional sobra.
+        reason = 'POSSIBLE_DUPLICATE' if basis else ('INSTITUTIONAL_REVIEW' if institutional else None)
+        if reason:
+            if values.get('reservation_id'):
+                from .reservations import consume_for_birth
+                consume_for_birth(actor, ranch_id, stay.animal_id, values['reservation_id'], device_id)
+            review = BirthReview.objects.create(**metadata(actor), ranch=ranch, mother=stay.animal, reason=reason, payload=normalized,
+                first_birth=first_birth, first_review=first_review, match_basis=basis, institutional_review=institutional)
+            body = {'id': str(review.pk), 'version': review.version, 'status': 'UNDER_REVIEW', 'motivo_revision': reason}
+            op = confirm_operation(actor, ranch, 'BIRTH_REVIEW', values, fingerprint, review, body)
+            audit_snapshot(review, 'CREATE', actor, ranch, op, request_id, {'status': review.status, 'reason': reason})
+            return body, 202
+    body, _, _ = register_birth(actor, ranch, stay.animal, values, device_id, responsible, files,
+                                operation_id=values['operation_id'], reservation_id=values.get('reservation_id'))
+    return body, 201
+
+
+def register_birth(author, ranch, mother, values, device_id, responsible, files, *, operation_id, reservation_id=None):
+    """Guarda el parto y sus crías a partir de una captura ya validada: `(resultado, parto, operación)`.
+
+    Es el único paso de captura a parto. Lo usan la ruta (`submit`) y la admisión de una
+    captura que estaba en revisión (API-027), para que las dos guarden lo mismo.
+    """
+    ranch_id = ranch.pk
     offspring = []
     for child in values['crias']:
         from apps.animals.registration import check_catalogs
@@ -64,10 +82,10 @@ def submit(actor, ranch_id, values, device_id, request_id):
         'offspring': offspring, 'evidence_pending': not bool(files),
         'extra_count_confirmed': values.get('cantidad_extra_confirmada', False),
         'reason': values.get('motivo') or values.get('motivo_sin_gestacion') or values.get('motivo_historico') or ''}
-    payload['request_fields'] = normalized
+    payload['request_fields'] = json_data({k: v for k, v in values.items() if k != 'operation_id'})
     try:
-        birth_id, version, op = create_birth_atomic(author=actor, device_id=device_id, ranch=ranch, mother=stay.animal,
-            payload=payload, operation_id=values['operation_id'], reservation_id=values.get('reservation_id'))
+        birth_id, version, op = create_birth_atomic(author=author, device_id=device_id, ranch=ranch, mother=mother,
+            payload=payload, operation_id=operation_id, reservation_id=reservation_id)
     except BirthDomainError as exc:
         from apps.core.exceptions import AnimalFolioConflict, StateConflict
         if exc.code == 'ANIMAL_FOLIO_CONFLICT':
@@ -83,4 +101,4 @@ def submit(actor, ranch_id, values, device_id, request_id):
         child.animal.evidence.add(*files)
     body = {'id': str(birth_id), 'version': version, 'status': birth.status,
             'crias': [{'client_ref': str(c.client_ref), 'animal_id': str(c.animal_id)} for c in birth.crias.all()]}
-    return body, 201
+    return body, birth, op
