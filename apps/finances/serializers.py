@@ -10,9 +10,9 @@ from apps.ranches.serializers import OperationId
 
 # Códigos iniciales derivados de los conceptos enumerados en REGLAS_DE_NEGOCIO §8.2.
 FINANCIAL_CATEGORIES = {
-    'INCOME': frozenset({'ANIMAL_SALE', 'PRODUCT_SALE', 'SERVICES', 'SUPPORT', 'OTHER_INCOME'}),
+    'INCOME': frozenset({'ANIMAL_SALE', 'PRODUCT_SALE', 'SERVICES', 'SUPPORT', 'OTHER_INCOME', 'FINANCIAL_ADJUSTMENT'}),
     'EXPENSE': frozenset({'FEED', 'ANIMAL_PURCHASE', 'MEDICINE_HEALTH', 'LABOR', 'TRANSPORT',
-                          'MAINTENANCE', 'SERVICES', 'INVESTMENT_EQUIPMENT'}),
+                          'MAINTENANCE', 'SERVICES', 'INVESTMENT_EQUIPMENT', 'FINANCIAL_ADJUSTMENT'}),
 }
 
 
@@ -98,6 +98,21 @@ class PaymentCreate(StrictSerializer):
     fecha_pago = StrictDate()
     importe_mxn = PositiveMoney()
     comprobante_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+class MotiveCommand(StrictSerializer):
+    motivo = serializers.CharField(min_length=10, max_length=1000, trim_whitespace=True)
+
+
+class FinancialAdjustmentCreate(MotiveCommand):
+    importe_mxn = StrictNumber(max_digits=16, decimal_places=4, min_value=Decimal('0.0001'), required=False)
+    productive_fact_annulled = serializers.BooleanField(required=False, default=False)
+    productive_fact_id = serializers.UUIDField(required=False, allow_null=True)
+
+    def validate(self, data):
+        if data.get('productive_fact_annulled') and not data.get('productive_fact_id'):
+            raise serializers.ValidationError({'productive_fact_id': 'Se requiere la referencia del hecho anulado.'})
+        return data
 
 
 class PeriodCreate(StrictSerializer):

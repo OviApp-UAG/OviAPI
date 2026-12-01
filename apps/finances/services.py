@@ -8,7 +8,8 @@ from rest_framework.exceptions import ValidationError
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 from apps.core.exceptions import IdempotencyConflict, StateConflict
 from apps.ranches.models import Ranch
-from .models import FinancialCostAllocation, FinancialEntry, FinancialPayment, FinancialPeriod
+from .models import (FinancialCostAllocation, FinancialEntry, FinancialPayment, FinancialPeriod,
+                    FinancialPeriodClosure)
 
 
 def period_for(ranch, day):
@@ -78,8 +79,11 @@ def _entry_data(entry):
         'contraparte': entry.contraparte, 'animal_id': str(entry.animal_id) if entry.animal_id else None,
         'lote_id': str(entry.lote_id) if entry.lote_id else None,
         'movement_id': str(entry.movement_id) if entry.movement_id else None,
+        'productive_fact_id': str(entry.productive_fact_id) if entry.productive_fact_id else None,
+        'productive_fact_annulled': entry.productive_fact_annulled,
         'comprobante_id': str(entry.comprobante_id) if entry.comprobante_id else None,
         'is_proposal': entry.is_proposal,
+        'adjusts_entry_id': str(entry.adjusts_entry_id) if entry.adjusts_entry_id else None,
         'clasificacion_egreso': ('INVESTMENT' if entry.tipo == FinancialEntry.EXPENSE and
                                  entry.categoria_codigo == 'INVESTMENT_EQUIPMENT' else
                                  'OPERATING_EXPENSE' if entry.tipo == FinancialEntry.EXPENSE else None),
@@ -216,13 +220,196 @@ def create_payment(ranch_id, entry_id, actor, values, request_id):
 
 
 def period_data(period):
+    from .serializers import FINANCIAL_CATEGORIES
     payments = FinancialPayment.objects.filter(period=period)
     confirmed_income = payments.filter(entry__tipo=FinancialEntry.INCOME).aggregate(total=Sum('importe_mxn'))['total'] or Decimal('0.00')
     confirmed_expense = payments.filter(entry__tipo=FinancialEntry.EXPENSE).aggregate(total=Sum('importe_mxn'))['total'] or Decimal('0.00')
-    pending = FinancialEntry.objects.filter(period=period, estado_pago=FinancialEntry.PENDING)
+    pending = FinancialEntry.objects.filter(period=period, estado_pago=FinancialEntry.PENDING).order_by('fecha_hecho', 'id')
     pending_income = sum((entry.outstanding_amount_mxn for entry in pending.filter(tipo=FinancialEntry.INCOME)), Decimal('0.00'))
     pending_expense = sum((entry.outstanding_amount_mxn for entry in pending.filter(tipo=FinancialEntry.EXPENSE)), Decimal('0.00'))
+    pending_rows = list(pending)
+    entry_rows = period.entries.order_by('fecha_hecho', 'id')
     return {'id': str(period.pk), 'periodo': period.periodo, 'status': period.status,
             'confirmed_income_mxn': str(confirmed_income), 'confirmed_expense_mxn': str(confirmed_expense),
             'pending_receivable_mxn': str(pending_income), 'pending_payable_mxn': str(pending_expense),
+            'entries': [
+                {'entry_id': str(entry.pk), 'fecha_hecho': entry.fecha_hecho.isoformat(), 'tipo': entry.tipo,
+                 'categoria_codigo': entry.categoria_codigo, 'descripcion': entry.descripcion,
+                 'importe_mxn': str(entry.importe_mxn), 'paid_amount_mxn': str(entry.paid_amount_mxn),
+                 'outstanding_amount_mxn': str(entry.outstanding_amount_mxn), 'estado_pago': entry.estado_pago}
+                for entry in entry_rows
+            ],
+            'pending_commitments': [
+                {'entry_id': str(entry.pk), 'tipo': entry.tipo, 'descripcion': entry.descripcion,
+                 'importe_mxn': str(entry.importe_mxn), 'paid_amount_mxn': str(entry.paid_amount_mxn),
+                 'outstanding_amount_mxn': str(entry.outstanding_amount_mxn)}
+                for entry in pending_rows
+            ],
+            'missing_items': [
+                {'entry_id': str(entry.pk), 'code': 'UNCLASSIFIED_CATEGORY'}
+                for entry in period.entries.exclude(categoria_codigo__in=set().union(*FINANCIAL_CATEGORIES.values())).order_by('id')
+            ],
+            'prepared_at': period.prepared_at.isoformat() if period.prepared_at else None,
+            'prepared_by_id': str(period.prepared_by.public_id) if period.prepared_by_id else None,
+            'closed_at': period.closed_at.isoformat() if period.closed_at else None,
+            'closed_by_id': str(period.closed_by.public_id) if period.closed_by_id else None,
+            'closure_history': [
+                {'closure_id': str(closure.pk), 'version': closure.version,
+                 'closed_at': closure.closed_at.isoformat(), 'closed_by_id': str(closure.closed_by.public_id),
+                 'reason': closure.reason}
+                for closure in period.closures.select_related('closed_by').all()
+            ],
             'version': period.version}
+
+
+@transaction.atomic
+def create_period(ranch_id, actor, month, request_id):
+    ranch = Ranch.objects.select_for_update().get(pk=ranch_id)
+    if FinancialPeriod.objects.filter(ranch=ranch, periodo=month).exists():
+        raise StateConflict()
+    period = FinancialPeriod.objects.create(ranch=ranch, periodo=month, status=FinancialPeriod.OPEN, version=1)
+    registrar_auditoria(
+        ambito=ambito_rancho(ranch), recurso=period, accion='CREATE', actor=actor,
+        despues={'periodo': month, 'status': period.status, 'version': period.version},
+        version_despues=period.version, request_id=request_id,
+    )
+    return period_data(period)
+
+
+@transaction.atomic
+def prepare_period(ranch_id, period_id, actor, reason, request_id):
+    period = FinancialPeriod.objects.select_for_update().select_related('ranch').filter(
+        pk=period_id, ranch_id=ranch_id,
+    ).first()
+    if period is None:
+        from rest_framework.exceptions import NotFound
+        raise NotFound()
+    if period.status == FinancialPeriod.CLOSED:
+        raise StateConflict()
+    before = {'status': period.status, 'version': period.version}
+    period.status = FinancialPeriod.PREPARED
+    period.version += 1
+    period.prepared_at = timezone.now()
+    period.prepared_by = actor
+    period.preparation_reason = reason
+    period.save(update_fields=('status', 'version', 'prepared_at', 'prepared_by', 'preparation_reason', 'updated_at'))
+    summary = period_data(period)
+    registrar_auditoria(
+        ambito=ambito_rancho(period.ranch), recurso=period, accion='UPDATE', actor=actor,
+        antes=before, despues={'status': period.status, 'version': period.version,
+                              'pending_commitment_count': len(summary['pending_commitments']),
+                              'missing_item_count': len(summary['missing_items']),
+                              'pending_receivable_mxn': summary['pending_receivable_mxn'],
+                              'pending_payable_mxn': summary['pending_payable_mxn']},
+        version_antes=before['version'], version_despues=period.version,
+        motivo=reason, exigir_motivo=True, request_id=request_id,
+    )
+    return summary
+
+
+@transaction.atomic
+def close_period(ranch_id, period_id, actor, reason, request_id):
+    period = FinancialPeriod.objects.select_for_update().select_related('ranch').filter(
+        pk=period_id, ranch_id=ranch_id,
+    ).first()
+    if period is None:
+        from rest_framework.exceptions import NotFound
+        raise NotFound()
+    if period.status != FinancialPeriod.PREPARED:
+        raise StateConflict()
+    before = {'status': period.status, 'version': period.version}
+    period.status = FinancialPeriod.CLOSED
+    period.version += 1
+    period.closed_at = timezone.now()
+    period.closed_by = actor
+    period.closure_reason = reason
+    period.save(update_fields=('status', 'version', 'closed_at', 'closed_by', 'closure_reason', 'updated_at'))
+    summary = period_data(period)
+    closure = FinancialPeriodClosure.objects.create(
+        period=period, version=period.version, summary=summary, reason=reason,
+        closed_at=period.closed_at, closed_by=actor,
+    )
+    summary['closure_id'] = str(closure.pk)
+    summary['closure_history'].append({
+        'closure_id': str(closure.pk), 'version': closure.version, 'closed_at': closure.closed_at.isoformat(),
+        'closed_by_id': str(actor.public_id), 'reason': reason,
+    })
+    registrar_auditoria(
+        ambito=ambito_rancho(period.ranch), recurso=period, accion='CLOSE', actor=actor,
+        antes=before, despues={'status': period.status, 'version': period.version,
+                              'closure_id': closure.pk,
+                              'pending_commitment_count': len(summary['pending_commitments']),
+                              'missing_item_count': len(summary['missing_items']),
+                              'pending_receivable_mxn': summary['pending_receivable_mxn'],
+                              'pending_payable_mxn': summary['pending_payable_mxn']},
+        version_antes=before['version'], version_despues=period.version,
+        motivo=reason, request_id=request_id,
+    )
+    return summary
+
+
+@transaction.atomic
+def reopen_period(ranch_id, period_id, actor, reason, request_id):
+    period = FinancialPeriod.objects.select_for_update().select_related('ranch').filter(
+        pk=period_id, ranch_id=ranch_id,
+    ).first()
+    if period is None:
+        from rest_framework.exceptions import NotFound
+        raise NotFound()
+    if period.status != FinancialPeriod.CLOSED:
+        raise StateConflict()
+    before = {'status': period.status, 'version': period.version}
+    period.status = FinancialPeriod.OPEN
+    period.version += 1
+    period.reopened_at = timezone.now()
+    period.reopened_by = actor
+    period.reopening_reason = reason
+    period.save(update_fields=('status', 'version', 'reopened_at', 'reopened_by', 'reopening_reason', 'updated_at'))
+    result = period_data(period)
+    registrar_auditoria(
+        ambito=ambito_rancho(period.ranch), recurso=period, accion='REOPEN', actor=actor,
+        antes=before, despues={'status': period.status, 'version': period.version,
+                              'closure_ids': list(period.closures.values_list('id', flat=True))},
+        version_antes=before['version'], version_despues=period.version,
+        motivo=reason, request_id=request_id,
+    )
+    return result
+
+
+@transaction.atomic
+def create_adjustment(ranch_id, entry_id, actor, values, request_id):
+    original = FinancialEntry.objects.select_for_update().select_related('ranch', 'period').filter(
+        pk=entry_id, ranch_id=ranch_id,
+    ).first()
+    if original is None:
+        from rest_framework.exceptions import NotFound
+        raise NotFound()
+    if original.adjusts_entry_id:
+        raise ValidationError({'entry_id': 'Un asiento compensatorio no puede compensarse como original.'})
+    source_period = FinancialPeriod.objects.select_for_update().get(pk=original.period_id)
+    from apps.core.domain import ranch_today
+    effective_day = ranch_today(original.ranch)
+    target_period = period_for(original.ranch, effective_day)
+    amount = values.get('importe_mxn', original.importe_mxn).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    if amount <= Decimal('0.00'):
+        raise ValidationError({'importe_mxn': 'El importe compensatorio debe ser mayor que cero.'})
+    productive_fact_id = values.get('productive_fact_id')
+    entry = FinancialEntry.objects.create(
+        ranch=original.ranch, period=target_period,
+        tipo=FinancialEntry.EXPENSE if original.tipo == FinancialEntry.INCOME else FinancialEntry.INCOME,
+        categoria_codigo='FINANCIAL_ADJUSTMENT', descripcion=f"Ajuste: {original.descripcion}"[:1000],
+        fecha_hecho=effective_day, importe_mxn=amount, estado_pago=FinancialEntry.PENDING, contraparte=original.contraparte,
+        animal_id=original.animal_id, lote_id=original.lote_id,
+        movement_id=original.movement_id, productive_fact_id=productive_fact_id,
+        productive_fact_annulled=values.get('productive_fact_annulled', False), adjusts_entry=original,
+        actor=actor, created_by=actor, updated_by=actor,
+    )
+    registrar_auditoria(
+        ambito=ambito_rancho(original.ranch), recurso=entry, accion='CREATE', actor=actor,
+        despues={'adjusts_entry_id': original.pk, 'period_id': target_period.pk,
+                 'importe_mxn': amount, 'productive_fact_annulled': values.get('productive_fact_annulled', False),
+                 'productive_fact_id': productive_fact_id,
+                 'original_payment_ids': list(original.payments.values_list('id', flat=True))},
+        version_despues=entry.version, motivo=values['motivo'], exigir_motivo=True, request_id=request_id,
+    )
+    return _entry_data(entry)

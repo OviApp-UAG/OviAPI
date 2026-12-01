@@ -12,7 +12,7 @@ from apps.auditing.models import Auditoria
 from apps.animals.models import Animal, EstanciaAnimal
 from apps.nutrition.models import FormulaComponent, FormulaVersion, IngredientVersion
 from apps.ranches.models import Ranch, Vinculo
-from .models import FinancialEntry, FinancialPayment, FinancialPeriod
+from .models import FinancialEntry, FinancialPayment, FinancialPeriod, FinancialPeriodClosure
 
 
 BASE = '/api/v1/ranches/{}/'
@@ -27,8 +27,8 @@ class FinancialAPITests(TestCase):
         cls.other_owner = user_model.objects.create_user(nombre='Otro dueño QA', phone='+12025550103', phone_verified=True)
         cls.ranch = cls.make_ranch(cls.owner, 'Rancho A')
         cls.other_ranch = cls.make_ranch(cls.other_owner, 'Rancho B')
-        cls.link(cls.owner, cls.ranch, ['finance.view', 'finance.capture', 'nutrition.read'])
-        cls.link(cls.worker, cls.ranch, ['health.read', 'health.capture'])
+        cls.link(cls.owner, cls.ranch, ['finance.view', 'finance.capture', 'finance.close', 'nutrition.read'])
+        cls.link(cls.worker, cls.ranch, ['health.read', 'health.capture', 'finance.capture'], profile='WORKER')
         cls.link(cls.other_owner, cls.other_ranch, ['finance.view', 'finance.capture'])
 
     @classmethod
@@ -39,16 +39,20 @@ class FinancialAPITests(TestCase):
         )
 
     @staticmethod
-    def link(user, ranch, permissions):
+    def link(user, ranch, permissions, profile='OWNER'):
         Vinculo.objects.create(
-            user=user, ranch=ranch, scope_type='RANCH', profile='OWNER', permissions=permissions,
+            user=user, ranch=ranch, scope_type='RANCH', profile=profile, permissions=permissions,
             valid_from=timezone.now() - timedelta(days=1), principal=user == ranch.official_owner,
         )
 
     def setUp(self):
         self.client = APIClient()
-        authenticate_client(self.client, self.owner)
+        self.session = authenticate_client(self.client, self.owner)
         self.url = BASE.format(self.ranch.pk) + 'financial-entries/'
+
+    def reauthenticate_recently(self):
+        self.session.reauthenticated_at = timezone.now()
+        self.session.save(update_fields=('reauthenticated_at',))
 
     def payload(self, **overrides):
         return {
@@ -247,3 +251,108 @@ class FinancialAPITests(TestCase):
         reversed_query = query.replace('fecha_desde=2026-04-01&fecha_hasta=2026-04-10',
                                        'fecha_desde=2026-04-11&fecha_hasta=2026-04-10')
         self.assertEqual(self.client.get(reversed_query).status_code, 400)
+
+    def period_url(self):
+        return BASE.format(self.ranch.pk) + 'financial-periods/'
+
+    def test_period_create_prepare_close_and_closed_payment_guard(self):
+        created = self.client.post(self.period_url(), {'periodo': '2026-07'}, format='json')
+        self.assertEqual(created.status_code, 201, created.content)
+        period = created.json()['data']
+        self.assertEqual((period['status'], period['version']), ('OPEN', 1))
+        self.assertFalse(FinancialEntry.objects.filter(period_id=period['id']).exists())
+        self.assertEqual(self.client.post(self.period_url(), {'periodo': '2026-07'}, format='json').status_code, 409)
+        entry = self.post_entry(self.payload(fecha_hecho='2026-07-10', importe_mxn=55))
+        prepared = self.client.post(self.period_url() + f"{period['id']}/prepare/",
+                                    {'motivo': 'Preparación mensual de prueba'}, format='json')
+        self.assertEqual(prepared.status_code, 200, prepared.content)
+        result = prepared.json()['data']
+        self.assertEqual((result['status'], result['version']), ('PREPARED', 2))
+        self.assertEqual(result['pending_receivable_mxn'], '55.00')
+        self.assertEqual(result['pending_commitments'][0]['entry_id'], entry['id'])
+        self.reauthenticate_recently()
+        closed = self.client.post(self.period_url() + f"{period['id']}/close/",
+                                  {'motivo': 'Cierre autorizado de prueba'}, format='json')
+        self.assertEqual(closed.status_code, 200, closed.content)
+        self.assertEqual((closed.json()['data']['status'], closed.json()['data']['version']), ('CLOSED', 3))
+        self.assertEqual(FinancialPeriodClosure.objects.filter(period_id=period['id']).count(), 1)
+        payment = self.client.post(self.url + f"{entry['id']}/payments/",
+                                   {'fecha_pago': '2026-07-20', 'importe_mxn': 10}, format='json')
+        self.assertEqual(payment.status_code, 409)
+        self.assertEqual(payment.json()['error']['code'], 'STATE_CONFLICT')
+
+    def test_worker_cannot_close_even_with_finance_capture(self):
+        period = self.client.post(self.period_url(), {'periodo': '2026-08'}, format='json').json()['data']
+        prepared = self.client.post(self.period_url() + f"{period['id']}/prepare/",
+                                    {'motivo': 'Preparación para probar permisos'}, format='json')
+        self.assertEqual(prepared.status_code, 200)
+        authenticate_client(self.client, self.worker)
+        response = self.client.post(self.period_url() + f"{period['id']}/close/",
+                                    {'motivo': 'Intento de cierre sin autoridad'}, format='json')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()['error']['code'], 'PERMISSION_DENIED')
+
+    def test_owner_close_requires_recent_reauthentication(self):
+        period = self.client.post(self.period_url(), {'periodo': '2026-11'}, format='json').json()['data']
+        self.client.post(self.period_url() + f"{period['id']}/prepare/",
+                         {'motivo': 'Preparación para reautenticación'}, format='json')
+        denied = self.client.post(self.period_url() + f"{period['id']}/close/",
+                                  {'motivo': 'Cierre sin reautenticación reciente'}, format='json')
+        self.assertEqual(denied.status_code, 403)
+        self.reauthenticate_recently()
+        allowed = self.client.post(self.period_url() + f"{period['id']}/close/",
+                                   {'motivo': 'Cierre luego de reautenticación'}, format='json')
+        self.assertEqual(allowed.status_code, 200, allowed.content)
+
+    def test_reopen_is_versioned_and_keeps_prior_closure_and_audit(self):
+        period = self.client.post(self.period_url(), {'periodo': '2026-09'}, format='json').json()['data']
+        self.client.post(self.period_url() + f"{period['id']}/prepare/",
+                         {'motivo': 'Preparación para cierre histórico'}, format='json')
+        self.reauthenticate_recently()
+        self.client.post(self.period_url() + f"{period['id']}/close/",
+                         {'motivo': 'Cierre histórico autorizado'}, format='json')
+        closure = FinancialPeriodClosure.objects.get(period_id=period['id'])
+        self.reauthenticate_recently()
+        response = self.client.post(self.period_url() + f"{period['id']}/reopen/",
+                                    {'motivo': 'Reapertura versionada de prueba'}, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual((response.json()['data']['status'], response.json()['data']['version']), ('OPEN', 4))
+        closure.refresh_from_db()
+        self.assertEqual(closure.summary['status'], 'CLOSED')
+        self.assertTrue(Auditoria.objects.filter(resource_id=period['id'], action='REOPEN', after_version=4).exists())
+
+    def test_adjustment_preserves_original_payments_closure_and_rounds_half_up(self):
+        original = self.post_entry(self.payload(fecha_hecho='2026-10-10', importe_mxn=10.00,
+                                               estado_pago='PAID', fecha_pago='2026-10-12'))
+        period = FinancialPeriod.objects.get(pk=original['period_id'])
+        self.client.post(self.period_url() + f"{period.pk}/prepare/",
+                         {'motivo': 'Preparación para ajuste compensatorio'}, format='json')
+        self.reauthenticate_recently()
+        self.client.post(self.period_url() + f"{period.pk}/close/",
+                         {'motivo': 'Cierre que conserva el hecho original'}, format='json')
+        original_before = FinancialEntry.objects.get(pk=original['id'])
+        payment_before = list(FinancialPayment.objects.filter(entry_id=original['id']).values_list('id', 'importe_mxn'))
+        closure_before = FinancialPeriodClosure.objects.get(period=period)
+        productive_fact_id = str(uuid4())
+        response = self.client.post(self.url + f"{original['id']}/adjustments/", {
+            'motivo': 'Compensación por anulación productiva', 'importe_mxn': 1.005,
+            'productive_fact_annulled': True, 'productive_fact_id': productive_fact_id,
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.content)
+        adjustment = response.json()['data']
+        self.assertEqual(adjustment['importe_mxn'], '1.01')
+        self.assertEqual(adjustment['adjusts_entry_id'], original['id'])
+        self.assertIs(adjustment['productive_fact_annulled'], True)
+        self.assertEqual(adjustment['productive_fact_id'], productive_fact_id)
+        self.assertNotEqual(adjustment['period_id'], str(period.pk))
+        original_after = FinancialEntry.objects.get(pk=original['id'])
+        self.assertEqual((original_after.importe_mxn, original_after.version),
+                         (original_before.importe_mxn, original_before.version))
+        self.assertEqual(list(FinancialPayment.objects.filter(entry_id=original['id']).values_list('id', 'importe_mxn')),
+                         payment_before)
+        closure_before.refresh_from_db()
+        self.assertEqual(closure_before.summary['status'], 'CLOSED')
+        audit = Auditoria.objects.get(resource_id=adjustment['id'], action='CREATE')
+        self.assertEqual(audit.reason, 'Compensación por anulación productiva')
+        changes = {change['field']: change for change in audit.changes}
+        self.assertEqual(changes['adjusts_entry_id']['after'], original['id'])
