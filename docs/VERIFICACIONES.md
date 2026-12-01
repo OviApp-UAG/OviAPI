@@ -120,6 +120,126 @@ La verificación reproducible es `python tools/verificar.py --concurrencia hilos
 con PostgreSQL de pruebas. El modo `gthread` sigue requiriendo Linux/macOS y no
 queda acreditado por una ejecución con hilos en Windows.
 
+## API-033 · Cartilla individual y aplicaciones por lote
+
+[OviAPI #33](https://github.com/OviApp-UAG/OviAPI/issues/33) registra la cartilla
+individual y la aplicación sanitaria por lote de RF-08 conforme a REGLAS 6.1,
+DOC-002 §1.6.7 y ADR-005. Las rutas, la entrada y las reglas están en el README,
+«API-033».
+
+```bash
+python manage.py makemigrations --check --dry-run
+python manage.py test apps.health.test_cartilla_lotes
+```
+
+`apps/health/test_cartilla_lotes.py` tiene 43 pruebas. Seis revisan la forma de la
+entrada sin base de datos; las demás usan PostgreSQL, las rutas reales y JWT de
+API-006. Todos los datos son sintéticos.
+
+| Criterio | Pruebas | Esperado |
+|---|---|---|
+| A-17: el lote excluye B y no corresponde próxima fecha | `test_a17_lote_excluye_b_y_las_cartillas_muestran_solo_incluidos`, `test_proxima_fecha_nula_o_futura_se_conserva`, `test_lote_sin_exclusiones` | 201; A y C tienen una aplicación con dosis, unidad, responsable y `lote_id`; B no tiene aplicación ni en su cartilla ni en la tabla y aparece `EXCLUDED`/`NOT_APPLIED` con su motivo; guardar sin `proxima_fecha` no falla |
+| A-18: el trabajador aísla y reintegra pero no valida | `test_a18_trabajador_aisla_y_reintegra_pero_no_valida`, `test_trabajador_no_corrige_la_cartilla_clinica`, `test_dueno_sin_acreditacion_tampoco_registra_retiro`, `test_veterinaria_acreditada_registra_retiro_en_lote`, `test_veterinaria_sin_acreditacion_vigente_no_valida` | Aislamiento y reintegración 201 con fecha, motivo y responsable, y 400 si llega una propiedad de foto; retiro en lote o individual 403 sin filas ni operación; la veterinaria acreditada sí lo registra y queda como quien lo verificó |
+| Datos obligatorios (issue, punto 1) | `EntradaDelLoteTests` (6), `test_cartilla_individual_exige_cada_dato_obligatorio` | Falta de fecha, producto, versión, cantidad, unidad, vía, motivo, responsable o `animal_ids`: 400 en ese campo; cantidad cero, cadena, booleano o con 4 decimales: 400 |
+| Animales incluidos y exclusiones (issue, punto 2) | `test_referencia_ajena_rechaza_todo_el_lote_antes_de_aplicar`, `test_estancia_cerrada_antes_de_la_fecha_no_es_miembro`, `test_muerte_anterior_rechaza_el_lote_y_el_animal_puede_excluirse`, `test_el_lote_guardado_no_cambia_al_mover_sacar_o_corregir_animales` | Animal ajeno, inexistente o que ingresó después: 400 en `animal_ids[1]` o `excluded_animal_ids[1].animal_id`, cero filas; muerte anterior: 409; cambiar corral, cerrar estancia, corregir la aplicación o incluir a B en otro lote deja el primero idéntico |
+| Transcriptor y aplicador (issue, punto 3) | `test_transcriptor_y_aplicador_quedan_identificados_en_lote_cartilla_y_auditoria`, `test_quien_aplica_y_transcribe_es_la_misma_persona`, `test_responsable_debe_estar_identificado_en_el_rancho`, `test_cartilla_individual_distingue_responsables_y_devuelve_dosis_numerica` | `actor_id` y `responsable_id` distintos en lote, cartilla y filas; la auditoría trae actor, responsable, ámbito, versión, motivo y fecha efectiva; un responsable sin vínculo en el rancho: 400 |
+| Acuse e idempotencia (ADR-005) | `test_reintento_devuelve_el_mismo_lote_y_acuse_sin_aplicar_dos_veces`, `test_reintento_individual_devuelve_la_misma_aplicacion_y_acuse`, `test_misma_operacion_con_otro_contenido_es_conflicto`, `test_la_misma_operacion_por_la_ruta_individual_no_abre_un_segundo_hecho`, `test_operacion_de_otra_cuenta_es_independiente`, `test_un_rechazo_no_consume_la_operacion`, `test_permiso_retirado_no_repite_el_acuse` | Reintento: 201 con el mismo `data` y `meta.receipt` y otro `request_id`; 1 lote, 3 participaciones, 2 aplicaciones, 1 operación y 1 evento de auditoría. Otro contenido: 409 `IDEMPOTENCY_CONFLICT`. Sin el permiso: 403, no el acuse guardado |
+| Permisos y ámbito (ADR-004) | `test_sin_captura_sanitaria_no_se_registra_lote`, `test_capturista_sin_consulta_recibe_su_acuse_pero_no_lee_el_lote`, `test_consulta_del_lote_respeta_permiso_y_ambito`, `test_rutas_del_lote_no_admiten_otros_metodos` | Sin `health.capture`: 403; sin sesión: 401; cuenta de otro rancho: 404, también al pedir el lote por la ruta de su propio rancho; quien solo tiene captura recibe su 201 y su acuse, pero el GET le responde 403; PUT, PATCH y DELETE: 405 |
+| Lectura sin efectos (ADR-008) | `test_consulta_del_lote_no_escribe` | El GET no ejecuta `INSERT`, `UPDATE` ni `DELETE` de negocio y deja iguales operaciones, auditoría, avisos de retiro, participaciones y aplicaciones |
+| Costo acotado | `test_el_costo_en_consultas_no_crece_con_cada_animal` | Un lote de 60 animales usa a lo sumo 2 consultas más que uno de 5 |
+| Restricciones de la base (DOC-003 §1.7.12) | `test_base_rechaza_participaciones_incoherentes`, `test_base_rechaza_estancia_de_otro_animal`, `test_una_aplicacion_pertenece_a_un_solo_lote` | `IntegrityError` por SQL directo: incluido sin aplicación o con motivo, excluido sin motivo o con aplicación, animal repetido, dosis cero, estancia de otro animal y aplicación en dos lotes |
+| Envíos simultáneos | `LoteSanitarioConcurrenteTests` (2), con hilos y conexiones reales | 6 envíos a la vez de la misma operación: seis 201 con el mismo lote y acuse, y una sola aplicación por animal. 4 lotes distintos a la vez sobre los mismos animales, dos con el orden invertido: cuatro 201 sin interbloqueo |
+
+### Cómo se sabe que estas pruebas detectan fallos
+
+El 2026-12-01 se quitaron a propósito, uno por uno, 18 controles en el árbol de
+trabajo (cada archivo se restauró al terminar; no hubo commits) y se corrió el
+módulo, que entonces tenía 42 pruebas, contra una base aparte.
+
+| Control quitado | Resultado |
+|---|---|
+| Validación profesional en el lote | Código 1: 5 fallas (A-18 y dueño sin acreditación) |
+| Validación profesional en la ruta individual | Código 1: 4 fallas (A-18) |
+| Rechazo de referencias ajenas | Código 1: 5 errores (referencia ajena, estancia cerrada, rechazo que no consume la operación) |
+| Filtro de rancho al buscar estancias | Código 1: 2 fallas (referencia ajena) |
+| Estancia que cubre la fecha del hecho | Código 1: 3 fallas (estancia cerrada e ingreso posterior) |
+| Muerte anterior a la fecha | Código 1: 1 falla |
+| Fecha futura | Código 1: 2 fallas |
+| Excluido sin aplicación (se aplicó también a los excluidos) | Código 1: 10 fallas, entre ellas A-17 |
+| Resultado `NOT_APPLIED` del excluido | Código 1: 1 falla (A-17) |
+| Rancho de la ruta al leer el lote | Código 1: 1 falla (ámbito) |
+| Permiso de consulta sanitaria al leer el lote | Código 1: 1 falla |
+| `actor_id` distinto del responsable | Código 1: 2 fallas (A-17 y cartilla individual) |
+| Responsable en la auditoría | Código 1: 2 fallas |
+| Animal aplicado y excluido a la vez | Código 1: 1 falla |
+| Máximo de miembros por operación | Código 1: 1 falla |
+| Unidad compatible con el producto | Código 1: 2 fallas |
+| `lote_id` de la aplicación | Código 1: 2 fallas |
+| Bloqueo de los animales en orden de identidad | **Código 0: no se detecta.** El bloqueo del rancho ya ordena las escrituras del mismo rancho; el de animales coordina con escrituras que llegan por otro rancho (transferencias) y no tiene prueba propia |
+
+Las restricciones de la base y la unicidad de la operación no se probaron
+quitándolas: exigirían otra migración. Sus pruebas las ejercitan por SQL directo
+y con conexiones simultáneas.
+
+### Medición informativa de un lote grande
+
+Una sola petición, sin carga, en Windows 11 con Python 3.13.7 y PostgreSQL 17.12
+(2026-12-01), con 10% de excluidos:
+
+| Miembros | Envío | Reintento | Lectura | Respuesta |
+|---|---|---|---|---|
+| 100 | 0.20 s | 0.04 s | 0.02 s | 23 KB |
+| 1,000 | 0.66 s | 0.06 s | 0.04 s | 221 KB |
+| 5,000 | 3.07 s | 0.19 s | 0.11 s | 1.1 MB |
+
+No es una medición de RNF-05 ni de capacidad (OPS-010): solo muestra que el
+máximo técnico de 5,000 miembros se guarda en una transacción sin una consulta
+por animal. El script de medición no se conservó en el repositorio.
+
+### Decisiones que debe confirmar un mantenedor
+
+1. **Todo o nada.** DOC-002 §1.6.7 dice que «se rechaza referencia ajena antes de
+   aplicar» y que el 201 trae «miembros efectivamente incluidos»; DOC-003 y REGLAS
+   4.4 piden que cada miembro conserve «resultado propio» sin «declarar aplicado lo
+   que no se aceptó». Se implementó la lectura literal del contrato: el lote es
+   una unidad atómica y el resultado por miembro es `APPLIED` o `NOT_APPLIED`. Si
+   se quiere aceptación parcial (aplicar a los válidos y devolver a los demás
+   como no aceptados), el modelo ya guarda el resultado por participación y
+   bastaría agregar un tercer valor; el contrato tendría que decirlo.
+2. **Código del rechazo por muerte anterior.** El lote responde 409
+   `STATE_CONFLICT` sin decir cuál animal, igual que la ruta individual. ADR-002
+   solo define `details` para errores de validación.
+3. **Un evento de auditoría por lote.** Se sigue el precedente del parto (un
+   evento por unidad de negocio). Las aplicaciones individuales creadas por el
+   lote no tienen evento `CREATE` propio; sí lo tienen sus correcciones. Con más
+   de unos 100 animales la lista del evento se sustituye por tamaño y huella.
+4. **`retiro_*: null`.** La ruta individual ya trataba la sola presencia del
+   campo, aunque fuera `null`, como validación profesional; el lote hace lo
+   mismo. DOC-002 dice que ausente y desconocido no equivalen a cero, pero no si
+   un capturista puede enviar `null`.
+5. **Motivo de exclusión de 10 a 1,000 caracteres**, por el tipo Motivo de
+   DOC-002 §1.6.2.B. Un motivo breve como «Enferma» se rechaza.
+6. **Representación del lote sin estado vivo de las aplicaciones.** El lote
+   devuelve lo que registró; si después se corrige la aplicación de un animal,
+   el cambio se ve en su cartilla y no en el lote. Así un reintento devuelve
+   exactamente el resultado registrado.
+
+### Puntos encontrados en código que no es de API-033
+
+No se corrigieron; se registran para sus responsables.
+
+1. **`GET ranches/{id}/alerts/` crea filas** (`apps/health/services.py`,
+   `alerts`): usa `get_or_create` sobre `WithdrawalAlert` para dar identidad y
+   versión a cada aviso calculado. ADR-008 pide que GET consulte sin cambiar
+   negocio; es una caché de proyección, pero cada cálculo distinto agrega una
+   fila durante una lectura.
+2. **`hora_efectiva` sale con dos formas**: el POST individual la devuelve con
+   el desplazamiento recibido y el GET de la cartilla en UTC con `Z`. El lote
+   usa siempre UTC con `Z`.
+3. **La rama `feature/jonathan_api032`** (`apps/health/productos.py`) no está
+   integrada y su issue (#26) sigue abierto; API-033 usa las rutas
+   `health-products/` que ya están en `testing` y no las modifica.
+
 ## Ensayo de concurrencia
 
 ```powershell
