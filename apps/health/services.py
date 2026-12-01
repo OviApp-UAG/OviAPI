@@ -179,6 +179,10 @@ def create_fact(actor, ranch, animal_id, kind, values):
         effective_date=values['fecha_efectiva'], responsible=require_responsible(ranch.pk, values['responsable_id']),
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
         reason=values.get('motivo') or values.get('causa') or '')
+    if kind == 'DEATH':
+        # RF-21: un animal muerto no sigue ofrecido; la oferta se cierra con el mismo registro.
+        from apps.commercial.availability import on_animal_unavailable
+        on_animal_unavailable(stay, 'DEATH', actor)
     return row, {'id': str(row.pk), 'version': row.version, 'animal_id': str(animal_id), 'tipo': kind,
                  'fecha_efectiva': row.effective_date, 'motivo': row.reason}
 
@@ -193,6 +197,7 @@ def external_exit(actor, ranch, values):
     if counterparty is not None and (not counterparty.get('nombre') or set(counterparty) - {'nombre', 'referencia', 'contacto'}):
         raise ValidationError({'destinatario_externo': 'Indica nombre y solo datos de contraparte admitidos.'})
     files = evidence_for(ranch.pk, values.get('evidence_ids', []), ['MOVEMENT', 'SALE'])
+    from apps.commercial.availability import on_exit
     needed, movements, group = set(), [], uuid4()
     versions = {str(item['animal_id']): item['version'] for item in values['versiones_origen']}
     permission = PermissionCode.MORTALITY_CAPTURE if kind == 'SACRIFICIO' else PermissionCode.MOVEMENT_CONFIRM
@@ -218,6 +223,8 @@ def external_exit(actor, ranch, values):
         stay.save(update_fields=['status', 'exit_date', 'version', 'updated_at'])
         stay.animal.version += 1
         stay.animal.save(update_fields=['version', 'updated_at'])
+        # RF-21: venta, sacrificio o salida cierran la oferta; la venta queda enlazada al movimiento.
+        on_exit(stay, kind, actor, row)
         movements.append(row)
     if set((str(x['alerta_id']), x['version']) for x in values.get('alertas_reconocidas', [])) != needed:
         raise ValidationError({'alertas_reconocidas': 'Hay avisos ajenos o versiones desactualizadas.'})
