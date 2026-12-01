@@ -1140,3 +1140,39 @@ Estado actual: el `Dockerfile` especifica dos workers sin activar explícitament
 Antes de compartir un entorno, genera una clave con python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())", guárdala en DJANGO_SECRET_KEY y configura las credenciales y los hosts de ese entorno. .env queda excluido de Git; nunca lo publiques.
 
 Las reglas de producto están en el [SRS de OviDocs](https://github.com/OviApp-UAG/OviDocs/blob/main/requerimientos/REQUERIMIENTOS.md). Trabaja en una rama por cambio y abre un PR hacia testing conforme al flujo del equipo.
+
+
+### Revisión conjunta API-021 / API-027 (2026-12-01)
+
+Los rechazos de negocio interpretables del alta de parto conservan una operación
+rechazada/en conflicto y su auditoría, después de revertir el parto completo.
+El reintento mantiene su acuse y su error; corregir contenido requiere otra identidad.
+La ruta de nacimiento conserva el retorno interno `(body, http_status, receipt)`
+compartido por las entregas offline y las importaciones.
+
+La revisión institucional pendiente se consulta en `R/birth-reviews/` y se resuelve
+en `R/birth-reviews/{id}/resolve/` con `operation_id`, `base_version`, `decision`
+(`APPROVE`/`REJECT`) y `motivo`. Una admisión de posible duplicado no sustituye esta
+revisión. Si terminó la afiliación, resuelve el dueño con facultad de edición directa.
+La resolución actualiza el parto y el acuse de la captura en una transacción.
+
+La consolidación usa `R/correction-requests/` con `kind: ANIMAL_CONSOLIDATION`,
+`resource_id`/`resource_version` de la ficha duplicada, `proposed_changes` tipado
+(`canonical_animal_id`, `duplicate_animal_id`, `canonical_version`, `duplicate_version`),
+`operation_id`, `motivo` y evidencia o `sin_evidencia_motivo`. La solicitud no fusiona.
+El revisor resuelve en `R/correction-requests/{id}/resolve/` mediante `operation_id`,
+`base_version`, `resource_version`, `decision` y `motivo`. También hay consulta y
+cancelación de la solicitud pendiente. Se revalidan ambas versiones e identidades;
+sexo/fechas/identificación oficial o filiaciones incompatibles y ciclos se rechazan.
+
+La resolución conserva una identidad canónica y alias inmutable en PostgreSQL.
+No se borran animales, eventos, pagos, descendientes ni sus referencias originales.
+La ficha explica la identidad canónica y las identidades históricas; la genealogía
+resuelve los alias conservando `historical_parent_id`. Las nuevas capturas no pueden
+modificar el alias retirado. El historial consulta la familia de identidades solo
+dentro del rancho autorizado. Migración nueva `0014_animal_consolidation`; renumerar
+en la integración según el grafo final de migraciones.
+
+Se escribieron regresiones para acuses rechazados, alias/descendencia, ciclos,
+repetición de resolución y admisión/rechazo institucional. No fueron ejecutadas
+por el asistente; la ejecución de la suite corresponde al usuario.

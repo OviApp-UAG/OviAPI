@@ -64,6 +64,12 @@ def actor_stay(actor, ranch_id, animal_id, permission, *, on=None, lock=False, s
         Animal.objects.select_for_update().get(pk=animal_id)
         require_access(actor, ranch_id, permission, section=section)
         stay.refresh_from_db()
+        # A consolidated identity is still readable for its history, but new
+        # captures must explicitly target the canonical animal. Never mutate
+        # the retired duplicate or silently change an operation's target.
+        from apps.animals.identities import canonical_id
+        if canonical_id(stay.animal_id) != stay.animal_id:
+            raise StateConflict()
     return stay
 
 

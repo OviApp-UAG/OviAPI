@@ -91,7 +91,7 @@ def find_first(ranch, mother, effective_date, pregnancy_id):
 # --- Autoridad ---------------------------------------------------------------------------
 
 
-def authorize(actor, ranch_id, *, capturer_id=None):
+def authorize(actor, ranch_id, *, capturer_id=None, section='BIRTHS'):
     """Autoridad de REGLAS 3.5 sobre los posibles duplicados del rancho, hoy.
 
     Rancho afiliado (vínculo vigente o salida pendiente): quien resuelve correcciones por la
@@ -106,7 +106,7 @@ def authorize(actor, ranch_id, *, capturer_id=None):
         require_ranch_access(actor, ranch_id, PermissionCode.ANIMAL_EDIT_DIRECT, owner=True)
         return
     decision = evaluate_access(
-        actor, Scope(ScopeKind.RANCH, ranch_id), PermissionCode.CORRECTION_RESOLVE, section='BIRTHS',
+        actor, Scope(ScopeKind.RANCH, ranch_id), PermissionCode.CORRECTION_RESOLVE, section=section,
         requester_id=capturer_id, accreditation_reader=DatabaseAccreditationReader(),
     )
     if not decision.allowed:
@@ -266,10 +266,64 @@ def capture_result(operation):
     """
     review = BirthReview.objects.filter(pk=operation.resource_id).first()
     if review is not None and review.status == 'REJECTED':
+        if operation.safe_error:
+            from .births import DurableBirthError
+            raise DurableBirthError(operation)
         raise ValidationError({api_settings.NON_FIELD_ERRORS_KEY: [
             ErrorDetail('Este parto ya estaba registrado; la captura se enlazó al primer envío.', code='unique'),
         ]})
     return operation.response_data, 201 if review is not None and review.status == 'CONFIRMED' else 202
+
+
+@transaction.atomic
+def resolve_institutional(actor, ranch_id, review_id, values, device_id, request_id):
+    """Finish the independent institutional review after duplicate admission, or
+    after withdrawal remits that capture to the current ranch owner."""
+    authorize(actor, ranch_id)
+    fingerprint, replay = operation_replay(actor, 'BIRTH_INSTITUTIONAL_RESOLVE', values, str(review_id))
+    ranch = lock_ranch(ranch_id)
+    review = BirthReview.objects.select_for_update().filter(pk=review_id, ranch=ranch).first()
+    if review is None:
+        raise NotFound()
+    authorize(actor, ranch_id, capturer_id=review.created_by_id)
+    if replay is not None:
+        return replay
+    if review.status != 'UNDER_REVIEW' or review.version != values['base_version']:
+        if review.version != values['base_version']:
+            raise VersionConflict()
+        raise StateConflict()
+    if review.reason not in ('INSTITUTIONAL_REVIEW', 'AFFILIATION_ENDED_OWNER_REVIEW'):
+        raise StateConflict()
+    if (review.first_birth_id or review.first_review_id) and review.decision != 'ADMIT_DISTINCT':
+        raise StateConflict()  # The duplicate decision must precede institutional admission.
+    capture = Operacion.objects.select_for_update().filter(kind='BIRTH_REVIEW', resource_id=review.pk).first()
+    if capture is None:
+        raise StateConflict()
+    before, version_before = _snapshot(review), review.version
+    body = None
+    if values['decision'] == 'APPROVE':
+        body, birth, _ = _admit(review, ranch, device_id)
+        review.status, review.admitted_birth, review.institutional_review = 'CONFIRMED', birth, False
+        capture.status, capture.safe_error = 'CONFIRMED', None
+    else:
+        review.status = 'REJECTED'
+        capture.status = 'REJECTED'
+        capture.safe_error = {'http_status': 409, 'code': 'STATE_CONFLICT',
+            'message': ERRORS['STATE_CONFLICT'][1], 'details': []}
+    review.version += 1
+    review.updated_by = actor
+    review.save()
+    capture.response_data = body if body is not None else _capture_body(review)
+    capture.resource_version = review.version
+    capture.save(update_fields=['status', 'safe_error', 'response_data', 'resource_version', 'updated_at'])
+    from .births import receipt_for
+    result = json_data({'id': review.pk, 'version': review.version, 'status': review.status,
+        'decision': values['decision'], 'motivo': values['motivo'], 'receipt': receipt_for(capture)})
+    operation = confirm_operation(actor, ranch, 'BIRTH_INSTITUTIONAL_RESOLVE', values, fingerprint, review, result)
+    ContextoAuditoria(ambito=ambito_rancho(ranch), actor=actor, accion='RESOLVE', motivo=values['motivo'],
+        operacion=operation, request_id=request_id, resolution_id=review.pk).registrar(
+            review, antes=before, despues=_snapshot(review), version_antes=version_before, version_despues=review.version)
+    return result
 
 
 # --- Resolución --------------------------------------------------------------------------
@@ -357,7 +411,7 @@ def resolve(actor, ranch_id, review_id, values, device_id, request_id):
         # captura recibida para revisión ya se guardaba como CONFIRMED y así sigue, salvo
         # el rechazo. El estado del acuse se lee de la revisión (`_Page.receipt`).
         if review.status == 'REJECTED':
-            capture.status, capture.safe_error = 'REJECTED', DUPLICATE_ERROR
+            capture.status, capture.safe_error = 'REJECTED', {**DUPLICATE_ERROR, 'http_status': 400}
         capture.response_data = body if body is not None else _capture_body(review)
         capture.resource_version = review.version
         capture.save(update_fields=['status', 'safe_error', 'response_data', 'resource_version', 'updated_at'])

@@ -5,15 +5,24 @@ from apps.core.pagination import StrictPageNumberPagination
 from apps.ranches.views import options
 from . import duplicates, reservations
 from .serializers import BirthInput, DuplicateResolveInput
-from .births import submit
+from .births import submit, DurableBirthError, receipt_for
 from apps.core.responses import request_id_for
 
 
 class BirthsView(DomainAPIView):
     def post(self, request, ranch_id):
         values = self.input(BirthInput)
-        body, status = submit(request.user, ranch_id, values, session_device(request), request_id_for(request))
-        return Response(body, status=status)
+        try:
+            body, status, receipt = submit(request.user, ranch_id, values, session_device(request), request_id_for(request))
+        except DurableBirthError as exc:
+            operation = exc.operation
+            error = {key: value for key, value in operation.safe_error.items() if key != 'http_status'}
+            response = Response({'success': False, 'error': error,
+                'meta': {'request_id': request_id_for(request), 'receipt': receipt_for(operation)}}, status=exc.status_code)
+            response._ovi_normalized_error = True
+            return response
+        # ADR-005: el resultado durable viaja con su acuse; el renderizador agrega `request_id`.
+        return Response({'success': True, 'data': body, 'meta': {'receipt': receipt}}, status=status)
 
 
 class ReservationView(DomainAPIView):
