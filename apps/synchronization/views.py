@@ -21,6 +21,7 @@ from apps.auditing.services import ambito_rancho, registrar_auditoria
 from .inputs import AuthorizationInput, OperationsInput, KIND_INPUT, KIND_PERMISSION
 from .validation import capture_interval, check_historical_cutoffs, snapshot_context, validate_references, may_apply
 from .dispatch import apply_capture
+from .batches import OperationsBatchView, PendingSummaryView
 
 
 def terminal_status(op):
@@ -218,11 +219,16 @@ class OperationsView(APIView):
                             resource_id=data['resource_id'], offline_authorization=auth, safe_error=safe_error,
                             response_data={'review_data': review_data, 'conflict': conflict_detail})
                     op.device_id, op.offline_authorization = request.auth.device_id, auth
+                    from .idempotency import business_evidence_pending
+                    op.pending_evidence = business_evidence_pending(op)
+                    if op.pending_evidence and op.status == 'CONFIRMED':
+                        op.status = 'EVIDENCE_PENDING'
                     op.declared_client_at, op.server_reference_at = declared, reference
                     op.monotonic_elapsed_ms = context.get('monotonic_elapsed_ms')
                     op.boot_context_id, op.time_confidence = context.get('boot_context_id'), context.get('time_confidence')
                     op.save(update_fields=['device_id', 'offline_authorization', 'declared_client_at',
-                        'server_reference_at', 'monotonic_elapsed_ms', 'boot_context_id', 'time_confidence'])
+                        'server_reference_at', 'monotonic_elapsed_ms', 'boot_context_id', 'time_confidence',
+                        'pending_evidence', 'status'])
                     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion='CREATE',
                         actor=request.user, operacion=op, despues={'operation_id': str(op.operation_id),
                             'authorization_id': str(auth.pk), 'kind': kind, 'ranch_id': str(ranch_id),

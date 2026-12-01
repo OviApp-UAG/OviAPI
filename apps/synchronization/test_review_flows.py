@@ -88,3 +88,34 @@ class ReviewedConcurrencyTests(APITestCase):
         self.stay.refresh_from_db()
         self.assertIsNone(self.stay.corral_id)
         self.assertFalse(CorralAssignment.objects.exists())
+
+
+@override_settings(ALLOWED_HOSTS=['testserver'])
+class ReviewedBatchTests(APITestCase):
+    setUp = OfflineDispatchTests.setUp
+    make_session = OfflineDispatchTests.make_session
+    authorize = OfflineDispatchTests.authorize
+    envelope = OfflineDispatchTests.envelope
+    event = OfflineDispatchTests.event
+    send = OfflineDispatchTests.send
+
+    def test_eight_confirmed_then_two_new_items_create_exactly_ten_measurements(self):
+        items = [self.envelope('WEIGHT_CREATE', self.event(peso_kg=25 + index / 10)) for index in range(10)]
+        for item in items[:8]:
+            self.assertEqual(self.send(item).status_code, 201)
+        response = self.client.post('/api/v1/sync/batches/', {'operations': items}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['data']['confirmed'], 10)
+        self.assertTrue(response.data['data']['is_complete'])
+        self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 10)
+        self.assertEqual(Operacion.objects.filter(author=self.user).count(), 10)
+
+    def test_one_invalid_birth_does_not_rollback_an_independent_weight(self):
+        weight = self.envelope('WEIGHT_CREATE', self.event(peso_kg=25))
+        invalid = self.envelope('BIRTH_CREATE', self.event(madre_id=str(self.animal.pk), crias=[]))
+        response = self.client.post('/api/v1/sync/batches/', {'operations': [weight, invalid]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(response.data['data']['is_complete'])
+        self.assertEqual(response.data['data']['confirmed'], 1)
+        self.assertEqual(response.data['data']['rejected'], 1)
+        self.assertEqual(Medicion.objects.filter(animal=self.animal, type='WEIGHT').count(), 1)
