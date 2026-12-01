@@ -234,6 +234,13 @@ ENTORNO_ENSAYO = {
     'VERIFICATION_DESTINATION_SENDS_PER_HOUR': '5',
     'VERIFICATION_DESTINATION_SENDS_PER_DAY': '10',
     'TRUSTED_PROXY_COUNT': str(D.PROXIES_CONFIANZA),
+    # API-020: el ensayo no usa almacén de evidencias. Se fijan sus variables para no heredar
+    # las del equipo: sin almacén, las rutas files/ responden 503.
+    'EVIDENCE_STORAGE_BACKEND': '',
+    'EVIDENCE_S3_BUCKET': '',
+    'EVIDENCE_S3_REGION': '',
+    'EVIDENCE_S3_ENDPOINT_URL': '',
+    'EVIDENCE_URL_TTL_SECONDS': '300',
     # Ningún proceso del ensayo lee .env (python-dotenv respeta esta variable).
     'PYTHON_DOTENV_DISABLED': '1',
     'PYTHONUNBUFFERED': '1',
