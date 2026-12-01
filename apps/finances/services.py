@@ -64,7 +64,7 @@ def _payment_data(payment):
 
 @durable_financial_command("FINANCIAL_ENTRY_CREATE")
 @transaction.atomic
-def create_entry(ranch_id, actor, values, request_id, _record_audit=True):
+def create_entry(ranch_id, actor, values, request_id):
     ranch = lock_ranch(ranch_id)
     require_access(actor, ranch_id, PermissionCode.FINANCE_CAPTURE)
     op_id = values.get('operation_id')
@@ -107,14 +107,13 @@ def create_entry(ranch_id, actor, values, request_id, _record_audit=True):
             importe_mxn=values['importe_mxn'], responsable=actor, comprobante_id=values.get('comprobante_id'),
             operation_id=op_id,
         )
-    if _record_audit:
-        registrar_auditoria(
-            ambito=ambito_rancho(ranch), recurso=entry, accion='CREATE', actor=actor,
-            despues={'fecha_hecho': entry.fecha_hecho, 'tipo': entry.tipo, 'categoria_codigo': entry.categoria_codigo,
-                     'importe_mxn': entry.importe_mxn, 'estado_pago': entry.estado_pago,
-                     'period_id': entry.period_id, 'is_proposal': entry.is_proposal},
-            version_despues=entry.version, request_id=request_id,
-        )
+    registrar_auditoria(
+        ambito=ambito_rancho(ranch), recurso=entry, accion='CREATE', actor=actor,
+        despues={'fecha_hecho': entry.fecha_hecho, 'tipo': entry.tipo, 'categoria_codigo': entry.categoria_codigo,
+                 'importe_mxn': entry.importe_mxn, 'estado_pago': entry.estado_pago,
+                 'period_id': entry.period_id, 'is_proposal': entry.is_proposal},
+        version_despues=entry.version, request_id=request_id,
+    )
     return _entry_data(entry), True
 
 
@@ -194,8 +193,8 @@ def outstanding_at(entry, cutoff):
 
 def apply_entry(actor, ranch, values, request_id=None):
     """Aplica una unidad ya protegida por la operación durable de sincronización."""
-    entry_values = dict(values)
-    body, _ = create_entry.__wrapped__(ranch.pk, actor, entry_values, request_id, _record_audit=False)
+    entry_values = {key: value for key, value in values.items() if key != "operation_id"}
+    body, _ = create_entry.__wrapped__(ranch.pk, actor, entry_values, request_id)
     return FinancialEntry.objects.get(pk=body["id"], ranch=ranch), body
 
 
@@ -221,7 +220,7 @@ def _validate_references(ranch, values):
     if lot_id and not AnimalFact.objects.filter(group_id=lot_id, stay__ranch=ranch).exists():
         raise NotFound()
     evidence_id = values.get("comprobante_id")
-    if evidence_id and not EvidenceFile.objects.filter(pk=evidence_id, ranch=ranch).exists():
+    if evidence_id and not EvidenceFile.objects.filter(pk=evidence_id, ranch=ranch, status__in=['AVAILABLE', 'CONFIRMED']).exists():
         raise NotFound()
     allocation = values.get("reparto")
     if allocation:
