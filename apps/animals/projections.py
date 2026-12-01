@@ -40,6 +40,7 @@ class ProjectionContext:
         self.stays = {}
         self.pregnancies_with_birth = set()
         self.pending = set()
+        self.identity_details = {}
         if not stays:
             return
         ranch = stays[0].ranch
@@ -47,8 +48,29 @@ class ProjectionContext:
         identities = [stay.animal_id for stay in stays]
         for stay in sorted(stays, key=lambda row: (row.entry_date, row.created_at)):
             self.stays[stay.animal_id] = stay
+        from apps.reproduction.correction_models import AnimalIdentityAlias
+        aliases = list(AnimalIdentityAlias.objects.filter(ranch=ranch).values(
+            'duplicate_id', 'canonical_id', 'resolution_id'))
+        alias_map = {row['duplicate_id']: row['canonical_id'] for row in aliases}
+        def canonical(identity):
+            seen = set()
+            while identity in alias_map and identity not in seen:
+                seen.add(identity)
+                identity = alias_map[identity]
+            return identity
+        for identity in identities:
+            root = canonical(identity)
+            family = {root, *[key for key in alias_map if canonical(key) == root]}
+            self.identity_details[identity] = {'canonical_animal_id': str(root), 'is_canonical': root == identity,
+                'historical_animal_ids': sorted(str(key) for key in family),
+                'identity_resolutions': [str(row['resolution_id']) for row in aliases if row['duplicate_id'] in family]}
         for fact in AnimalFact.objects.filter(stay__ranch=ranch, annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'):
             self.facts[fact.stay_id].append(fact)
+            # Facts retain the old animal/stay IDs. Current canonical state must
+            # nevertheless observe a death/isolation recorded on one of its aliases.
+            root_stay = self.stays.get(canonical(fact.animal_id))
+            if canonical(fact.animal_id) != fact.animal_id and root_stay is not None and root_stay.pk != fact.stay_id:
+                self.facts[root_stay.pk].append(fact)
         for assessment in ReproductiveAssessment.objects.filter(stay__ranch=ranch, annulled=False, effective_date__lte=cut):
             self.assessments[assessment.animal_id].append(assessment)
         from apps.reproduction.models import Parto
@@ -76,6 +98,12 @@ class ProjectionContext:
 def state_input(stay, cut, context=None):
     animal = stay.animal
     facts = context.facts[stay.pk] if context is not None else list(AnimalFact.objects.filter(stay=stay, annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'))
+    if context is None:
+        from .identities import family_ids
+        family = family_ids(animal.pk, stay.ranch_id)
+        if len(family) > 1:
+            facts = list(AnimalFact.objects.filter(animal_id__in=family, stay__ranch=stay.ranch,
+                annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'))
     inventory = 'ANNULLED' if animal.registry_status == 'ANNULLED' else 'ACTIVE'
     for fact in facts:
         if fact.kind == 'DEATH':
@@ -144,6 +172,10 @@ def state_input(stay, cut, context=None):
 
 
 def animal_data(stay, cut, context=None):
+    from .identities import identity_data
+    identity = context.identity_details.get(stay.animal_id) if context is not None else None
+    if identity is None:
+        identity = identity_data(stay.animal_id, stay.ranch_id)
     cutoff = datetime.combine(cut + timedelta(days=1), time.min, ZoneInfo(stay.ranch.timezone))
     folio = context.folios.get(stay.pk) if context is not None else stay.folios.filter(valid_from__lt=cutoff).exclude(status='ANNULLED').filter(
         Q(valid_until__isnull=True) | Q(valid_until__gte=cutoff),
@@ -154,7 +186,7 @@ def animal_data(stay, cut, context=None):
                       'folio': folio.folio if folio else None, 'sexo': 'UNDETERMINED' if stay.animal.sex == 'UNKNOWN' else stay.animal.sex,
                       'raza_codigo': stay.animal.breed_code, 'color_codigo': stay.animal.color_code,
                       'estado_registro': stay.animal.registry_status, 'fecha_nacimiento': stay.animal.birth_date,
-                      **dimensions})
+                      **dimensions, **identity})
 
 
 def detail_visibility(actor, ranch_id):

@@ -35,6 +35,11 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False):
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('La filiación se escribe dentro de una transacción.')
     _advisory_lock('parentage-graph', 'global')
+    from .identities import canonical_id
+    if canonical_id(animal.pk) != animal.pk:
+        raise StateConflict()
+    if value.get('animal_id') and canonical_id(value['animal_id']) != value['animal_id']:
+        raise ValidationError({'progenitor': 'Selecciona la identidad canónica del progenitor consolidado.'})
     child = Animal.objects.select_for_update().get(pk=animal.pk)
     if not initial:
         from apps.associations.services import requiere_correccion_animal
@@ -42,8 +47,8 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False):
         if protected:
             raise StateConflict()
     rows = Parentage.objects.filter(active=True)
-    links = [{'hijo_id': str(row.animal_id), 'rol': 'MADRE' if row.role == 'MOTHER' else 'PADRE',
-              'progenitor_id': str(row.parent_id) if row.parent_id else None} for row in rows]
+    links = [{'hijo_id': str(canonical_id(row.animal_id)), 'rol': 'MADRE' if row.role == 'MOTHER' else 'PADRE',
+              'progenitor_id': str(canonical_id(row.parent_id)) if row.parent_id else None} for row in rows]
     animals = {str(child.pk): _animal_data(child)}
     parent_id = value.get('animal_id')
     external_id = value.get('referencia_externa_id')
@@ -88,22 +93,30 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False):
 
 def genealogy(actor, ranch_id, animal_id):
     actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='FILIATION')
+    from .identities import canonical_id, family_ids
+    requested_id, animal_id = animal_id, canonical_id(animal_id)
     nodes, edges = {}, []
     def visit(child_id, level, lineage):
         if level > 3:
             return
-        rows = {p.role: p for p in Parentage.objects.filter(animal_id=child_id, active=True).select_related('parent', 'external_parent')}
+        rows = {}
+        family = family_ids(child_id, ranch_id)
+        for parentage in Parentage.objects.filter(animal_id__in=family, active=True).select_related('parent', 'external_parent').order_by('created_at', 'pk'):
+            if parentage.role not in rows or rows[parentage.role].kind == 'UNKNOWN':
+                rows[parentage.role] = parentage
         # Las crías previas a esta migración ya conservan su madre en CriaParto.
         if 'MOTHER' not in rows:
             from apps.reproduction.models import CriaParto
-            birth = CriaParto.objects.filter(animal_id=child_id).exclude(birth__status='ANNULLED').select_related('birth').first()
+            birth = CriaParto.objects.filter(animal_id__in=family).exclude(birth__status='ANNULLED').select_related('birth').first()
             if birth:
                 rows['MOTHER'] = Parentage(role='MOTHER', kind='INTERNAL', parent_id=birth.birth.mother_id, certainty='DECLARED')
         for role in ('MOTHER', 'FATHER'):
             row = rows.get(role)
+            resolved_parent = canonical_id(row.parent_id) if row and row.parent_id else None
             edge = {'hijo_id': str(child_id), 'rol': role, 'tipo': row.kind if row else 'UNKNOWN',
                     'certeza': row.certainty if row else 'DECLARED',
-                    'progenitor_id': str(row.parent_id) if row and row.parent_id else None,
+                    'progenitor_id': str(resolved_parent) if resolved_parent else None,
+                    'historical_parent_id': str(row.parent_id) if row and row.parent_id else None,
                     'motivo': row.reason if row else 'Sin registro de filiación.'}
             edge['requiere_revision'] = row.review_required if row else False
             if row is None:
@@ -113,9 +126,9 @@ def genealogy(actor, ranch_id, animal_id):
                 edge['referencia_externa'] = {'id': str(ref.pk), 'nombre_o_identificador': ref.name,
                                               'emisor': ref.issuer or None, 'folio': ref.folio or None}
             edges.append(edge)
-            if not row or not row.parent_id or row.parent_id in lineage:
+            if not row or not resolved_parent or resolved_parent in lineage:
                 continue
-            parent_id = row.parent_id
+            parent_id = resolved_parent
             stay = visible_parent_stay(actor, parent_id, ranch_id)
             visible = stay is not None
             node = {'id': str(parent_id), 'accesible': visible}
@@ -126,5 +139,6 @@ def genealogy(actor, ranch_id, animal_id):
             if visible:
                 visit(parent_id, level + 1, lineage | {parent_id})
     visit(animal_id, 1, {animal_id})
-    return {'animal_id': str(animal_id), 'profundidad': 3, 'nodos': list(nodes.values()), 'vinculos': edges,
+    return {'animal_id': str(animal_id), 'requested_animal_id': str(requested_id),
+            'profundidad': 3, 'nodos': list(nodes.values()), 'vinculos': edges,
             'aviso': 'Registro del rancho; no certifica parentesco, pureza ni consanguinidad.'}

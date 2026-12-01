@@ -278,6 +278,9 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
         from apps.accounts.services import _advisory_lock
         _advisory_lock('parentage-graph', 'global')
         mother = Animal.objects.select_for_update().select_related().get(pk=mother.pk)
+        from apps.animals.identities import canonical_id
+        if canonical_id(mother.pk) != mother.pk:
+            raise StateConflictError('La madre tiene una identidad canónica consolidada.')
 
         effective_date = payload.get("effective_date")
         if effective_date is not None:
