@@ -19,3 +19,4 @@ from apps.associations.member_models import (InstitutionalInvitation)
 from apps.imports.models import ImportAppliedIdentity, ImportBirthEvidence, ImportSimulation, ImportTemplateOrigin, ImportUnit
 from apps.reports.models import (DataExport, DataExportPart)
 from apps.reproduction.correction_models import AnimalConsolidationRequest, AnimalIdentityAlias, BirthCorrectionRequest
+from apps.animals.weaning_config_models import WeaningDetail, WeaningExpectation, WeaningPreview, WeaningReference

@@ -1090,6 +1090,119 @@ comprueba contra el modelo de servicio de botocore (parámetros de `put_object` 
 - **Concurrencia bajo `gthread`.** Los envíos simultáneos se probaron con hilos y conexiones
   reales en `TransactionTestCase`, no dentro de `tools/ensayo_concurrencia.py`.
 
+## API-038: configurar y confirmar destetes parciales/totales
+
+Agrega la referencia de destete versionada por rancho, su vista previa y aplicación, la
+consulta de destetes y la confirmación de destete con sus validaciones
+([OviAPI #50](https://github.com/OviApp-UAG/OviAPI/issues/50); RF-08, RF-11, RF-15; REGLAS
+5.3 y 6.4; DOC-002 §1.6.7; A-16; ADR-004, ADR-005 y ADR-008). El código vive en
+`apps/animals/weaning_config.py`, los modelos en `apps/animals/weaning_config_models.py`
+(migración `core.0027_weaning_reference_config`) y las pruebas en
+`apps/animals/test_destete_config.py`.
+
+La captura `POST ranches/{ranch_id}/weanings/` ya estaba en `testing`
+(`apps/animals/weaning.py`, de otra entrega) y **no se modificó**: la ruta apunta ahora a una
+vista que hereda su `post` tal cual y solo agrega el `GET`. La confirmación con las reglas de
+API-038 (`confirm_weaning`) queda lista con la misma firma que `create_weaning`; conectarla a
+esa ruta y al despachador offline está en «Límites y pendientes».
+
+### Rutas
+
+| Ruta bajo `/api/v1/` | Concesión | Entrada o filtros | Resultado |
+|---|---|---|---|
+| GET `ranches/{ranch_id}/weaning-settings/` | `ranch.read` | — | 200 referencia vigente (`dias_referencia`, `version`, `vigente_desde`, `motivo`, `inicial`) e `historial` |
+| POST `ranches/{ranch_id}/weaning-settings/previews/` | `ranch.manage` (`weaning.configure`) | `operation_id!`, `dias_referencia!` (1–365), `aplicar_existentes!` (booleano), `motivo!` (10–1,000) | 201 vista previa con `id`, `version`, `configuracion_base` y `crias` afectadas; no cambia fechas |
+| POST `ranches/{ranch_id}/weaning-settings/apply/` | `ranch.manage` (`weaning.configure`) | `operation_id!`, `preview_id!`, `preview_version!` | 200 configuración nueva, vista previa `APPLIED` y `crias_actualizadas`; no toca destetes hechos |
+| GET `ranches/{ranch_id}/weanings/` | `animal.read` (sección `INVENTORY`); el peso exige además `measurement.read` | `animal_id?`, `fecha_desde?`, `fecha_hasta?`, `ordering?` (`created_at`, `fecha_efectiva`), `page?`, `page_size?` | 200 lista Evento de destete paginada |
+| POST `ranches/{ranch_id}/weanings/` | La de `apps/animals/weaning.py`, sin cambios | Sin cambios | Sin cambios |
+
+### Referencia de destete (REGLAS 6.4)
+
+- **Inicial de 75 días.** Es la versión 1 de cada rancho y no se guarda: `GET` la calcula,
+  así la consulta no escribe (ADR-008). Su `vigente_desde` es la fecha local de alta del
+  rancho y su `motivo` es `null`.
+- **Versionada.** Aplicar una vista previa crea la versión siguiente con su motivo; las
+  anteriores no cambian y aparecen en `historial`.
+- **Nacimientos futuros por defecto.** Una cría usa la versión vigente en su fecha de
+  nacimiento (`vigente_desde` es el día local en que se aplicó el cambio). Las crías ya
+  registradas que esa regla alcanzaría (nacidas ese mismo día) conservan su referencia
+  anterior si no se confirmó aplicarla a existentes.
+- **Existentes solo por confirmación.** `aplicar_existentes: true` en la vista previa lista
+  las crías lactantes activas con su fecha prevista actual y la nueva; al aplicar quedan con
+  la versión nueva. Con `false` se listan igual, con `se_actualiza: false`, y no cambian.
+- **Revalidación al aplicar.** 409 `VERSION_CONFLICT` si `preview_version` no es la vigente o
+  si la configuración cambió desde la vista previa; 409 `STATE_CONFLICT` si la vista previa
+  ya se aplicó o, con `aplicar_existentes`, si cambió el conjunto de crías o la versión de
+  alguna (nació, se destetó, murió o se editó otra): hay que pedir otra vista previa.
+- **Crías existentes** son las que tienen nacimiento vivo registrado y vigente, fecha de
+  nacimiento, estancia abierta en el rancho, inventario activo y ningún destete. No entran
+  las destetadas, muertas, vendidas, extraviadas, en otro rancho, mortinatas ni las compradas.
+- La fecha prevista es informativa: no cambia etapas ni registra destetes. Una vista previa
+  de otro rancho responde 404, igual que una inexistente. Repetir la misma petición con el
+  mismo `operation_id` devuelve el mismo resultado sin crear otra versión (ADR-005).
+
+### Confirmación de destete (`confirm_weaning`)
+
+Recibe lo mismo que `POST weanings/` (`WeaningInput`). Con el animal bloqueado y la
+autorización repetida dentro de la transacción (ADR-004), rechaza antes de registrar:
+
+- cría sin nacimiento vivo registrado (precondición «cría conocida» de RF-11): 409;
+- `fecha_efectiva` futura u anterior al nacimiento de la cría: 400 (404 si en esa fecha la cría
+  aún no tenía estancia en el rancho, igual que responde la captura existente);
+- cría que no estaba activa en esa fecha (muerta, extraviada o fuera del rancho): 409 o 404;
+- cría que ya tiene un destete, **aunque sea con otra fecha**: 409; repetir no desteta dos veces;
+- versión desactualizada: 409; cría de otro rancho: 404.
+
+Si una cría falla no se registra ninguna (sin estado a medias). Después delega el registro en
+`create_weaning` (hecho `WEANING`, peso como `Medicion`, corral destino) y guarda un
+`WeaningDetail` por cría: peso medido, corral declarado, versión de referencia y fecha
+prevista. La respuesta agrega `crias_destetadas` (con `fecha_prevista` y `diferencia_dias`
+frente a la fecha real) y `madres` con su `lactancia` al día de hoy, calculada por la
+proyección existente: `NURSING` mientras quede una cría activa lactante, `ENDED_BY_WEANING`
+al destetar las activas y `NO_ACTIVE_OFFSPRING_REVIEW` si todas murieron sin destete.
+
+### Consulta de destetes
+
+Cada evento trae `id`, `version`, `tipo` (`WEANING`), `animal_id`, `fecha_efectiva`,
+`hora_efectiva`, `responsable_id`, `actor_id`, `lote_id`, `sin_peso_motivo`,
+`detalle_registrado`, `corral_destino_id`, `fecha_prevista`, `referencia`, `created_at`,
+`updated_at` y, solo con `measurement.read`, `peso_kg`. Los destetes capturados por la ruta
+existente o por el despachador offline no tienen detalle: `detalle_registrado` es `false` y
+peso, corral y fecha prevista van en `null` (no se deducen). Un animal de otro rancho da una
+lista vacía, igual que uno inexistente; `fecha_desde` posterior a `fecha_hasta`, un parámetro
+desconocido, repetido o vacío dan 400. No escribe nada.
+
+### Cómo se prueba
+
+```powershell
+python manage.py test apps.animals.test_destete_config
+```
+
+19 pruebas contra PostgreSQL con las vistas reales y sesiones de API-006 (A-16 parcial y
+total, todas muertas, fechas, doble destete, lote inválido, idempotencia, revalidación,
+concesión y ámbito, consulta sin escritura).
+
+### Límites y pendientes
+
+- **Conexión de `confirm_weaning`.** `POST weanings/` y `WEANING_CREATE` del despachador
+  offline (`apps/synchronization/dispatch.py`) siguen llamando a `create_weaning`, que acepta
+  un segundo destete con fecha anterior al primero, una fecha anterior al nacimiento y
+  animales sin nacimiento registrado, y no guarda el detalle. Para usar las reglas de API-038
+  basta con llamar a `confirm_weaning` en lugar de `create_weaning` en esos dos puntos (misma
+  firma). No se cambió por ser código de otra entrega.
+- **Concesiones.** El catálogo de permisos no tiene `weaning.configure` ni `weaning.capture`;
+  se usan `ranch.manage` (solo perfiles de dueño) y `animal.capture`. Un «encargado» con
+  perfil de trabajador no puede configurar hasta que exista una concesión propia.
+- **Avisos de destete.** `GET alerts/?tipo=WEANING` sigue devolviendo una lista vacía;
+  `expected_weaning` queda como pieza pública para los avisos de 7 días antes, en la fecha y
+  pendiente (REGLAS 6.4), que son de otra entrega.
+- **Hito de peso al destete.** El `WeaningDetail` enlaza la medición del destete; la
+  selección de hitos de API-037 (aún sin integrar) puede usarlo para el hito `DESTETE`.
+- **Revisión nutricional pendiente.** Si falta una dieta validada para la nueva etapa
+  (REGLAS 6.4) no se marca aquí; corresponde a nutrición.
+- **Límite de 365 días.** El contrato no fija un máximo para `dias_referencia`; se eligió un
+  año como límite conservador.
+
 ## Estructura
 
 ```text
