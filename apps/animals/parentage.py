@@ -3,12 +3,14 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError, PermissionDenied
-from apps.accounts.access_policy import PermissionCode
+from apps.accounts.access_policy import PermissionCode, effective_vinculo_permissions
 from apps.accounts.services import _advisory_lock
 from apps.animals.models import Animal, EstanciaAnimal
 from apps.associations.models import Afiliacion
 from apps.core.domain import actor_stay, require_access, domain_error, metadata
 from apps.core.exceptions import StateConflict
+from apps.ranches.models import Vinculo
+from .movement_models import TransferProposalMember
 from apps.ranches.services import audit_snapshot
 from .domain_models import Parentage, ExternalAncestor
 from .genealogia import check_parentage, GenealogyValidationError
@@ -98,23 +100,57 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False, authori
 
 
 def genealogy(actor, ranch_id, animal_id):
-    actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='FILIATION')
+    initial_stay = actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='FILIATION')
+    from apps.auditing.transfer_history import predecessor
+    now = timezone.now()
+    links = Vinculo.objects.filter(user=actor, ranch_id=ranch_id, scope_type='RANCH', status='ACTIVE',
+                                   valid_from__lte=now).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now))
+    can_receive = any(PermissionCode.ANIMAL_READ in effective_vinculo_permissions(link) for link in links)
     from .identities import canonical_id, family_ids
     requested_id, animal_id = animal_id, canonical_id(animal_id)
     nodes, edges = {}, []
-    def visit(child_id, level, lineage):
+    def visit(child_id, stay, level, lineage):
         if level > 3:
             return
         rows = {}
         family = family_ids(child_id, ranch_id)
-        for parentage in Parentage.objects.filter(animal_id__in=family, active=True).select_related('parent', 'external_parent').order_by('created_at', 'pk'):
-            if parentage.role not in rows or rows[parentage.role].kind == 'UNKNOWN':
-                rows[parentage.role] = parentage
+        outgoing = TransferProposalMember.objects.filter(
+            origin_stay=stay, destination_folio__isnull=False, proposal__status='ACCEPTED',
+        ).select_related('proposal').first()
+        cutoff = outgoing.proposal.concluded_at if outgoing else None
+        local = Parentage.objects.filter(animal_id__in=family, ranch_id=stay.ranch_id)
+        if cutoff:
+            local = local.filter(created_at__lte=cutoff).filter(
+                Q(retired_at__isnull=True) | Q(retired_at__gt=cutoff))
+        else:
+            local = local.filter(active=True)
+        for parentage in local.select_related('external_parent').order_by('-created_at', '-pk'):
+            rows.setdefault(parentage.role, parentage)
+        incoming = predecessor(stay) if can_receive else None
+        seen = {stay.pk}
+        while incoming and incoming.origin_stay_id not in seen:
+            origin = incoming.origin_stay
+            seen.add(origin.pk)
+            at = incoming.proposal.concluded_at
+            historic = Parentage.objects.filter(animal_id=child_id, ranch_id=origin.ranch_id,
+                                                kind__in=('INTERNAL', 'PRESUMED'), parent__isnull=False, created_at__lte=at).filter(
+                Q(retired_at__isnull=True) | Q(retired_at__gt=at))
+            for parentage in historic.order_by('-created_at', '-pk'):
+                rows.setdefault(parentage.role, parentage)
+            if 'MOTHER' not in rows:
+                from apps.reproduction.models import CriaParto
+                birth = CriaParto.objects.filter(animal_id=child_id, birth__ranch_id=origin.ranch_id,
+                                                birth__effective_date__range=(origin.entry_date, origin.exit_date),
+                                                birth__created_at__lte=at).exclude(birth__status='ANNULLED').select_related('birth').first()
+                if birth:
+                    rows['MOTHER'] = Parentage(role='MOTHER', kind='INTERNAL', parent_id=birth.birth.mother_id,
+                                               certainty='DECLARED', ranch_id=origin.ranch_id)
+            incoming = predecessor(origin)
         # Las crías previas a esta migración ya conservan su madre en CriaParto.
         if 'MOTHER' not in rows:
             from apps.reproduction.models import CriaParto
             birth = CriaParto.objects.filter(animal_id__in=family).exclude(birth__status='ANNULLED').select_related('birth').first()
-            if birth:
+            if birth and birth.birth.ranch_id == stay.ranch_id and (cutoff is None or birth.birth.created_at <= cutoff):
                 rows['MOTHER'] = Parentage(role='MOTHER', kind='INTERNAL', parent_id=birth.birth.mother_id, certainty='DECLARED')
         for role in ('MOTHER', 'FATHER'):
             row = rows.get(role)
@@ -131,20 +167,24 @@ def genealogy(actor, ranch_id, animal_id):
                 ref = row.external_parent
                 edge['referencia_externa'] = {'id': str(ref.pk), 'nombre_o_identificador': ref.name,
                                               'emisor': ref.issuer or None, 'folio': ref.folio or None}
+            if row and row.ranch_id and row.ranch_id != stay.ranch_id:
+                edge['motivo'] = ''
+                edge['requiere_revision'] = False
             edges.append(edge)
             if not row or not resolved_parent or resolved_parent in lineage:
                 continue
             parent_id = resolved_parent
-            stay = visible_parent_stay(actor, parent_id, ranch_id)
-            visible = stay is not None
+            parent_stay = visible_parent_stay(actor, parent_id, ranch_id)
+            imported = row.ranch_id and row.ranch_id != stay.ranch_id
+            visible = parent_stay is not None and (not imported or parent_stay.ranch_id == ranch_id)
             node = {'id': str(parent_id), 'accesible': visible}
             if visible:
-                folio = stay.folios.filter(status='EFFECTIVE').first()
+                folio = parent_stay.folios.filter(status='EFFECTIVE').first()
                 node['folio'] = folio.folio if folio else None
             nodes[str(parent_id)] = node
             if visible:
-                visit(parent_id, level + 1, lineage | {parent_id})
-    visit(animal_id, 1, {animal_id})
+                visit(parent_id, parent_stay, level + 1, lineage | {parent_id})
+    visit(animal_id, initial_stay, 1, {animal_id})
     return {'animal_id': str(animal_id), 'requested_animal_id': str(requested_id),
             'profundidad': 3, 'nodos': list(nodes.values()), 'vinculos': edges,
             'aviso': 'Registro del rancho; no certifica parentesco, pureza ni consanguinidad.'}

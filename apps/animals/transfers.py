@@ -159,6 +159,13 @@ def settle_members(proposal, members, stays, actor, values, now):
                 or HealthApplication.objects.filter(stay=stay, effective_date__gt=delivery, annulled=False).exists()
                 or stay.animal.partos.filter(ranch=origin, effective_date__gt=delivery).exclude(status='ANNULLED').exists()):
             raise StateConflict()
+        animal = stay.animal
+        member.origin_identity = json_data({
+            'version': animal.version, 'created_at': animal.created_at,
+            'sexo': 'UNDETERMINED' if animal.sex == 'UNKNOWN' else animal.sex,
+            'raza_codigo': animal.breed_code, 'color_codigo': animal.color_code,
+            'estado_registro': animal.registry_status, 'fecha_nacimiento': animal.birth_date,
+        })
         stay.status = 'CLOSED'
         stay.exit_date = delivery
         stay.version += 1
@@ -173,8 +180,7 @@ def settle_members(proposal, members, stays, actor, values, now):
             estancia=new_stay, ranch=destination, folio=folios[member.animal_id],
             valid_from=valid_from, created_by=actor, created_by_type='USER')
         member.updated_by = actor
-        member.save(update_fields=('destination_folio', 'updated_by', 'updated_at'))
-        animal = stay.animal
+        member.save(update_fields=('destination_folio', 'origin_identity', 'updated_by', 'updated_at'))
         animal.version += 1
         animal.updated_by = actor
         animal.save(update_fields=('version', 'updated_by', 'updated_at'))

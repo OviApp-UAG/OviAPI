@@ -9,7 +9,9 @@ from apps.accounts.session_adapters import SessionAuthorizationContext
 from apps.core.domain import Command, DomainAPIView, PositiveInteger, StrictDate, require_access
 from apps.health.serializers import AlertRecognition
 from apps.health.services import alerts
-from .movement_models import TransferProposal
+from apps.core.responses import request_id_for
+from .movement_models import TransferCorrection, TransferProposal
+from .transfer_corrections import correction_data, request_correction, resolve_correction
 from .transfers import COMMANDS, act, prepare, transfer_data
 
 
@@ -71,7 +73,6 @@ class TransferCollectionView(DomainAPIView):
         return self.list_page([row for row in result if status is None or row['status'] == status])
 
     def post(self, request, ranch_id):
-        from apps.core.responses import request_id_for
         serializer = TransferDraft(data=request.data)
         serializer.is_valid(raise_exception=True)
         return Response(prepare(request.user, ranch_id, serializer.validated_data, request_id_for(request)), status=201)
@@ -95,7 +96,6 @@ class TransferDetailView(DomainAPIView):
 
 class TransferActionView(DomainAPIView):
     def post(self, request, ranch_id, proposal_id, action):
-        from apps.core.responses import request_id_for
         if action not in COMMANDS:
             raise NotFound()
         serializer_class = {'confirm': TransferConfirmation, 'accept': TransferAcceptance}.get(action, TransferDecision)
@@ -103,3 +103,37 @@ class TransferActionView(DomainAPIView):
         serializer.is_valid(raise_exception=True)
         return Response(act(request.user, ranch_id, proposal_id, action, serializer.validated_data,
                            request_id_for(request), context=SessionAuthorizationContext(request)))
+
+class FolioChanges(StrictSerializer):
+    folios_destino = DestinationFolio(many=True, allow_empty=False)
+
+
+class MovementCorrectionInput(Command):
+    movement_id = UUID4Field()
+    movement_version = PositiveInteger(min_value=1)
+    proposed_changes = FolioChanges()
+    motivo = serializers.CharField(min_length=10, max_length=1000)
+
+
+class MovementResolutionInput(TransferDecision):
+    movement_version = PositiveInteger(min_value=1)
+    decision = serializers.ChoiceField(choices=['APPROVE', 'REJECT'])
+
+
+class MovementCorrectionsView(DomainAPIView):
+    def get(self, request, ranch_id):
+        require_access(request.user, ranch_id, PermissionCode.MOVEMENT_READ)
+        rows = TransferCorrection.objects.filter(
+            Q(proposal__origin_id=ranch_id) | Q(proposal__destination_id=ranch_id))
+        return self.list_page([{key: value for key, value in correction_data(row).items()
+                                if key not in ('motivo', 'decision_reason')} for row in rows])
+
+    def post(self, request, ranch_id):
+        return Response(request_correction(request.user, ranch_id, self.input(MovementCorrectionInput),
+                                           request_id_for(request)), status=201)
+
+
+class MovementResolutionView(DomainAPIView):
+    def post(self, request, ranch_id, correction_id):
+        return Response(resolve_correction(request.user, ranch_id, correction_id, self.input(MovementResolutionInput),
+                                           request_id_for(request)))
