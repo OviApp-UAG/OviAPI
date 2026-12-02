@@ -3,6 +3,7 @@ from datetime import datetime, time, timedelta
 from collections import defaultdict
 from zoneinfo import ZoneInfo
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.exceptions import APIException
 from apps.accounts.access_policy import PermissionCode
@@ -19,10 +20,15 @@ from .movement_models import TransferProposalMember
 
 def pending_transfers(ranch_id, cut, zone):
     end = datetime.combine(cut + timedelta(days=1), time.min, ZoneInfo(zone))
-    return set(TransferProposalMember.objects.filter(
-        proposal__origin_id=ranch_id, proposal__proposed_at__lt=end,
-        proposal__expires_at__gte=end,
-    ).filter(Q(proposal__concluded_at__isnull=True) | Q(proposal__concluded_at__gte=end)).exclude(
+    now = timezone.now()
+    if now < end:
+        # Para el día en curso se usa el instante real, no el fin del día.
+        window = Q(proposal__proposed_at__lte=now, proposal__expires_at__gt=now)
+        open_at_cut = Q(proposal__concluded_at__isnull=True) | Q(proposal__concluded_at__gt=now)
+    else:
+        window = Q(proposal__proposed_at__lt=end, proposal__expires_at__gte=end)
+        open_at_cut = Q(proposal__concluded_at__isnull=True) | Q(proposal__concluded_at__gte=end)
+    return set(TransferProposalMember.objects.filter(window & open_at_cut, proposal__origin_id=ranch_id).exclude(
         proposal__status='DRAFT',
     ).values_list('animal_id', flat=True))
 

@@ -108,8 +108,8 @@ class IntegratedContractTests(SimpleTestCase):
 _owner_numbers = count(100)
 
 
-def seed_owner():
-    user = get_user_model().objects.create_user(nombre='Dueño QA', phone=f'+1202555{next(_owner_numbers):04d}', phone_verified=True)
+def seed_owner(*, phone=None):
+    user = get_user_model().objects.create_user(nombre='Dueño QA', phone=phone or f'+1202555{next(_owner_numbers):04d}', phone_verified=True)
     ranch = Ranch.objects.create(name='Rancho QA', country='MX', state='Jalisco', municipality='QA', locality='QA',
         descriptive_location='Predio sintético de pruebas', official_owner=user)
     Vinculo.objects.create(user=user, ranch=ranch, scope_type='RANCH', profile='OWNER', status='ACTIVE',

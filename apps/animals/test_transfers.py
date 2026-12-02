@@ -1,12 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from itertools import count
 from threading import Barrier
 from uuid import uuid4
 
 from django.db import connections, transaction
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from apps.accounts.sensitive_action_policy import (
     ActingIdentity, ActingSession, ActingSessionState, EvidenceOrigin, Factor, Freshness,
@@ -14,12 +15,20 @@ from apps.accounts.sensitive_action_policy import (
 )
 from apps.core.domain import ranch_today
 from apps.core.exceptions import StateConflict
-from apps.core.test_integrated_domains import seed_animal, seed_owner
+from apps.core.test_integrated_domains import seed_animal, seed_owner as seed_integrated_owner
 from apps.health.services import external_exit
 from apps.ranches.services import lock_ranch
 from .models import EstanciaAnimal
 from .movement_models import TransferProposal
+from .projections import pending_transfers
 from .transfers import act, prepare, reserved_animals
+
+
+_owner_numbers = count(100)
+
+
+def seed_owner():
+    return seed_integrated_owner(phone=f'+1415555{next(_owner_numbers):04d}')
 
 
 class VerifiedTestContext:
@@ -103,6 +112,30 @@ class TransferTests(TestCase):
         current = EstanciaAnimal.objects.get(animal=self.animal, status='OPEN')
         self.assertEqual(current.ranch_id, self.destination.pk)
         self.assertEqual(current.folios.get().folio, 'NEW')
+        self.assertEqual(result['accepted_animal_ids'], [str(self.animal.pk)])
+
+    def test_inventory_keeps_reservation_visible_until_instant_of_expiry(self):
+        self.confirm(VerifiedTestContext(self.seller))
+        TransferProposal.objects.filter(pk=self.proposal.pk).update(expires_at=timezone.now() + timedelta(seconds=1))
+        self.assertIn(self.animal.pk, pending_transfers(self.origin.pk, ranch_today(self.origin), self.origin.timezone))
+
+    def test_lot_requires_explicit_reduction_and_preserves_unaccepted_stay(self):
+        second, second_stay = seed_animal(self.seller, self.origin, 'SECOND')
+        self.versions.append({'animal_id': second.pk, 'version': 1})
+        self.proposal = self.draft()
+        self.confirm(VerifiedTestContext(self.seller))
+        with self.assertRaises(ValidationError):
+            self.accept()
+        data = {
+            'operation_id': uuid4(), 'base_version': 2, 'versiones_origen': self.versions,
+            'alertas_reconocidas': [], 'fecha_entrega': self.delivery, 'aceptar_lote_reducido': True,
+            'folios_destino': [{'animal_id': self.animal.pk, 'folio': 'NEW'}],
+        }
+        result = act(self.buyer, self.destination.pk, self.proposal.pk, 'accept', data, uuid4(),
+                     context=VerifiedTestContext(self.buyer))
+        second_stay.refresh_from_db()
+        self.assertEqual(second_stay.status, 'OPEN')
+        self.assertFalse(reserved_animals([second.pk], timezone.now()))
         self.assertEqual(result['accepted_animal_ids'], [str(self.animal.pk)])
 
     def test_conflict_rolls_back_and_expired_reservation_releases(self):
