@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -10,7 +10,7 @@ from rest_framework.test import APITestCase
 from apps.accounts.access_policy import PermissionCode as P, PROFILE_CATALOG
 from apps.auditing.models import Auditoria
 from apps.core.models import Afiliacion, Association, Gestacion, Medicion, Parto, Vinculo
-from .models import Operacion
+from .models import AutorizacionOffline, Operacion
 from . import test_dispatch as fixtures
 
 
@@ -139,6 +139,27 @@ class HistoricalReviewTests(APITestCase):
         return self.envelope('BIRTH_CREATE', self.event(madre_id=str(self.animal.pk),
             motivo_sin_gestacion='Regularización sin gestación previa.', crias=[child], **extra))
 
+    def test_month_end_birth_with_contrastable_capture_is_received_after_cutoff(self):
+        cutoff = datetime(2026, 12, 1, tzinfo=ZoneInfo('America/Mexico_City'))
+        captured = cutoff - timedelta(seconds=1)
+        AutorizacionOffline.objects.filter(pk=self.auth.pk).update(
+            issued_at=captured, server_reference_at=captured)
+        self.auth.refresh_from_db()
+        self.day = date(2026, 11, 30)
+        data = self.birth_capture()
+
+        response = self.send(data)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        operation = Operacion.objects.get(operation_id=data['operation_id'])
+        birth = Parto.objects.get(pk=operation.resource_id)
+        self.assertEqual(birth.effective_date, self.day)
+        self.assertEqual(operation.capture_contrastada_at, captured)
+        self.assertLess(operation.capture_contrastada_at, cutoff)
+        self.assertGreaterEqual(operation.received_at, cutoff)
+        self.assertGreaterEqual(operation.accepted_at, operation.received_at)
+        self.assertEqual(operation.temporal_review_reason, '')
+
     def test_birth_manifest_requires_offline_right_to_attach_and_birth_section(self):
         self.link.profile = 'WORKER'
         self.link.permissions = [P.BIRTH_CAPTURE.value, P.BIRTH_READ.value, P.RANCH_READ.value]
@@ -158,20 +179,38 @@ class HistoricalReviewTests(APITestCase):
         self.assertNotIn(P.BIRTH_ATTACH_EVIDENCE.value, limited.data['data']['effective_permissions'][str(self.ranch.pk)])
 
     def test_affiliated_birth_with_pregnancy_uses_capture_month_and_keeps_uncertain_cutoff_in_review(self):
+        cutoff = datetime(2026, 12, 1, tzinfo=ZoneInfo('America/Mexico_City'))
+        reference = cutoff - timedelta(seconds=1)
+        AutorizacionOffline.objects.filter(pk=self.auth.pk).update(
+            issued_at=reference, server_reference_at=reference)
+        self.auth.refresh_from_db()
+        self.day = date(2026, 11, 30)
         association = Association.objects.create(name='Asociación de prueba')
         Afiliacion.objects.create(ranch=self.ranch, association=association, status='ACTIVE', shared_sections=[],
             terms_version='1.0', requested_by=self.other, requested_at=self.auth.issued_at - timedelta(days=1),
             active_from=self.auth.issued_at - timedelta(days=1))
         pregnancy = Gestacion.objects.create(mother=self.animal, ranch=self.ranch, status='CONFIRMED')
         data = self.birth_capture(gestacion_id=str(pregnancy.pk))
+        data['capture_context']['declared_at'] = (reference + timedelta(seconds=1)).isoformat()
         op = self.receive(data)
+        operation = op
+        self.assertEqual(operation.status, 'UNDER_REVIEW')
+        self.assertEqual(operation.temporal_review_reason, 'MONTH_CUTOFF_CROSSED')
+        self.assertIsNotNone(operation.capture_window_start_at)
+        self.assertIsNotNone(operation.capture_window_end_at)
+        self.assertIsNone(operation.capture_contrastada_at)
+        self.assertIsNone(operation.accepted_at)
         self.review_as_owner()
         next_month = (self.day.replace(day=28) + timedelta(days=4)).replace(day=1)
         with patch('apps.reproduction.births.ranch_today', return_value=next_month):
-            answer = self.decision(op)
+            verified = cutoff - timedelta(milliseconds=500)
+            answer = self.decision(op, verified_capture_at=verified.isoformat())
         self.assertEqual(answer.status_code, 200, answer.data)
         self.assertEqual(answer.data['data']['status'], 'EVIDENCE_PENDING')
         self.assertTrue(Parto.objects.filter(pregnancy=pregnancy).exists())
+        operation.refresh_from_db()
+        self.assertIsNotNone(operation.capture_contrastada_at)
+        self.assertIsNotNone(operation.accepted_at)
         from .validation import crosses_birth_cutoff
         midnight = datetime(2026, 12, 1, tzinfo=ZoneInfo(self.ranch.timezone))
         self.assertTrue(crosses_birth_cutoff('BIRTH_CREATE', self.ranch, (midnight-timedelta(seconds=1), midnight)))

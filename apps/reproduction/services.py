@@ -488,7 +488,8 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             operation.resource_id = birth.id
             operation.resource_version = birth.version
             operation.status = "CONFIRMED"
-            operation.save(update_fields=["resource_id", "resource_version", "status", "updated_at"])
+            operation.accepted_at = timezone.now()
+            operation.save(update_fields=["resource_id", "resource_version", "status", "accepted_at", "updated_at"])
 
             # API-055: el servicio único escribe el evento en esta misma transacción. Un alta
             # factual no lleva motivo inventado: solo el que haya escrito la persona. La hora

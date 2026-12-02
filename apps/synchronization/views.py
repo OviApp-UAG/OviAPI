@@ -20,7 +20,9 @@ from apps.accounts.sensitive_action_policy import ActingSessionState
 from apps.auditing.services import ambito_rancho, registrar_auditoria
 
 from .inputs import AuthorizationInput, OperationsInput, KIND_INPUT, KIND_PERMISSION
-from .validation import capture_interval, check_historical_cutoffs, crosses_birth_cutoff, snapshot_context, validate_references, may_apply
+from .validation import (capture_interval, check_historical_cutoffs, crosses_birth_cutoff,
+    affiliation_permission_changed, crosses_permission_cutoff, declared_clock_skew_exceeds_tolerance,
+    snapshot_context, validate_references, may_apply)
 from .dispatch import apply_capture
 from .batches import OperationsBatchView, PendingSummaryView
 
@@ -159,6 +161,8 @@ class OperationsView(APIView):
             declared = context.get('declared_at')
             reference = auth.server_reference_at
             interval = capture_interval(auth, context)
+            clock_skewed = declared_clock_skew_exceeds_tolerance(auth, context)
+            capture_midpoint = interval[0] + (interval[1] - interval[0]) / 2 if interval else None
             cutoff_error = None
             try:
                 check_historical_cutoffs(auth, ranch_id, interval)
@@ -187,7 +191,7 @@ class OperationsView(APIView):
             op = None
             conflict_detail = None
             review_reasons = []
-            if (safe_error is None and not restricted and may_apply(auth, ranch_id, interval, access, now)
+            if (safe_error is None and not restricted and may_apply(auth, ranch_id, interval, access, now, context)
                     and not crosses_birth_cutoff(kind, ranch, interval)):
                 try:
                     # A known business rejection rolls back facts before its durable receipt.
@@ -203,9 +207,11 @@ class OperationsView(APIView):
                         op.normalized_fingerprint = fingerprint
                         if http_status == 202:
                             op.status = 'UNDER_REVIEW'
+                        else:
+                            op.accepted_at = timezone.now()
                         if not op.response_data:
                             op.response_data = result
-                        op.save(update_fields=['status', 'response_data', 'base_version', 'normalized_fingerprint'])
+                        op.save(update_fields=['status', 'response_data', 'base_version', 'normalized_fingerprint', 'accepted_at'])
                 except APIException as exc:
                     conflict_detail = getattr(exc, 'conflict', None)
                     if exc.status_code not in (400, 403, 404, 409):
@@ -252,11 +258,26 @@ class OperationsView(APIView):
                     if op.pending_evidence and op.status == 'CONFIRMED':
                         op.status = 'EVIDENCE_PENDING'
                     op.declared_client_at, op.server_reference_at = declared, reference
+                    capture_is_accredited = (interval is not None and not clock_skewed
+                        and not crosses_birth_cutoff(kind, ranch, interval)
+                        and not crosses_permission_cutoff(auth, ranch_id, interval))
+                    op.capture_contrastada_at = capture_midpoint if capture_is_accredited else None
+                    op.capture_window_start_at = interval[0] if interval else None
+                    op.capture_window_end_at = interval[1] if interval else None
+                    op.temporal_review_reason = (
+                        'CLOCK_SKEW' if clock_skewed else
+                        'TIME_UNVERIFIABLE' if interval is None else
+                        'MONTH_CUTOFF_CROSSED' if crosses_birth_cutoff(kind, ranch, interval) else
+                        'PERMISSION_CUTOFF_CROSSED' if crosses_permission_cutoff(auth, ranch_id, interval) else
+                        'AFFILIATION_CHANGED' if affiliation_permission_changed(auth, ranch_id, now) else
+                        'PERMISSION_CHANGED' if (not access.allowed or access.access_revision != auth.access_revision) else ''
+                    )
                     op.monotonic_elapsed_ms = context.get('monotonic_elapsed_ms')
                     op.boot_context_id, op.time_confidence = context.get('boot_context_id'), context.get('time_confidence')
                     op.save(update_fields=['device_id', 'offline_authorization', 'declared_client_at',
                         'server_reference_at', 'monotonic_elapsed_ms', 'boot_context_id', 'time_confidence',
-                        'pending_evidence', 'queue_links', 'declared_evidence', 'status', 'updated_at'])
+                        'capture_contrastada_at', 'capture_window_start_at', 'capture_window_end_at',
+                        'temporal_review_reason', 'pending_evidence', 'queue_links', 'declared_evidence', 'status', 'updated_at'])
                     if restricted:
                         review_reasons.extend(('restricted_channel', 'purge_local_copy_after_durable_receipt'))
                     registrar_auditoria(ambito=ambito_rancho(ranch), recurso=op, accion='CREATE',
