@@ -200,6 +200,46 @@ terminaron con código 1:
 | Disparador de inmutabilidad (quitado de la migración) | Clave e identidad; archivo disponible (11) |
 | Estado `AVAILABLE` exigido en `evidence_ids` | Alta con archivo en carga (1) |
 
+## API-037 · Pesos e hitos por fecha real
+
+[OviAPI #45](https://github.com/OviApp-UAG/OviAPI/issues/45) agrega `GET A/weights/` de
+DOC-002 §1.6.7 y la selección de hitos de REGLAS 5.3 (60 días ±7; 120 y 150 días ±15;
+empate: menor distancia y luego la más temprana). El detalle está en el README, «API-037:
+pesos e hitos por fecha real». No hay migraciones.
+
+```bash
+python manage.py test apps.animals.test_pesos_hitos --noinput
+```
+
+| Comprobación | Casos | Esperado |
+|---|---|---|
+| Ventana de 60 días | RF-15, REGLAS 5.3 | Días 53 y 67 se eligen con distancia 7; 52 y 68 dan `NO_MEASUREMENT` sin peso |
+| Ventanas de 120 y 150 días | RF-15, REGLAS 5.3 | ±15 entra; ±16 queda fuera |
+| Desempates | REGLAS 5.3 | Gana la menor distancia; a igual distancia, la fecha más temprana; a igual fecha, la primera registrada |
+| Fecha real frente a captura | REGLAS 5.3, ADR-005 | Un peso capturado un mes después con fecha más cercana al hito es el elegido |
+| Hito capturado | DOC-002 Peso («el hito no cambia la fecha o edad real») | Un peso marcado `DIA_60` a los 90 días no representa el hito |
+| Sin nacimiento exacto | RF-15 | `NOT_CALCULABLE`, causa `BIRTH_DATE_NOT_EXACT`; la edad del peso es `ESTIMATED`, en meses y sin días |
+| Sin interpolar | RF-15, REGLAS 5.3 | Sin candidato no hay peso; una misma medición puede representar dos hitos sin alterarse |
+| La consulta no escribe | ADR-008 | Mismos conteos de `Operacion`, `Auditoria` y `Medicion` antes y después del `GET` |
+| Ámbito y concesión | ADR-004, REGLAS 2.3 | Animal de otro rancho: 404 igual que uno inexistente; pesos de una estancia en otro rancho no se listan; sin `measurement.read`: 403; con `measurement.read` sin `measurement.capture`: lee pero el `POST` da 403 |
+| Filtros | DOC-002 §1.6.7 | `hito` de ventana devuelve solo la medición elegible con `seleccion_hito`; `hito` de catálogo filtra por el capturado; fechas recortan la lista; código desconocido, valor vacío o repetido, fecha inválida o rango invertido: 400 |
+| Captura existente (sin cambios) | RF-08, REGLAS 5.1, ADR-005 | 0, negativo, tres decimales, más de 9,999.99, texto, `null` o booleano: 400 sin medición; fecha futura o anterior a la estancia: sin medición; posterior a la muerte: 409; misma operación: mismo resultado y una medición; otro peso con la misma operación: 409 `IDEMPOTENCY_CONFLICT` |
+
+**Cómo se sabe que estas pruebas detectan fallos.** Se rompió un control a la vez en
+`apps/animals/weight_milestones.py` (el archivo se restauró enseguida) y se corrió
+`manage.py test apps.animals.test_pesos_hitos`. Los ocho casos terminaron con código 1:
+
+| Control quitado | Pruebas que fallan |
+|---|---|
+| Ventana de 60 días ±8 en vez de ±7 | Ventana de 60 días; filtro de hito (2) |
+| Ventana de 120 días ±14 en vez de ±15 | Ventanas de 120/150; consulta con `meta.hitos`; una medición para dos hitos (3) |
+| Empate: la más tardía en vez de la más temprana | Empate de distancia (1) |
+| Misma fecha: la última registrada | Misma fecha (1) |
+| Sin nacimiento exacto se calcula igual | Sin nacimiento exacto; edad estimada (2) |
+| Pesos de estancias de otros ranchos | Estancia en otro rancho (1) |
+| `animal.read` en lugar de `measurement.read` | Concesión de lectura (1) |
+| El hito capturado entra aunque esté fuera de la ventana | Hito capturado (1) |
+
 ## Ensayo de concurrencia
 
 ```powershell

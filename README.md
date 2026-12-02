@@ -1090,6 +1090,87 @@ comprueba contra el modelo de servicio de botocore (parámetros de `put_object` 
 - **Concurrencia bajo `gthread`.** Los envíos simultáneos se probaron con hilos y conexiones
   reales en `TransactionTestCase`, no dentro de `tools/ensayo_concurrencia.py`.
 
+## API-037: pesos e hitos por fecha real
+
+Agrega la consulta de pesos y la selección de hitos de peso
+([OviAPI #45](https://github.com/OviApp-UAG/OviAPI/issues/45); RF-08, RF-15; REGLAS 5.1 y
+5.3; DOC-002 §1.6.7; ADR-008). El código vive en `apps/animals/weight_milestones.py` y sus
+pruebas en `apps/animals/test_pesos_hitos.py`. No agrega modelos ni migraciones.
+
+La captura `POST ranches/{ranch_id}/animals/{animal_id}/weights/` ya estaba en `testing`
+(`apps/animals/captures.py`) y **no se modificó**: la vista nueva hereda su `post` tal cual.
+Las pruebas de API-037 comprueban su contrato (peso positivo en kg con hasta dos decimales,
+fecha, responsable, sin cero para faltantes, repetición idempotente y conflicto).
+
+### Ruta
+
+| Ruta bajo `/api/v1/` | Concesión | Filtros | Resultado |
+|---|---|---|---|
+| GET `ranches/{ranch_id}/animals/{animal_id}/weights/` | `measurement.read` (sección `INVENTORY`) | `hito?`, `fecha_desde?`, `fecha_hasta?`, `ordering?` (`created_at`, `fecha_efectiva`), `page?`, `page_size?` | 200 lista Evento/Peso paginada y `meta.hitos` |
+
+Cada peso trae `id`, `version`, `created_at`, `updated_at`, `tipo` (`WEIGHT`), `animal_id`,
+`fecha_efectiva`, `hora_efectiva` (`null`: la medición no guarda hora), `responsable_id`,
+`actor_id`, `peso_kg`, `unidad`, `hito` (el capturado, o `null`),
+`valor_extraordinario_confirmado`, `motivo` y `edad` a la fecha real de la medición:
+`{dias, meses, precision, fecha_estimacion}`. Con nacimiento exacto `precision` es `EXACT`
+y trae días y meses; con edad aproximada es `ESTIMATED`, solo meses y la fecha de
+estimación (no se inventa un día de nacimiento); sin datos, `UNKNOWN`.
+
+Solo se listan pesos tomados en estancias de ese rancho. Un animal de otro rancho responde
+404 igual que uno inexistente; sin `measurement.read`, 403. La consulta no escribe nada
+(ADR-008): ni operaciones, ni auditoría, ni mediciones.
+
+### Selección de hitos (REGLAS 5.3)
+
+`meta.hitos` trae una entrada por hito de ventana: `DIA_60` (60 días, ±7), `DIA_120`
+(120 días, ±15) y `DIA_150` (150 días, ±15), con `fecha_objetivo`, `fecha_desde`,
+`fecha_hasta`, `estado`, `causa`, `medicion_id`, `fecha_efectiva`, `distancia_dias` y
+`peso_kg`. Los códigos son los que ya envía la app móvil.
+
+- Se elige la medición **real** más cercana al día del hito dentro de la ventana; empate:
+  menor distancia y luego la más temprana. Si además coinciden en fecha, la primera
+  registrada (y después el identificador), para que la respuesta sea estable.
+- Se decide por `fecha_efectiva`, no por la fecha de captura: un peso sincronizado tarde con
+  fecha anterior compite por su fecha real.
+- El `hito` capturado no sustituye la fecha real: un peso marcado `DIA_60` tomado a los 90
+  días no representa ese hito.
+- Sin candidatos, `estado` es `NO_MEASUREMENT` y `peso_kg` es `null`: no se inventa ni se
+  interpola un peso. Sin fecha de nacimiento exacta, `NOT_CALCULABLE` con causa
+  `BIRTH_DATE_NOT_EXACT`: una edad aproximada no se trata como exacta.
+- Se calcula al leer; nada se materializa ni se ajusta.
+
+Con `hito=DIA_60` (o `DIA_120`, `DIA_150`) la lista trae solo la medición elegida, con
+`seleccion_hito` (`hito`, `dias_objetivo`, `ventana_dias`, `fecha_objetivo`,
+`distancia_dias`), o una lista vacía; `meta.hitos` trae solo ese hito. Con otro código del
+catálogo `WeightMilestone` activo filtra por el hito capturado. Un código desconocido, un
+parámetro repetido o vacío, una fecha inválida o `fecha_desde` posterior a `fecha_hasta`
+devuelven 400. Los filtros de fecha recortan la lista, no cambian qué medición representa
+cada hito.
+
+### Cómo se prueba
+
+```powershell
+python manage.py test apps.animals.test_pesos_hitos
+```
+
+25 pruebas: 9 sin base de datos para las ventanas, desempates, captura tardía, nacimiento
+no exacto y edad; 16 contra PostgreSQL con las vistas reales y sesiones de API-006 para la
+captura existente y la consulta nueva.
+
+### Límites y pendientes
+
+- **Catálogo `WEIGHT_MILESTONE` vacío.** La tabla `WeightMilestone` no tiene valores
+  sembrados y `catalogs/` solo publica `BREED` y `COLOR`, así que `POST weights/` rechaza
+  cualquier `hito` (la app móvil envía `NACIMIENTO`, `DESTETE`, `DIA_60`, `DIA_120`,
+  `DIA_150` y `ACTUAL`). Sembrar y publicar ese catálogo corresponde a los catálogos
+  centrales (API-015); la selección por ventana no depende de él.
+- **Corrección de pesos.** `POST A/weights/{id}/corrections/` (DOC-002 §1.6.7) no está
+  implementada; la medición no tiene historial de versiones.
+- **Hitos de nacimiento, destete y peso actual.** No se seleccionan por ventana; se ven por
+  su fecha en la lista o, cuando el catálogo exista, con el filtro por hito capturado.
+- **Fecha anterior al ingreso.** El `POST` existente responde 404 (no encuentra estancia en
+  esa fecha) en lugar de 400; no se cambió por ser de otro issue.
+
 ## Estructura
 
 ```text

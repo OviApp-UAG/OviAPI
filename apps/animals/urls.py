@@ -4,8 +4,11 @@ from .weaning import WeaningsView
 from .views import AnimalCatalogView
 from apps.auditing.views import AnimalHistoryView
 from .captures import WeightsView, CorralAssignmentView
+from .weight_milestones import WeightRecordsView
 
 urlpatterns = [
+    # API-037: GET de pesos e hitos; el POST de esta vista es el mismo WeightsView.post.
+    path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/weights/', WeightRecordsView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/weights/', WeightsView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/corral-assignments/', CorralAssignmentView.as_view()),
     path('catalogs/', AnimalCatalogView.as_view()),
