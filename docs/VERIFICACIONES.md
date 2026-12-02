@@ -192,6 +192,76 @@ declarada/verificada, y las dos rutas con vistas reales y PostgreSQL: aislamient
 por rancho, permisos, folio único sin distinguir mayúsculas, folio retirado
 reservado, mismo folio en otro rancho, reintentos, versiones y validación de entradas.
 
+## API-016 · Ficha completa, compra y foto fallida
+
+API-016 (épica EP-04, «Ficha, identificación y genealogía») aplica RF-05, RF-15 y
+RF-20 del SRS 1.0 (REGLAS 5.1–5.3, 3.5 y 7.4) y se comprueba con A-12 y A-28.
+Depende de API-015. El identificador es local y se vinculará al issue de GitHub
+cuando exista el backlog.
+
+| Ruta bajo `/api/v1/` | Permiso | Cambio |
+|---|---|---|
+| POST `ranches/{ranch_id}/animals/` | `animal.capture` | Los faltantes declarados deben coincidir con lo que falta. Si solo falta la foto, la ficha queda `EVIDENCE_PENDING`. |
+| GET `ranches/{ranch_id}/animals/{animal_id}/` | `animal.read` | Agrega `faltantes`, `evidence_ids`, `evidencia_pendiente` y `edad_estimada`. |
+| POST `ranches/{ranch_id}/animals/{animal_id}/completions/` | `animal.edit_direct`; solo la foto: `animal.capture`, o `birth.attach_evidence` en un nacimiento | Además de `madre` y `padre`, `values` acepta `sexo`, `peso_actual_kg` con `fecha_peso`, `edad` y `evidence_ids`. Responde con la ficha completa y, si hubo filiación, con `genealogy`. |
+
+### Reglas aplicadas
+
+- **Datos para una ficha completa.** Una compra exige folio, sexo, raza, color,
+  fecha de ingreso, propietario, peso actual con su fecha, edad y fotografía.
+  La edad puede ser exacta o aproximada. Lo que no se pudo obtener se declara en
+  `faltantes`, con motivo y responsable. Solo se pueden declarar `sexo`,
+  `peso_actual_kg`, `edad` y `evidence_ids`, una vez cada uno. Si falta un dato
+  sin declararse, o se declara faltante uno que sí se aportó, la respuesta es
+  `400` y no se escribe nada. Nunca se rellena un valor.
+- **Estado de la ficha.** Se calcula con la prioridad de MODELO_DE_DATOS («Calidad
+  y faltantes simultáneos»), igual que en el parto: `PROVISIONAL` si faltan datos
+  distintos de la foto, `EVIDENCE_PENDING` si solo falta la foto y `COMPLETE` si
+  no falta nada. Para una compra, los faltantes vigentes son los declarados
+  pendientes más los que se deducen de los datos: sexo no determinado, sin foto,
+  sin peso en la estancia y sin edad.
+- **Edad aproximada.** Se guardan años, meses y fecha de estimación. `fecha_nacimiento`
+  sigue nula y `edad.precision` es `ESTIMATED`; no se calcula una fecha exacta
+  ficticia. Una edad ya registrada no se reemplaza desde `completions/`.
+- **Padres desconocidos.** Una compra sin padres, o con `UNKNOWN` y motivo, es
+  admisible y no deja la ficha provisional. Cada desconocido es un vínculo propio
+  sin progenitor, así que dos desconocidos no se fusionan ni crean una referencia
+  externa común. La autofiliación y los ciclos se rechazan con `400`.
+- **Foto fallida (A-12).** La ficha conserva su identidad como `EVIDENCE_PENDING`.
+  La foto se adjunta después con `completions/` y `values.evidence_ids`: la misma
+  ficha sube de versión y pasa a `COMPLETE`, o sigue `PROVISIONAL` si faltan otros
+  datos. No se crea otra alta ni otra estancia, y el inventario no cambia. Un
+  trabajador con captura puede adjuntarla (REGLAS 3.5). Un reintento con el mismo
+  `operation_id` devuelve el mismo resultado sin otro vínculo. Se rechazan la foto
+  de otro rancho, con otro propósito o ya adjunta, porque ya no es un faltante.
+  Queda auditada como `LINK_EVIDENCE`.
+- **Solo faltantes.** `completions/` rechaza con `400` un dato que no falta (por
+  ejemplo, cambiar el sexo ya capturado); eso corresponde a una corrección. En un
+  nacimiento institucional protegido, los datos se convierten en solicitud (`201`),
+  como ya pasaba con la filiación. La foto sola se adjunta directamente, y mezclar
+  foto con otros datos se rechaza.
+- **Compatibilidad.** El tipo de operación sigue siendo `ANIMAL_PARENTAGE_COMPLETE`,
+  para que los reintentos ya guardados se repitan igual. La respuesta de una
+  filiación completada conserva `id`, `version` y `genealogy`.
+
+No hay migraciones: se usan `Faltante`, `Animal.evidence` y los campos de edad estimada
+existentes.
+
+### Cómo se prueba
+
+```bash
+python manage.py test apps.core.test_ficha_api016 --noinput
+```
+
+Son 19 pruebas con vistas reales y PostgreSQL. Cubren: compra completa con edad
+aproximada sin fecha ficticia; faltantes obligatorios, desconocidos, repetidos o
+incoherentes sin escrituras; foto fallida con su alerta en el detalle; foto
+adjuntada por un trabajador a la misma ficha, sin otra alta, con el mismo
+inventario, reintento idempotente y auditoría; foto ajena, de otro propósito o
+repetida; nacimiento con evidencia pendiente; permisos; versión obsoleta; ficha
+anulada; completar peso y edad; padres desconocidos sin fusionar; autofiliación
+y ciclo.
+
 ## Ensayo de concurrencia
 
 ```powershell
@@ -382,6 +452,10 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Catálogo completo de razas y colores de REGLAS 5.1 (API-015) | Solo se cargan los códigos de ejemplo con `load_animal_catalog`; faltan los códigos definitivos |
 | Versión de catálogo guardada en el animal al darlo de alta (API-015) | El alta valida contra la versión `1.0` fija y no registra la versión usada en el animal; pertenece al módulo de alta |
 | Concurrencia HTTP de la corrección de folio (API-015) | No se añadió al ensayo. La unicidad se prueba con la restricción de base de datos y por servicio |
+| Carga de la foto por `POST /api/v1/files/` (ADR-006) (API-016) | No existe la carga a S3. `completions/` vincula un `EvidenceFile` ya confirmado; la carga real deberá terminar en ese mismo vínculo |
+| Recordatorio al día siguiente y escalamiento al dueño a los 7 días de una foto pendiente (REGLAS 3.5) (API-016) | No hay tareas programadas ni avisos. La alerta solo se ve en la ficha (`evidencia_pendiente`) y en el filtro `estado_registro=EVIDENCE_PENDING` |
+| Completar `raza_codigo`, `color_codigo` o el peso de nacimiento por `completions/` (API-016) | DOC-002 los menciona. Raza y color siempre se capturan al alta. El peso de nacimiento pertenece a la corrección del parto (`R/births/{id}/corrections/`), que no existe |
+| Aceptar foto y otros datos en un nacimiento protegido (API-016) | Se rechaza la mezcla. La foto se adjunta en una operación y la solicitud se envía en otra |
 
 ## Defectos encontrados en otros componentes
 
@@ -434,6 +508,7 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 | 2026-11-23 01:43 | La misma, en el árbol de trabajo | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Pruebas: 275 ejecutadas, 0 omitidas. Ensayo: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261123-014356.md) |
 | 2026-11-23 01:50 | La misma, quitando a propósito `hora_efectiva=birth.effective_time` de `create_birth_atomic` (se restauró enseguida) | Windows 11, igual | `manage.py test core.test_audit.PartoYAltasAuditadasTests` | Código 1: falla `test_hora_efectiva_conocida_es_el_mismo_instante_en_el_parto_y_en_la_bitacora`; las otras 5 pasan |
 | 2026-12-01 18:47 | `43caf43` (API-015) sobre `b365419` (`origin/testing`, PR #74), sin cambios sin commit; la evidencia dice commit `desconocido` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` (17.12) | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío (el `.env` local trae un valor de desarrollo que `check --deploy` rechaza) | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero (hasta `core.0014`) y revertidas a cero. Pruebas: 621 encontradas, 618 ejecutadas, 3 omitidas, 0 fallos; incluyen las 22 de `apps.core.test_identificacion_api015`. Concurrencia (gthread): pasó. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261201-184611.md) |
+| 2026-12-02 11:00 | Árbol de API-016 sin commit sobre `c811d8c` (rama de API-015); la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 640 encontradas, 637 ejecutadas, 3 omitidas, 0 fallos; incluyen las 19 de `apps.core.test_ficha_api016`. Concurrencia (gthread): pasó. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-110059.md) |
 
 Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin commit; la evidencia del ensayo ya lo incluye.
 
