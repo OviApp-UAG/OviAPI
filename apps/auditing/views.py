@@ -104,7 +104,7 @@ def _live_page(view, rows, grants, params, *, local_scope=None):
     if params.get('fecha_hasta'):
         rows = rows.filter(recorded_at__date__lte=params['fecha_hasta'])
     sign = '' if params.get('ordering') == 'fecha_registro' else '-'
-    rows = rows.select_related('actor').order_by(sign + 'recorded_at', sign + 'id')
+    rows = rows.select_related('actor').order_by(sign + 'recorded_at', 'id')
     paginator = StrictPageNumberPagination()
     page = paginator.paginate_queryset(rows, view.request, view=view)
     sections = {section for section, permission in SECTION_PERMISSIONS.items() if (permission, section) in grants}

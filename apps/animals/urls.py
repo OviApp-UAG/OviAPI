@@ -7,7 +7,7 @@ from .corrals import CorralsView, CorralDetailsView
 from .identification_views import AnimalIdentifiersView, FolioCorrectionView
 from .identifier_requests import IdentifierRequestsView, IdentifierResolveView
 from .weaning_config import WeaningApplyView, WeaningPreviewsView, WeaningRecordsView, WeaningSettingsView
-from .weight_milestones import WeightRecordsView
+from .weight_milestones import WeightCorrectionView, WeightRecordsView
 
 from .transfer_views import (
     MovementCorrectionsView, MovementResolutionView, TransferCollectionView, TransferDetailView, TransferActionView,
@@ -20,6 +20,7 @@ urlpatterns = [
     path('ranches/<uuid:ranch_id>/transfers/<uuid:proposal_id>/', TransferDetailView.as_view()),
     path('ranches/<uuid:ranch_id>/transfers/<uuid:proposal_id>/<str:action>/', TransferActionView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/weights/', WeightRecordsView.as_view()),
+    path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/weights/<uuid:measurement_id>/corrections/', WeightCorrectionView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/corral-assignments/', CorralAssignmentView.as_view()),
     path('ranches/<uuid:ranch_id>/corrals/', CorralsView.as_view()),
     path('ranches/<uuid:ranch_id>/corrals/<uuid:corral_id>/', CorralDetailsView.as_view()),

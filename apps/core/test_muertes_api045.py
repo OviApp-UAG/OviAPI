@@ -14,6 +14,7 @@ from apps.animals.models import Animal
 from apps.associations.models import Afiliacion, Association
 from apps.auditing.models import Auditoria
 from apps.health.death_models import DeathCorrectionRequest
+from apps.health.models import HealthProduct
 from apps.ranches.models import Vinculo
 
 from .test_salidas_api046 import DAY, SalidasCase
@@ -107,6 +108,25 @@ class CapturaTests(MuerteCase):
     def seed_second(self):
         from .test_integrated_domains import seed_animal
         return seed_animal(self.owner, self.ranch, 'S-2')
+
+    def treatment_at(self, hour, status):
+        product, _ = HealthProduct.objects.get_or_create(name='Producto QA', kind='OTHER', unit='mL')
+        return self.call('post', self.animal_url(self.animal, 'treatments/'), status,
+                         fecha_efectiva=DAY.isoformat(), hora_efectiva=hour,
+                         producto_id=str(product.identity), producto_version=1,
+                         responsable_id=str(self.owner.public_id), cantidad=2, unidad='mL',
+                         via='ORAL', motivo='Aplicación de dato sintético para el ensayo')
+
+    def test_treatment_at_known_later_hour_conflicts_with_death(self):
+        self.death(hora_efectiva='10:00:00-06:00')
+        self.treatment_at('12:00:00-06:00', 409)
+        self.treatment_at('09:00:00-06:00', 201)
+
+    def test_cannot_move_death_before_an_existing_treatment_on_same_day(self):
+        self.treatment_at('12:00:00-06:00', 201)
+        death = self.death(hora_efectiva='14:00:00-06:00')['data']
+        self.correct(death, status=409, fecha_efectiva=DAY.isoformat(), hora_efectiva='10:00:00-06:00')
+        self.assertEqual(self.deaths()[0]['hora_efectiva'], '14:00:00')
 
 
 class RetiroTests(MuerteCase):

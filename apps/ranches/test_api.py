@@ -157,6 +157,100 @@ class RanchLifecycleTests(TestCase):
         authenticate_client(self.client, self.partner)
         self.assertEqual(self.client.get(f'{RANCHES}{ranch["id"]}/').status_code, 404)
 
+    def test_change_member_permissions_is_versioned_audited_and_idempotent(self):
+        ranch = self.create_ranch()
+        invitation = self.invite(ranch)['data']
+        authenticate_client(self.client, self.partner)
+        link = self.act(invitation)['data']['membership']
+        authenticate_client(self.client, self.official)
+        url = f'{RANCHES}{ranch["id"]}/members/{link["id"]}/permissions/'
+        payload = {
+            'base_version': link['version'], 'operation_id': str(uuid4()),
+            'permissions': ['ranch.read'], 'motivo': 'Se ajustaron las responsabilidades.',
+        }
+
+        response = self.client.patch(url, payload, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        updated = response.json()['data']
+        self.assertEqual(updated['permissions'], ['ranch.read'])
+        self.assertEqual(updated['version'], link['version'] + 1)
+        self.assertEqual(updated['access_revision'], link['access_revision'] + 1)
+        confirmed = response.json()['meta']['receipt']
+        self.assertEqual(confirmed['operation_id'], payload['operation_id'])
+        self.assertEqual(confirmed['status'], 'CONFIRMED')
+        self.assertEqual(confirmed['resource_id'], link['id'])
+        self.assertEqual(confirmed['resource_version'], updated['version'])
+        replay = self.client.patch(url, payload, format='json')
+        self.assertEqual(replay.status_code, 200, replay.content)
+        self.assertEqual(replay.json()['data'], updated)
+        self.assertEqual(replay.json()['meta']['receipt'], confirmed)
+        changed = self.client.patch(url, {**payload, 'permissions': []}, format='json')
+        self.assertEqual(changed.status_code, 409, changed.content)
+        self.assertEqual(changed.json()['error']['code'], 'IDEMPOTENCY_CONFLICT')
+        stale_payload = {**payload, 'operation_id': str(uuid4())}
+        stale = self.client.patch(url, stale_payload, format='json')
+        self.assertEqual(stale.status_code, 409, stale.content)
+        self.assertEqual(stale.json()['error']['code'], 'VERSION_CONFLICT')
+        conflict = stale.json()['meta']['receipt']
+        self.assertEqual(conflict['status'], 'CONFLICT')
+        self.assertEqual(conflict['operation_id'], stale_payload['operation_id'])
+        stale_replay = self.client.patch(url, stale_payload, format='json')
+        self.assertEqual(stale_replay.status_code, 409, stale_replay.content)
+        self.assertEqual(stale_replay.json()['meta']['receipt'], conflict)
+        stale_receipt = self.client.get(f'/api/v1/sync/operations/{stale_payload["operation_id"]}/')
+        self.assertEqual(stale_receipt.status_code, 200, stale_receipt.content)
+        self.assertEqual(stale_receipt.json()['data'], conflict)
+        audit = Auditoria.objects.get(resource_id=link['id'], action='CHANGE_PERMISSIONS')
+        self.assertEqual(audit.reason, payload['motivo'])
+        self.assertEqual(str(audit.operation.operation_id), payload['operation_id'])
+        receipt = self.client.get(f'/api/v1/sync/operations/{payload["operation_id"]}/')
+        self.assertEqual(receipt.status_code, 200, receipt.content)
+        self.assertEqual(receipt.json()['data']['status'], 'CONFIRMED')
+
+        cleared = self.client.patch(url, {
+            **payload, 'base_version': updated['version'], 'operation_id': str(uuid4()), 'permissions': [],
+        }, format='json')
+        self.assertEqual(cleared.status_code, 200, cleared.content)
+        self.assertEqual(cleared.json()['data']['permissions'], [])
+        self.assertEqual(Vinculo.objects.get(pk=link['id']).permissions, [])
+
+    def test_change_member_permissions_is_scoped_and_limits_delegation(self):
+        ranch = self.create_ranch()
+        other = self.create_ranch(nombre='Otro rancho', upp=None)
+        coowner_invitation = self.invite(ranch, permissions=[*GRANTS, 'vinculo.manage_workers'])['data']
+        worker_invitation = self.invite(
+            ranch, self.outsider.phone, profile='WORKER', permissions=['ranch.read'],
+        )['data']
+        authenticate_client(self.client, self.outsider)
+        worker = self.act(worker_invitation)['data']['membership']
+        authenticate_client(self.client, self.partner)
+        partner = self.act(coowner_invitation)['data']['membership']
+        official_link = Vinculo.objects.get(ranch_id=ranch['id'], user=self.official)
+
+        def change(member_id, version, status, *, ranch_id=ranch['id'], **kwargs):
+            response = self.client.patch(f'{RANCHES}{ranch_id}/members/{member_id}/permissions/', {
+                'operation_id': str(uuid4()), 'base_version': version,
+                'permissions': ['ranch.read'], 'motivo': 'Cambio de responsabilidades.', **kwargs,
+            }, format='json')
+            self.assertEqual(response.status_code, status, response.content)
+            return response.json()
+
+        change(official_link.pk, official_link.version, 403)
+        change(partner['id'], partner['version'], 403)
+        change(worker['id'], worker['version'], 403, permissions=['animal.capture'])
+        authenticate_client(self.client, self.outsider)
+        change(partner['id'], partner['version'], 403)
+        change(uuid4(), 1, 403)
+        authenticate_client(self.client, self.official)
+        change(worker['id'], worker['version'], 404, ranch_id=other['id'])
+        change(worker['id'], worker['version'], 403, permissions=['vinculo.invite_co_owner'])
+        change(worker['id'], worker['version'], 400, permissions=['ranch.read', 'ranch.read'])
+        Vinculo.objects.filter(pk=worker['id']).update(valid_until=timezone.now())
+        inactive = change(worker['id'], worker['version'], 409)
+        self.assertEqual(inactive['error']['code'], 'STATE_CONFLICT')
+        self.assertEqual(inactive['meta']['receipt']['status'], 'CONFLICT')
+        self.assertFalse(Auditoria.objects.filter(action='CHANGE_PERMISSIONS').exists())
+
     def test_expiry_resend_and_cancel(self):
         ranch = self.create_ranch()
         invitation = self.invite(ranch)['data']

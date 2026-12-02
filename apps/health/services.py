@@ -1,18 +1,59 @@
 """Aplicaciones reales, avisos derivados y reconocimiento atómico con el movimiento."""
-from datetime import date
+from datetime import date, timedelta, timezone as fixed_timezone
 from uuid import uuid4
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError, NotFound
-from apps.accounts.access_policy import PermissionCode
+from rest_framework.exceptions import ValidationError, NotFound, PermissionDenied
+from apps.accounts.access_policy import PermissionCode, filter_authorized_ranch_ids
+from apps.accounts.credentials import DatabaseAccreditationReader, ProfessionalAccreditation
 from apps.core.domain import actor_stay, require_access, metadata, json_data, ranch_today, require_responsible
 from apps.core.domain import effective_time
 from apps.core.exceptions import StateConflict, VersionConflict
 from apps.synchronization.services import fingerprint_payload
 from apps.animals.domain_models import AnimalFact
+from apps.ranches.models import Vinculo
 from .models import HealthProduct, HealthApplication, WithdrawalAlert, WithdrawalAcknowledgement
 from .retiro_sanitario import Aplicacion, withdrawal_status, movement_alerts
+
+
+PRODUCT_DETAIL_FIELDS = ('principio_activo', 'concentracion', 'via', 'fabricante', 'fuente')
+
+
+def catalog_ranch(actor, *, write=False):
+    if write:
+        now = timezone.now()
+        ranch_ids = ProfessionalAccreditation.objects.filter(
+            user=actor, active=True, valid_from__lte=now,
+        ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now)).order_by('ranch_id').values_list(
+            'ranch_id', flat=True,
+        ).distinct()
+        for ranch_id in ranch_ids:
+            try:
+                require_access(actor, ranch_id, PermissionCode.HEALTH_VALIDATE_CLINICAL, professional=True, section='HEALTH')
+            except (PermissionDenied, NotFound):
+                continue
+            return ranch_id
+    else:
+        accreditation_reader = DatabaseAccreditationReader()
+        for permission in (PermissionCode.HEALTH_READ, PermissionCode.HEALTH_CAPTURE, PermissionCode.HEALTH_VALIDATE_CLINICAL):
+            ranch_ids = filter_authorized_ranch_ids(actor, permission, accreditation_reader=accreditation_reader)
+            for ranch_id in sorted(ranch_ids):
+                try:
+                    require_access(actor, ranch_id, permission, section='HEALTH')
+                except (PermissionDenied, NotFound):
+                    continue
+                return ranch_id
+    raise PermissionDenied()
+
+
+def product_data(row):
+    return {
+        'id': str(row.identity), 'version': row.revision,
+        'created_at': row.created_at.isoformat(), 'updated_at': row.updated_at.isoformat(),
+        'nombre': row.name, 'tipo': row.kind, 'unidad': row.unit, 'activo': row.active,
+        **{key: row.details[key] for key in PRODUCT_DETAIL_FIELDS if key in row.details},
+    }
 
 
 def applications(stay, cut):
@@ -43,8 +84,8 @@ def create_treatment(actor, ranch, animal_id, values, *, authority=None, resolve
     stay = actor_stay(authority or actor, ranch.pk, animal_id, PermissionCode.HEALTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='HEALTH')
     if values['fecha_efectiva'] > ranch_today(ranch):
         raise ValidationError({'fecha_efectiva': 'No declares una aplicación futura como realizada.'})
-    if stay.animal.facts.filter(kind='DEATH', annulled=False, effective_date__lt=values['fecha_efectiva']).exists():
-        raise StateConflict()
+    application_time = effective_time(values['fecha_efectiva'], values.get('hora_efectiva'))
+    require_event_before_death(stay.animal, values['fecha_efectiva'], application_time)
     if 'retiro_carne_dias' in values or 'retiro_leche_dias' in values:
         require_access(authority or actor, ranch.pk, PermissionCode.HEALTH_VALIDATE_CLINICAL, professional=True, section='HEALTH')
     product = HealthProduct.objects.filter(identity=values['producto_id'], revision=values['producto_version'], active=True).first()
@@ -61,7 +102,8 @@ def create_treatment(actor, ranch, animal_id, values, *, authority=None, resolve
     row = HealthApplication.objects.create(
         **metadata(actor), animal_id=animal_id, stay=stay, product=product,
         effective_date=values['fecha_efectiva'], responsible=responsible, amount=values['cantidad'],
-        effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
+        effective_time=application_time,
+        effective_offset_minutes=_offset_minutes(application_time),
         unit=values['unidad'], route=values['via'], reason=values['motivo'], next_date=values.get('proxima_fecha'),
         withdrawal_meat_days=values.get('retiro_carne_dias'), withdrawal_milk_days=values.get('retiro_leche_dias'),
         withdrawal_verified_by=actor if ('retiro_carne_dias' in values or 'retiro_leche_dias' in values) else None,
@@ -69,29 +111,62 @@ def create_treatment(actor, ranch, animal_id, values, *, authority=None, resolve
     return row, treatment_data(row)
 
 
+def require_event_before_death(animal, day, time):
+    earlier = Q(effective_date__lt=day)
+    if time is not None:
+        earlier |= Q(effective_date=day, effective_time__lt=time)
+    if animal.facts.filter(earlier, kind='DEATH', annulled=False).exists():
+        raise StateConflict()
+
+
+def _offset_minutes(instant):
+    return instant.utcoffset() // timedelta(minutes=1) if instant is not None else None
+
+
+def _treatment_hour(row):
+    if row.effective_time is None:
+        return None
+    offset = row.effective_offset_minutes
+    zone = fixed_timezone(timedelta(minutes=offset)) if offset is not None else fixed_timezone.utc
+    local = row.effective_time.astimezone(zone)
+    if local.date() != row.effective_date:
+        return None
+    return local.timetz().isoformat().replace('+00:00', 'Z')
+
+
 def treatment_data(row):
-    return {'id': str(row.pk), 'version': row.version, 'fecha_efectiva': row.effective_date,
-            'hora_efectiva': row.effective_time,
-            'producto_id': str(row.product.identity), 'producto_version': row.product.revision,
+    return {'id': str(row.pk), 'version': row.version, 'tipo': 'TREATMENT',
+            'created_at': row.created_at, 'updated_at': row.updated_at,
+            'animal_id': str(row.animal_id), 'actor_id': str(row.created_by.public_id) if row.created_by_id else None,
+            'fecha_efectiva': row.effective_date,
+            'hora_efectiva': _treatment_hour(row),
+            'producto_id': str(row.product.identity), 'producto_version': row.product.revision, 'producto_nombre': row.product.name,
             'cantidad': row.amount, 'unidad': row.unit, 'via': row.route, 'motivo': row.reason,
             'retiro_carne_dias': row.withdrawal_meat_days, 'retiro_leche_dias': row.withdrawal_milk_days,
             'responsable_id': str(row.responsible.public_id), 'proxima_fecha': row.next_date}
 
 
+def treatment_correction_permission(actor, ranch_id, values):
+    now = timezone.now()
+    clinical = set(values) - {'operation_id', 'base_version', 'motivo', 'fecha_efectiva', 'hora_efectiva', 'responsable_id'}
+    if not clinical and Vinculo.objects.filter(
+        user=actor, ranch_id=ranch_id, scope_type='RANCH', profile='OWNER', status='ACTIVE', valid_from__lte=now,
+    ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now)).exists():
+        return PermissionCode.ANIMAL_EDIT_DIRECT
+    require_access(actor, ranch_id, PermissionCode.HEALTH_VALIDATE_CLINICAL, professional=True, section='HEALTH')
+    return PermissionCode.HEALTH_VALIDATE_CLINICAL
+
+
 def correct_treatment(actor, ranch, animal_id, treatment_id, values):
-    from apps.ranches.models import Vinculo
-    stay = actor_stay(actor, ranch.pk, animal_id, PermissionCode.HEALTH_CAPTURE, lock=True, section='HEALTH')
-    row = HealthApplication.objects.select_for_update().filter(pk=treatment_id, animal_id=animal_id, stay__ranch=ranch).first()
+    permission = treatment_correction_permission(actor, ranch.pk, values)
+    actor_stay(actor, ranch.pk, animal_id, permission, lock=True, section='HEALTH')
+    row = HealthApplication.objects.select_for_update(of=('self',)).select_related(
+        'product', 'responsible', 'created_by', 'stay',
+    ).filter(pk=treatment_id, animal_id=animal_id, stay__ranch=ranch).exclude(stay__status='ANNULLED').first()
     if row is None:
         raise NotFound()
     if row.version != values['base_version']:
         raise VersionConflict()
-    now = timezone.now()
-    owner = Vinculo.objects.filter(user=actor, ranch=ranch, profile='OWNER', status='ACTIVE', valid_from__lte=now).filter(
-        Q(valid_until__isnull=True) | Q(valid_until__gt=now)).exists()
-    clinical = set(values) - {'operation_id', 'base_version', 'motivo', 'fecha_efectiva', 'hora_efectiva', 'responsable_id'}
-    if not owner or clinical:
-        require_access(actor, ranch.pk, PermissionCode.HEALTH_VALIDATE_CLINICAL, professional=True, section='HEALTH')
     before = json_data(treatment_data(row))
     if 'fecha_efectiva' in values and values['fecha_efectiva'] != row.effective_date and row.effective_time and 'hora_efectiva' not in values:
         raise ValidationError({'hora_efectiva': 'Confirma la hora o declara que es desconocida al cambiar la fecha.'})
@@ -102,6 +177,7 @@ def correct_treatment(actor, ranch, animal_id, treatment_id, values):
             setattr(row, internal, values[public])
     if 'hora_efectiva' in values:
         row.effective_time = effective_time(row.effective_date, values['hora_efectiva'])
+        row.effective_offset_minutes = _offset_minutes(row.effective_time)
     if 'responsable_id' in values:
         row.responsible = require_responsible(ranch.pk, values['responsable_id'])
     if 'producto_id' in values:
@@ -111,6 +187,8 @@ def correct_treatment(actor, ranch, animal_id, treatment_id, values):
     if (row.effective_date > ranch_today(ranch) or row.effective_date < row.stay.entry_date
             or (row.stay.exit_date and row.effective_date > row.stay.exit_date)):
         raise ValidationError({'fecha_efectiva': 'La fecha no corresponde a la estancia.'})
+    if {'fecha_efectiva', 'hora_efectiva'} & values.keys():
+        require_event_before_death(row.animal, row.effective_date, row.effective_time)
     if row.next_date and row.next_date < row.effective_date:
         raise ValidationError({'proxima_fecha': 'La siguiente aplicación no puede anteceder a esta.'})
     if row.unit != row.product.unit or (row.product.details.get('via') and row.route != row.product.details['via']):
@@ -186,17 +264,20 @@ def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolv
         raise ValidationError({'fecha_efectiva': 'La fecha no puede ser futura.'})
     if kind not in ('DEATH',) and not values.get('motivo'):
         raise ValidationError({'motivo': 'Indica el motivo.'})
+    event_time = effective_time(values['fecha_efectiva'], values.get('hora_efectiva'))
     if kind == 'DEATH':
         from .deaths import require_alive
         if stay.facts.filter(kind='DEATH', annulled=False).exists():
             raise StateConflict()
         # REGLAS 7.2: deja de estar vivo desde su fecha efectiva, sin hechos posteriores incompatibles.
-        require_alive(stay, values['fecha_efectiva'])
-    if kind == 'MISSING':
+        require_alive(stay, values['fecha_efectiva'], time=event_time)
+    elif kind == 'MISSING':
         _require_reportable_missing(stay, values['fecha_efectiva'])
+    elif kind in ('ISOLATION', 'REINTEGRATION'):
+        require_event_before_death(stay.animal, values['fecha_efectiva'], event_time)
     row = AnimalFact.objects.create(**metadata(actor), animal_id=animal_id, stay=stay, kind=kind,
         effective_date=values['fecha_efectiva'], responsible=resolve_responsible(ranch.pk, values['responsable_id']),
-        effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
+        effective_time=event_time,
         # La causa de una muerte solo sale de `causa`; vacía significa Pendiente, nunca el motivo de captura.
         reason=(values.get('causa') or '') if kind == 'DEATH' else (values.get('motivo') or values.get('causa') or ''))
     if kind == 'DEATH':
@@ -204,8 +285,13 @@ def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolv
         from .deaths import death_data
         on_animal_unavailable(stay, 'DEATH', actor)
         return row, {**death_data(row), 'motivo': row.reason}
-    return row, {'id': str(row.pk), 'version': row.version, 'animal_id': str(animal_id), 'tipo': kind,
-                 'fecha_efectiva': row.effective_date, 'motivo': row.reason}
+    result = {'id': str(row.pk), 'version': row.version, 'animal_id': str(animal_id), 'tipo': kind,
+              'fecha_efectiva': row.effective_date, 'motivo': row.reason}
+    if kind in ('ISOLATION', 'REINTEGRATION'):
+        result.update(created_at=row.created_at, updated_at=row.updated_at,
+                      hora_efectiva=values.get('hora_efectiva'),
+                      actor_id=actor.public_id, responsable_id=row.responsible.public_id)
+    return row, result
 
 
 DESTINATION_REQUIRED = {

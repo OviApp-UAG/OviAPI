@@ -1,0 +1,185 @@
+# Cobertura de DOC-002 en la demostración
+
+DOC-002 conserva 175 pares ruta/método. Los 168 del alcance del demo resuelven a un manejador en Django. Las siete operaciones avanzadas de cuenta se posponen y siguen sin implementación.
+
+Los 168 manejadores también se invocaron sin sesión en el ambiente de prueba. Los 166 que requieren credenciales respondieron 401. Registro e inicio de sesión respondieron 400 al recibir un cuerpo vacío. Ninguna operación montada devolvió 405 ni 5xx en esta comprobación. Los recorridos autenticados, permisos, entradas válidas y diferencias de contrato se detallan en el informe de consolidación y sus pruebas.
+
+[Informe de consolidación](CONSOLIDACION_TESTING.md) · [Contrato original](../../OviDocs/arquitectura/CONTRATOS_API.md)
+
+| Sección | Línea DOC-002 | Operación | Estado | Manejador de OviAPI | HTTP sin sesión |
+|---|---:|---|---|---|---:|
+| 1.6.3 | 723 | `POST auth/register/` | Disponible | apps.accounts.views.RegisterView | 400 |
+| 1.6.3 | 724 | `POST auth/login/` | Disponible | apps.accounts.views.LoginView | 400 |
+| 1.6.3 | 725 | `POST auth/refresh/` | Disponible | apps.accounts.views.RefreshView | 401 |
+| 1.6.3 | 726 | `POST auth/logout/` | Disponible | apps.accounts.views.LogoutView | 401 |
+| 1.6.3 | 727 | `POST auth/logout-all/` | Disponible | apps.accounts.views.LogoutAllView | 401 |
+| 1.6.3 | 728 | `GET auth/me/` | Disponible | apps.accounts.views.MeView | 401 |
+| 1.6.3 | 729 | `PATCH auth/me/` | Disponible | apps.accounts.views.MeView | 401 |
+| 1.6.3 | 730 | `POST auth/reauthenticate/` | Disponible | apps.accounts.views.ReauthenticateView | 401 |
+| 1.6.3 | 731 | `POST auth/phone-verifications/` | Disponible | apps.accounts.views.PhoneVerificationView | 401 |
+| 1.6.3 | 732 | `POST auth/email-verifications/` | Disponible | apps.accounts.views.EmailVerificationView | 401 |
+| 1.6.3 | 733 | `POST auth/verifications/{challenge_id}/confirm/` | Disponible | apps.accounts.views.ConfirmVerificationView | 401 |
+| 1.6.3 | 734 | `POST auth/mfa/enrollments/` | Pospuesta · sin implementación | — | — |
+| 1.6.3 | 735 | `POST auth/mfa/enrollments/{id}/confirm/` | Pospuesta · sin implementación | — | — |
+| 1.6.3 | 736 | `POST auth/mfa/verify/` | Pospuesta · sin implementación | — | — |
+| 1.6.3 | 737 | `POST auth/recovery-requests/` | Pospuesta · sin implementación | — | — |
+| 1.6.3 | 738 | `POST auth/recovery-requests/{id}/complete/` | Pospuesta · sin implementación | — | — |
+| 1.6.3 | 739 | `POST auth/contact-changes/` | Pospuesta · sin implementación | — | — |
+| 1.6.3 | 740 | `POST auth/password-changes/` | Pospuesta · sin implementación | — | — |
+| 1.6.3 | 741 | `GET catalogs/` | Disponible | apps.animals.views.AnimalCatalogView | 401 |
+| 1.6.3 | 742 | `GET permission-profiles/` | Disponible | apps.ranches.views.PermissionProfilesView | 401 |
+| 1.6.4 | 750 | `GET ranches/` | Disponible | apps.ranches.views.RanchCollectionView | 401 |
+| 1.6.4 | 751 | `POST ranches/` | Disponible | apps.ranches.views.RanchCollectionView | 401 |
+| 1.6.4 | 752 | `GET R/` | Disponible | apps.ranches.views.RanchDetailView | 401 |
+| 1.6.4 | 753 | `PATCH R/` | Disponible | apps.ranches.views.RanchDetailView | 401 |
+| 1.6.4 | 754 | `GET R/members/` | Disponible | apps.ranches.views.RanchMembersView | 401 |
+| 1.6.4 | 755 | `PATCH R/members/{id}/permissions/` | Disponible | apps.ranches.views.MemberPermissionsView | 401 |
+| 1.6.4 | 756 | `POST R/members/{id}/revoke/` | Disponible | apps.ranches.views.CoOwnerRevokeView | 401 |
+| 1.6.4 | 757 | `GET R/invitations/` | Disponible | apps.ranches.views.RanchInvitationsView | 401 |
+| 1.6.4 | 758 | `POST R/invitations/` | Disponible | apps.ranches.views.RanchInvitationsView | 401 |
+| 1.6.4 | 759 | `POST R/invitations/{id}/cancel/` | Disponible | apps.ranches.views.InvitationActionView | 401 |
+| 1.6.4 | 760 | `POST R/invitations/{id}/resend/` | Disponible | apps.ranches.views.InvitationActionView | 401 |
+| 1.6.4 | 761 | `GET invitations/` | Disponible | apps.ranches.views.OwnInvitationsView | 401 |
+| 1.6.4 | 762 | `POST invitations/{id}/accept/` | Disponible | apps.ranches.views.InvitationActionView | 401 |
+| 1.6.4 | 763 | `POST invitations/{id}/reject/` | Disponible | apps.ranches.views.InvitationActionView | 401 |
+| 1.6.4 | 764 | `GET associations/` | Disponible | apps.associations.views.DirectorioAsociacionesView | 401 |
+| 1.6.4 | 765 | `GET S/ranches/` | Disponible | apps.associations.views.RanchosAsociacionView | 401 |
+| 1.6.4 | 766 | `GET S/members/` | Disponible | apps.associations.views.AssociationMembersView | 401 |
+| 1.6.4 | 767 | `POST S/member-invitations/` | Disponible | apps.associations.member_views.InstitutionalInvitationsView | 401 |
+| 1.6.4 | 768 | `PATCH S/members/{id}/assignments/` | Disponible | apps.associations.member_views.InstitutionalAssignmentsView | 401 |
+| 1.6.4 | 769 | `POST S/members/{id}/revoke/` | Disponible | apps.associations.member_views.InstitutionalRevokeView | 401 |
+| 1.6.4 | 770 | `POST R/affiliations/` | Disponible | apps.associations.views.AfiliacionesRanchoView | 401 |
+| 1.6.4 | 771 | `GET R/affiliations/` | Disponible | apps.associations.views.AfiliacionesRanchoView | 401 |
+| 1.6.4 | 772 | `GET S/affiliation-requests/` | Disponible | apps.associations.views.SolicitudesAsociacionView | 401 |
+| 1.6.4 | 773 | `POST S/affiliation-requests/{id}/resolve/` | Disponible | apps.associations.views.ResolverSolicitudView | 401 |
+| 1.6.4 | 774 | `POST R/affiliations/{id}/withdraw/` | Disponible | apps.associations.views.BajaAfiliacionView | 401 |
+| 1.6.4 | 775 | `POST S/affiliation-requests/{id}/confirm-withdrawal/` | Disponible | apps.associations.views.ConfirmarBajaView | 401 |
+| 1.6.4 | 776 | `GET S/archives/{affiliation_id}/` | Disponible | apps.associations.views.ArchivoAfiliacionView | 401 |
+| 1.6.5 | 784 | `GET R/animals/` | Disponible | apps.animals.views.AnimalCollectionView | 401 |
+| 1.6.5 | 785 | `POST R/animals/` | Disponible | apps.animals.views.AnimalCollectionView | 401 |
+| 1.6.5 | 786 | `GET A/` | Disponible | apps.animals.views.AnimalDetailView | 401 |
+| 1.6.5 | 787 | `PATCH A/` | Disponible | apps.animals.views.AnimalDetailView | 401 |
+| 1.6.5 | 788 | `POST A/folio-corrections/` | Disponible | apps.animals.identification_views.FolioCorrectionView | 401 |
+| 1.6.5 | 789 | `POST A/completions/` | Disponible | apps.animals.views.CompletionView | 401 |
+| 1.6.5 | 790 | `GET A/identifiers/` | Disponible | apps.animals.identification_views.AnimalIdentifiersView | 401 |
+| 1.6.5 | 791 | `POST A/identifier-requests/` | Disponible | apps.animals.identifier_requests.IdentifierRequestsView | 401 |
+| 1.6.5 | 792 | `POST R/identifier-requests/{id}/resolve/` | Disponible | apps.animals.identifier_requests.IdentifierResolveView | 401 |
+| 1.6.5 | 793 | `GET A/genealogy/` | Disponible | apps.animals.views.GenealogyView | 401 |
+| 1.6.5 | 794 | `POST R/external-ancestors/` | Disponible | apps.animals.views.ExternalAncestorView | 401 |
+| 1.6.5 | 795 | `GET A/history/` | Disponible | apps.auditing.views.AnimalHistoryView | 401 |
+| 1.6.5 | 796 | `GET R/inventory/` | Disponible | apps.animals.views.InventoryView | 401 |
+| 1.6.5 | 797 | `GET R/corrals/` | Disponible | apps.animals.corrals.CorralsView | 401 |
+| 1.6.5 | 798 | `POST R/corrals/` | Disponible | apps.animals.corrals.CorralsView | 401 |
+| 1.6.5 | 799 | `PATCH R/corrals/{id}/` | Disponible | apps.animals.corrals.CorralDetailsView | 401 |
+| 1.6.5 | 800 | `POST A/corral-assignments/` | Disponible | apps.animals.captures.CorralAssignmentView | 401 |
+| 1.6.5 | 801 | `GET R/alerts/` | Disponible | apps.health.views.AlertsView | 401 |
+| 1.6.5 | 802 | `POST R/alerts/{id}/acknowledge/` | Disponible | apps.animals.weaning_alert_views.WeaningAlertAcknowledgementView | 401 |
+| 1.6.6 | 810 | `GET R/breeding-events/` | Disponible | apps.reproduction.reproductive_events.BreedingEventsView | 401 |
+| 1.6.6 | 811 | `POST R/breeding-events/` | Disponible | apps.reproduction.reproductive_events.BreedingEventsView | 401 |
+| 1.6.6 | 812 | `GET A/pregnancies/` | Disponible | apps.reproduction.views.PregnanciesView | 401 |
+| 1.6.6 | 813 | `POST A/pregnancies/` | Disponible | apps.reproduction.views.PregnanciesView | 401 |
+| 1.6.6 | 814 | `POST A/pregnancy-losses/` | Disponible | apps.reproduction.reproductive_events.PregnancyLossView | 401 |
+| 1.6.6 | 815 | `POST A/birth-reservations/` | Disponible | apps.reproduction.views.ReservationView | 401 |
+| 1.6.6 | 816 | `POST A/birth-reservations/{id}/heartbeat/` | Disponible | apps.reproduction.views.ReservationHeartbeatView | 401 |
+| 1.6.6 | 817 | `DELETE A/birth-reservations/{id}/` | Disponible | apps.reproduction.views.ReservationReleaseView | 401 |
+| 1.6.6 | 818 | `GET R/births/` | Disponible | apps.reproduction.views.BirthsView | 401 |
+| 1.6.6 | 819 | `POST R/births/` | Disponible | apps.reproduction.views.BirthsView | 401 |
+| 1.6.6 | 820 | `GET R/births/{id}/` | Disponible | apps.reproduction.birth_reads.BirthDetailView | 401 |
+| 1.6.6 | 821 | `POST R/births/{id}/corrections/` | Disponible | apps.reproduction.birth_corrections.BirthCorrectionView | 401 |
+| 1.6.6 | 822 | `GET R/correction-requests/` | Disponible | apps.reproduction.correction_views.ConsolidationCollectionView | 401 |
+| 1.6.6 | 823 | `POST R/correction-requests/` | Disponible | apps.reproduction.correction_views.ConsolidationCollectionView | 401 |
+| 1.6.6 | 824 | `GET R/correction-requests/{id}/` | Disponible | apps.reproduction.correction_views.ConsolidationDetailView | 401 |
+| 1.6.6 | 825 | `POST R/correction-requests/{id}/cancel/` | Disponible | apps.reproduction.correction_views.ConsolidationCancelView | 401 |
+| 1.6.6 | 826 | `GET S/correction-requests/` | Disponible | apps.reproduction.correction_views.AssociationCorrectionsView | 401 |
+| 1.6.6 | 827 | `POST R/correction-requests/{id}/resolve/` | Disponible | apps.reproduction.correction_views.ConsolidationResolveView | 401 |
+| 1.6.6 | 828 | `GET R/duplicate-reviews/` | Disponible | apps.reproduction.views.DuplicateReviewsView | 401 |
+| 1.6.6 | 829 | `POST R/duplicate-reviews/{id}/resolve/` | Disponible | apps.reproduction.views.DuplicateReviewResolveView | 401 |
+| 1.6.7 | 839 | `GET A/weights/` | Disponible | apps.animals.weight_milestones.WeightRecordsView | 401 |
+| 1.6.7 | 840 | `POST A/weights/` | Disponible | apps.animals.weight_milestones.WeightRecordsView | 401 |
+| 1.6.7 | 841 | `POST A/weights/{id}/corrections/` | Disponible | apps.animals.weight_milestones.WeightCorrectionView | 401 |
+| 1.6.7 | 842 | `GET health-products/` | Disponible | apps.health.views.HealthProductsView | 401 |
+| 1.6.7 | 843 | `POST health-products/` | Disponible | apps.health.views.HealthProductsView | 401 |
+| 1.6.7 | 844 | `PATCH health-products/{id}/` | Disponible | apps.health.views.HealthProductDetailView | 401 |
+| 1.6.7 | 845 | `GET A/treatments/` | Disponible | apps.health.views.TreatmentsView | 401 |
+| 1.6.7 | 846 | `POST A/treatments/` | Disponible | apps.health.views.TreatmentsView | 401 |
+| 1.6.7 | 847 | `POST R/treatment-batches/` | Disponible | apps.health.batches.TreatmentBatchesView | 401 |
+| 1.6.7 | 848 | `GET R/treatment-batches/{id}/` | Disponible | apps.health.batches.TreatmentBatchDetailView | 401 |
+| 1.6.7 | 849 | `POST A/treatments/{id}/corrections/` | Disponible | apps.health.views.TreatmentCorrectionView | 401 |
+| 1.6.7 | 850 | `POST A/isolations/` | Disponible | apps.health.views.FactView | 401 |
+| 1.6.7 | 851 | `POST A/reintegrations/` | Disponible | apps.health.views.FactView | 401 |
+| 1.6.7 | 852 | `GET A/reproductive-evaluations/` | Disponible | apps.health.views.AssessmentsView | 401 |
+| 1.6.7 | 853 | `POST A/reproductive-evaluations/` | Disponible | apps.health.views.AssessmentsView | 401 |
+| 1.6.7 | 854 | `GET R/weaning-settings/` | Disponible | apps.animals.weaning_config.WeaningSettingsView | 401 |
+| 1.6.7 | 855 | `POST R/weaning-settings/previews/` | Disponible | apps.animals.weaning_config.WeaningPreviewsView | 401 |
+| 1.6.7 | 856 | `POST R/weaning-settings/apply/` | Disponible | apps.animals.weaning_config.WeaningApplyView | 401 |
+| 1.6.7 | 857 | `GET R/weanings/` | Disponible | apps.animals.weaning_config.WeaningRecordsView | 401 |
+| 1.6.7 | 858 | `POST R/weanings/` | Disponible | apps.animals.weaning_config.WeaningRecordsView | 401 |
+| 1.6.8 | 866 | `GET R/ingredients/` | Disponible | apps.nutrition.views.IngredientsView | 401 |
+| 1.6.8 | 867 | `POST R/ingredients/` | Disponible | apps.nutrition.views.IngredientsView | 401 |
+| 1.6.8 | 868 | `POST R/ingredients/{id}/versions/` | Disponible | apps.nutrition.views.IngredientVersionsView | 401 |
+| 1.6.8 | 869 | `GET R/nutrition-profiles/` | Disponible | apps.nutrition.views.NutritionProfilesView | 401 |
+| 1.6.8 | 870 | `POST R/nutrition-profiles/` | Disponible | apps.nutrition.views.NutritionProfilesView | 401 |
+| 1.6.8 | 871 | `POST R/nutrition-profiles/{id}/validate/` | Disponible | apps.nutrition.views.NutritionProfileValidationView | 401 |
+| 1.6.8 | 872 | `GET R/formulas/` | Disponible | apps.nutrition.views.FormulasView | 401 |
+| 1.6.8 | 873 | `POST R/formulas/` | Disponible | apps.nutrition.views.FormulasView | 401 |
+| 1.6.8 | 874 | `GET R/formulas/{id}/` | Disponible | apps.nutrition.views.FormulaDetailView | 401 |
+| 1.6.8 | 875 | `POST R/formulas/{id}/versions/` | Disponible | apps.nutrition.views.FormulaVersionsView | 401 |
+| 1.6.8 | 876 | `POST R/formula-evaluations/` | Disponible | apps.nutrition.views.FormulaEvaluationsView | 401 |
+| 1.6.8 | 877 | `POST R/formulas/{id}/validate/` | Disponible | apps.nutrition.views.FormulaValidationView | 401 |
+| 1.6.8 | 878 | `GET A/diet-assignments/` | Disponible | apps.nutrition.views.DietAssignmentsView | 401 |
+| 1.6.8 | 879 | `POST A/diet-assignments/` | Disponible | apps.nutrition.views.DietAssignmentsView | 401 |
+| 1.6.9 | 887 | `GET A/deaths/` | Disponible | apps.health.death_views.DeathsView | 401 |
+| 1.6.9 | 888 | `POST A/deaths/` | Disponible | apps.health.death_views.DeathsView | 401 |
+| 1.6.9 | 889 | `POST A/deaths/{id}/corrections/` | Disponible | apps.health.death_views.DeathCorrectionView | 401 |
+| 1.6.9 | 890 | `POST A/deaths/{id}/annul/` | Disponible | apps.health.death_views.DeathAnnulView | 401 |
+| 1.6.9 | 891 | `POST R/external-exits/` | Disponible | apps.health.views.ExternalExitView | 401 |
+| 1.6.9 | 892 | `POST A/missing-reports/` | Disponible | apps.health.views.FactView | 401 |
+| 1.6.9 | 893 | `POST A/missing-reports/{id}/resolve/` | Disponible | apps.health.views.MissingResolutionView | 401 |
+| 1.6.9 | 894 | `GET R/transfers/` | Disponible | apps.animals.transfer_views.TransferCollectionView | 401 |
+| 1.6.9 | 895 | `POST R/transfers/` | Disponible | apps.animals.transfer_views.TransferCollectionView | 401 |
+| 1.6.9 | 896 | `GET R/transfers/{id}/` | Disponible | apps.animals.transfer_views.TransferDetailView | 401 |
+| 1.6.9 | 897 | `POST R/transfers/{id}/confirm/` | Disponible | apps.animals.transfer_views.TransferActionView | 401 |
+| 1.6.9 | 898 | `POST R/transfers/{id}/cancel/` | Disponible | apps.animals.transfer_views.TransferActionView | 401 |
+| 1.6.9 | 899 | `POST R/transfers/{id}/accept/` | Disponible | apps.animals.transfer_views.TransferActionView | 401 |
+| 1.6.9 | 900 | `POST R/transfers/{id}/reject/` | Disponible | apps.animals.transfer_views.TransferActionView | 401 |
+| 1.6.9 | 901 | `POST R/movement-corrections/` | Disponible | apps.animals.transfer_views.MovementCorrectionsView | 401 |
+| 1.6.9 | 902 | `POST R/movement-corrections/{id}/resolve/` | Disponible | apps.animals.transfer_views.MovementResolutionView | 401 |
+| 1.6.10 | 910 | `GET R/financial-entries/` | Disponible | apps.finances.views.FinancialEntryListView | 401 |
+| 1.6.10 | 911 | `POST R/financial-entries/` | Disponible | apps.finances.views.FinancialEntryListView | 401 |
+| 1.6.10 | 912 | `POST R/financial-entries/{id}/payments/` | Disponible | apps.finances.views.FinancialPaymentView | 401 |
+| 1.6.10 | 913 | `POST R/financial-entries/{id}/adjustments/` | Disponible | apps.finances.views.FinancialAdjustmentView | 401 |
+| 1.6.10 | 914 | `GET R/financial-periods/` | Disponible | apps.finances.views.FinancialPeriodListView | 401 |
+| 1.6.10 | 915 | `POST R/financial-periods/` | Disponible | apps.finances.views.FinancialPeriodListView | 401 |
+| 1.6.10 | 916 | `POST R/financial-periods/{id}/prepare/` | Disponible | apps.finances.views.FinancialPeriodPrepareView | 401 |
+| 1.6.10 | 917 | `POST R/financial-periods/{id}/close/` | Disponible | apps.finances.views.FinancialPeriodCloseView | 401 |
+| 1.6.10 | 918 | `POST R/financial-periods/{id}/reopen/` | Disponible | apps.finances.views.FinancialPeriodReopenView | 401 |
+| 1.6.10 | 919 | `GET R/indicators/` | Disponible | apps.reports.views.IndicatorsView | 401 |
+| 1.6.10 | 920 | `GET R/reports/inventory/` | Disponible | apps.animals.views.InventoryView | 401 |
+| 1.6.10 | 921 | `GET R/reports/cash/` | Disponible | apps.finances.views.CashReportView | 401 |
+| 1.6.10 | 922 | `GET R/reports/feed-budget/` | Disponible | apps.finances.views.FeedBudgetReportView | 401 |
+| 1.6.11 | 930 | `GET offers/` | Disponible | apps.commercial.views.OffersView | 401 |
+| 1.6.11 | 931 | `GET offers/{id}/` | Disponible | apps.commercial.views.OfferDetailView | 401 |
+| 1.6.11 | 932 | `POST R/offers/` | Disponible | apps.commercial.views.RanchOffersView | 401 |
+| 1.6.11 | 933 | `PATCH R/offers/{id}/` | Disponible | apps.commercial.views.RanchOfferView | 401 |
+| 1.6.11 | 934 | `POST R/offers/{id}/publish/` | Disponible | apps.commercial.views.OfferTransitionView | 401 |
+| 1.6.11 | 935 | `POST R/offers/{id}/pause/` | Disponible | apps.commercial.views.OfferTransitionView | 401 |
+| 1.6.11 | 936 | `POST R/offers/{id}/reserve/` | Disponible | apps.commercial.views.OfferTransitionView | 401 |
+| 1.6.11 | 937 | `POST R/offers/{id}/close/` | Disponible | apps.commercial.views.OfferTransitionView | 401 |
+| 1.6.12 | 945 | `POST R/imports/` | Disponible | apps.imports.views.RanchImportsView | 401 |
+| 1.6.12 | 946 | `GET R/imports/{id}/` | Disponible | apps.imports.views.ImportDetailView | 401 |
+| 1.6.12 | 947 | `GET R/imports/{id}/units/` | Disponible | apps.imports.views.ImportUnitsView | 401 |
+| 1.6.12 | 948 | `POST R/imports/{id}/confirm/` | Disponible | apps.imports.views.ImportConfirmView | 401 |
+| 1.6.12 | 949 | `POST R/exports/` | Disponible | apps.reports.views.ExportCollectionView | 401 |
+| 1.6.12 | 950 | `GET R/exports/{id}/` | Disponible | apps.reports.views.ExportDetailView | 401 |
+| 1.6.12 | 951 | `POST R/exports/{id}/download/` | Disponible | apps.reports.views.ExportDownloadView | 401 |
+| 1.6.12 | 952 | `POST files/` | Disponible | apps.storage.views.FileCollectionView | 401 |
+| 1.6.12 | 953 | `GET files/{file_id}/` | Disponible | apps.storage.views.FileDetailView | 401 |
+| 1.6.12 | 954 | `POST files/{file_id}/download/` | Disponible | apps.storage.views.FileDownloadView | 401 |
+| 1.6.12 | 955 | `GET R/audit-events/` | Disponible | apps.auditing.views.RanchAuditEventsView | 401 |
+| 1.6.13 | 967 | `POST sync/authorization/` | Disponible | apps.synchronization.views.AuthorizationView | 401 |
+| 1.6.13 | 968 | `POST sync/operations/` | Disponible | apps.synchronization.views.OperationsView | 401 |
+| 1.6.13 | 969 | `GET sync/operations/{operation_id}/` | Disponible | apps.synchronization.views.OperationReceiptView | 401 |
+| 1.6.13 | 970 | `POST offline/downloads/` | Disponible | apps.synchronization.download_views.DownloadCollectionView | 401 |
+| 1.6.13 | 971 | `GET offline/downloads/{download_id}/` | Disponible | apps.synchronization.download_views.DownloadDetailView | 401 |
+| 1.6.13 | 972 | `GET offline/downloads/{download_id}/parts/{part_number}/` | Disponible | apps.synchronization.download_views.DownloadPartView | 401 |
+| 1.6.13 | 973 | `POST offline/downloads/{download_id}/confirm/` | Disponible | apps.synchronization.download_views.DownloadConfirmView | 401 |

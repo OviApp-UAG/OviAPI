@@ -7,6 +7,7 @@ from rest_framework.exceptions import APIException, ValidationError
 from apps.accounts.access_policy import PermissionCode
 from apps.accounts.serializers import instant
 from apps.accounts.services import _advisory_lock
+from apps.animals.completion import UNKNOWN_CATALOG_CODES
 from apps.animals.models import EstanciaAnimal, Faltante
 from apps.core.domain import (
     actor_stay, metadata, json_data, ranch_today, require_access, require_responsible, evidence_for,
@@ -15,10 +16,12 @@ from apps.core.exceptions import IdempotencyConflict, StateConflict
 from apps.ranches.services import lock_ranch, confirm_operation, audit_snapshot, base_data
 from apps.synchronization.models import Operacion
 from apps.synchronization.services import fingerprint_payload
+from apps.synchronization.validation import monthly_cutoff_for
 from apps.associations.models import Afiliacion
-from apps.reproduction.models import CriaParto, Parto
+from apps.reproduction.models import CriaParto, Gestacion, Parto
 from .services import create_birth_atomic, BirthDomainError
 from .reservation_models import BirthReview
+from .pregnancies import events_match
 
 # Tipos de operación que produce esta ruta. Una identidad ya usada por otro tipo de operación
 # no se puede reutilizar para un parto.
@@ -35,6 +38,8 @@ DECLARABLE_MISSING = {
     'evidence_ids': lambda child, files: not files,
     'sexo': lambda child, files: child['sexo'] == 'UNDETERMINED',
     'padre': lambda child, files: child['padre']['tipo'] in ('UNKNOWN', 'PRESUMED'),
+    'raza_codigo': lambda child, files: child['raza_codigo'] in UNKNOWN_CATALOG_CODES['raza_codigo'],
+    'color_codigo': lambda child, files: child['color_codigo'] in UNKNOWN_CATALOG_CODES['color_codigo'],
 }
 
 
@@ -181,6 +186,8 @@ def birth_data(actor, ranch, birth, values):
         'fecha_efectiva': birth.effective_date, 'hora_efectiva': values.get('hora_efectiva'),
         'responsable_id': birth.responsible.public_id, 'actor_id': actor.public_id,
         'madre_id': birth.mother_id, 'gestacion_id': birth.pregnancy_id,
+        'registration_kind': birth.registration_kind, 'captured_at': instant(birth.captured_at),
+        'motivo_historico': birth.historical_reason or None, 'motivo_sin_gestacion': birth.no_pregnancy_reason or None,
         'nacidos_vivos': sum(child.birth_condition == 'LIVE' for child in children),
         'mortinatos': sum(child.birth_condition == 'STILLBORN' for child in children),
         'crias': offspring,
@@ -196,6 +203,11 @@ def validate_mother(ranch, mother, day):
             or CriaParto.objects.filter(animal=mother, birth_condition='STILLBORN').exists()
             or mother.facts.filter(kind='DEATH', annulled=False, effective_date__lte=day).exists()):
         raise StateConflict()
+
+
+def is_historical(values, captured_at):
+    return (not values.get('gestacion_id') or bool(values.get('motivo_historico'))
+            or (captured_at is not None and captured_at >= monthly_cutoff_for(values['fecha_efectiva'])))
 
 
 @transaction.atomic
@@ -236,20 +248,29 @@ def process_birth(actor, ranch, values, device_id, request_id, *, authority=None
     validate_mother(ranch, stay.animal, values['fecha_efectiva'])
     responsible = resolve_responsible(ranch_id, values['responsable_id'])
     files = capture_evidence(actor, ranch_id, values.get('evidence_ids', []), import_unit_id=import_unit_id)
-    capture_day = captured_at.astimezone(ZoneInfo(ranch.timezone)).date() if captured_at else ranch_today(ranch)
+    captured_at = captured_at or timezone.now()
+    capture_day = captured_at.astimezone(ZoneInfo(ranch.timezone)).date()
     if values['fecha_efectiva'] > capture_day:
         raise ValidationError({'fecha_efectiva': 'El parto no podía haber ocurrido al capturar.'})
     from apps.associations.services import q_viva
     affiliated = Afiliacion.objects.filter(ranch=ranch).filter(q_viva(timezone.now())).exists()
     from .duplicates import find_first
     first_birth, first_review, basis = find_first(ranch, stay.animal, values['fecha_efectiva'], values.get('gestacion_id'))
-    institutional = affiliated and (values['fecha_efectiva'].replace(day=1) != capture_day.replace(day=1) or not values.get('gestacion_id'))
+    institutional = affiliated and is_historical(values, captured_at)
     reason = 'POSSIBLE_DUPLICATE' if basis else ('INSTITUTIONAL_REVIEW' if institutional else None)
     if reason:
+        if values.get('gestacion_id'):
+            episode = Gestacion.objects.select_for_update(of=('self',)).select_related('breeding_event', 'diagnosis_event').filter(
+                pk=values['gestacion_id'], mother=stay.animal, ranch=ranch).first()
+            if not events_match(episode, values['fecha_efectiva']):
+                raise ValidationError({'gestacion_id': 'La gestación no corresponde a la madre, el rancho o la fecha.'})
+            matching_birth = basis == 'PREGNANCY' and first_birth is not None and episode.status == 'ENDED_BY_BIRTH'
+            if episode.status != 'CONFIRMED' and not matching_birth:
+                raise StateConflict()
         if values.get('reservation_id'):
             from .reservations import consume_for_birth
             consume_for_birth(actor, ranch_id, stay.animal_id, values['reservation_id'], device_id)
-        review = BirthReview.objects.create(**metadata(actor), ranch=ranch, mother=stay.animal, reason=reason, payload=normalized,
+        review = BirthReview.objects.create(**metadata(actor), ranch=ranch, mother=stay.animal, reason=reason, payload=normalized, captured_at=captured_at,
             first_birth=first_birth, first_review=first_review, match_basis=basis, institutional_review=institutional)
         body = {'id': str(review.pk), 'version': review.version, 'status': 'UNDER_REVIEW', 'motivo_revision': reason}
         if pending_operation is None:
@@ -262,12 +283,13 @@ def process_birth(actor, ranch, values, device_id, request_id, *, authority=None
         return body, 202, receipt_for(op)
     body, birth, op = register_birth(actor, ranch, stay.animal, values, device_id, responsible, files,
         operation_id=values['operation_id'], reservation_id=values.get('reservation_id'),
-        resolve_responsible=resolve_responsible, pending_operation=pending_operation, authority=authority)
+        resolve_responsible=resolve_responsible, pending_operation=pending_operation, authority=authority, captured_at=captured_at)
     return _visible(authority or actor, ranch.pk, body), 201, receipt_for(op)
 
 
 def register_birth(actor, ranch, mother, values, device_id, responsible, files, *, operation_id, reservation_id=None,
-                   resolve_responsible=require_responsible, pending_operation=None, authority=None):
+                   resolve_responsible=require_responsible, pending_operation=None, authority=None, captured_at=None,
+                   historical_review=False):
     """Single atomic admission path for initial capture and authorized review resolution."""
     ranch_id = ranch.pk
     fingerprint = fingerprint_payload(json_data({k: v for k, v in values.items() if k != 'operation_id'}))
@@ -293,6 +315,8 @@ def register_birth(actor, ranch, mother, values, device_id, responsible, files, 
             'birth_condition': child['condicion_nacimiento'], 'birth_weight': child.get('peso_nacimiento_kg'),
             'father': child['padre'], 'faltantes': missing})
     payload = {'effective_date': values['fecha_efectiva'], 'effective_time': values.get('hora_efectiva'),
+        'captured_at': captured_at, 'registration_kind': 'HISTORICAL' if historical_review or is_historical(values, captured_at) else 'CURRENT',
+        'historical_reason': values.get('motivo_historico', ''), 'no_pregnancy_reason': values.get('motivo_sin_gestacion', ''),
         'pregnancy_id': values.get('gestacion_id'), 'responsible': responsible, 'custodian': ranch.official_owner,
         'offspring': offspring, 'evidence_pending': not bool(files),
         'extra_count_confirmed': values.get('cantidad_extra_confirmada', False),

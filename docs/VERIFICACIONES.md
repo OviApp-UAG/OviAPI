@@ -603,13 +603,13 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Limpieza de objetos huérfanos tras 24 horas (ADR-006) | No se implementó el proceso de mantenimiento |
 | Foto pendiente por `sync/operations/` y canal restringido (A-12 sin conexión) | No existe esa ruta ni el «acuse propio» de `POST files/` |
 | Lista de pendientes, recordatorio y escalación de la evidencia faltante (REGLAS 3.5) | No existen esas rutas ni las notificaciones |
-| Completar `raza_codigo`, `color_codigo` o el peso de nacimiento por `completions/` (API-016) | DOC-002 los menciona. Raza y color siempre se capturan al alta. El peso de nacimiento pertenece a la corrección del parto (`R/births/{id}/corrections/`), que no existe |
+| Completar la ficha de nacimiento protegida (API-016) | El peso de nacimiento se conserva en el flujo de corrección de parto. Una afiliación puede exigir la solicitud institucional con evidencia o justificación de ausencia, campos que `completions/` carece de contrato para recibir |
 | `destinatario_externo` obligatorio en venta y sacrificio (API-046) | DOC-002 §1.6.9 lo marca opcional (`destinatario_externo?`); REGLAS 7.3 exige el destinatario mínimo de la venta y el destino del sacrificio. Falta actualizar el contrato en OviDocs |
 | Consulta propia de salidas externas y extravíos (API-046) | DOC-002 no define `GET` para `external-exits/` ni `missing-reports/`; se leen en `A/history/` y en el corte del inventario |
-| Rectificación y anulación de salidas externas (REGLAS 7.3) | API-045 cubre la muerte; la rectificación de salidas corresponde a `movement-corrections/`, que no existe |
+| Rectificación y anulación de salidas externas (REGLAS 7.3) | API-045 cubre la muerte. Revisar cobertura de salidas externas en `movement-corrections/`, que comparte el dominio de transferencias |
 | Aviso a responsables de cierres tras una corrección retroactiva de muerte (REGLAS 7.2) | El inventario y la conciliación se recalculan al consultar; no existe el aviso ni la versión de rectificación de informes emitidos |
 | Oferta comercial retirada por la muerte (API-045) | Al anular la muerte, la oferta cerrada no se reabre sola; el dueño la publica de nuevo |
-| Eventos no inventariales al adelantar una muerte (API-045) | La corrección de fecha comprueba salidas, extravíos, muertes y partos posteriores; no tratamientos, pesos ni evaluaciones entre la nueva fecha y la anterior |
+| Orden de eventos simultáneos sin hora conocida (API-045) | La creación y la corrección temporal de muerte comprueban partos, tratamientos, pesos y evaluaciones posteriores. La hora solo determina orden si consta en ambos eventos |
 | `mortality.annul_direct` (API-045) | El perfil Trabajador no puede tenerlo, pero REGLAS 7.2 deja anular al trabajador corrector. La anulación directa exige `animal.edit_direct`, que el dueño también tiene |
 | A-20 con el conjunto D4 de 8.1 (API-046) | Las pruebas de API-046 comprueban que salidas, extravíos y muertes se separan en el corte; no recargan el conjunto numérico completo de 8.1 |
 | Extravío cerrado y hallado después (API-046) | REGLAS 7.3 solo define Reportado, Recuperado y Cierre; un cierre no se reabre |

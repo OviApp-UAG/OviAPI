@@ -44,7 +44,7 @@ from .images import (
     EXCESSIVE_DIMENSIONS, HASH_MISMATCH, UNREADABLE_CONTENT, UNSUPPORTED_TYPE, ImagenRechazada,
     procesar_imagen, sha256_hex,
 )
-from .models import EvidenceFile, EvidenceLink
+from .models import EvidenceFile, EvidenceLink, NUTRITION_FORMULA_REVIEW, NUTRITION_PROFILE_REVIEW, SHA256_REGEX
 from .documents import procesar_documento
 
 logger = logging.getLogger(__name__)
@@ -85,10 +85,15 @@ PROPOSITOS = {
         Proposito('MOVEMENT', 'ANIMAL', PermissionCode.MOVEMENT_CONFIRM, PermissionCode.MOVEMENT_READ, 'INVENTORY'),
         Proposito('SALE', 'ANIMAL', PermissionCode.MOVEMENT_CONFIRM, PermissionCode.MOVEMENT_READ, 'INVENTORY'),
         Proposito('COMMERCIAL', 'ANIMAL', PermissionCode.MOVEMENT_DRAFT, PermissionCode.MOVEMENT_READ, 'INVENTORY'),
+        Proposito(NUTRITION_PROFILE_REVIEW, 'profile_version', PermissionCode.NUTRITION_VALIDATE,
+                  PermissionCode.NUTRITION_VALIDATE, 'NUTRITION', profesional=True),
+        Proposito(NUTRITION_FORMULA_REVIEW, 'formula_version', PermissionCode.NUTRITION_VALIDATE,
+                  PermissionCode.NUTRITION_VALIDATE, 'NUTRITION', profesional=True),
     )
 }
 
 TIPOS_ACUSE = {'BIRTH': ('BIRTH_CREATE', 'BIRTH_REVIEW'), 'ANIMAL': ('ANIMAL_PURCHASE',)}
+NUTRITION_PURPOSES = {NUTRITION_PROFILE_REVIEW, NUTRITION_FORMULA_REVIEW}
 
 
 def evidence_by_animal(ranch_id, ids, purposes, animal_ids):
@@ -106,6 +111,33 @@ def evidence_by_animal(ranch_id, ids, purposes, animal_ids):
     return grouped
 
 
+def nutrition_review_evidence(ranch_id, version, evidence_ids):
+    """Resuelve el informe confirmado de la versión que se está revisando."""
+    from apps.nutrition.models import FormulaVersion, NutritionProfileVersion
+
+    if isinstance(version, NutritionProfileVersion):
+        purpose = NUTRITION_PROFILE_REVIEW
+    elif isinstance(version, FormulaVersion):
+        purpose = NUTRITION_FORMULA_REVIEW
+    else:
+        raise TypeError('Se requiere una versión nutricional.')
+    if not evidence_ids or len(set(evidence_ids)) != len(evidence_ids):
+        raise ValidationError({'evidence_ids': 'Adjunta al menos un informe de revisión, sin repetidos.'})
+
+    target_field = PROPOSITOS[purpose].destino
+    links = EvidenceLink.objects.filter(
+        file_id__in=evidence_ids, ranch_id=ranch_id, purpose=purpose, unlinked_at__isnull=True,
+        file__ranch_id=ranch_id, file__purpose=purpose, file__status=EvidenceFile.Status.AVAILABLE,
+        file__confirmed_at__isnull=False, file__content_type='application/pdf', file__size_bytes__gt=0,
+        file__stored_sha256__regex=SHA256_REGEX,
+        **{f'{target_field}_id': version.pk, f'{target_field}__ranch_id': ranch_id},
+    ).exclude(file__object_version='').select_related('file')
+    by_file = {link.file_id: link for link in links}
+    if len(by_file) != len(evidence_ids):
+        raise ValidationError({'evidence_ids': 'Cada informe debe ser un PDF confirmado y vinculado a esta versión.'})
+    return [by_file[file_id] for file_id in evidence_ids]
+
+
 class TipoNoAdmitido(APIException):
     status_code = 415
     default_code = 'UNSUPPORTED_MEDIA_TYPE'
@@ -117,6 +149,7 @@ class Destino:
     animal: Animal = None
     birth: Parto = None
     import_unit: object = None
+    nutrition_version: object = None
 
 
 def _recurso_del_acuse(actor, proposito, operation_id):
@@ -147,6 +180,25 @@ def _resolver_destino(actor, proposito, resource_id, *, bloquear):
     los bloqueos en el orden del resto de las escrituras —rancho y vínculos, después el
     registro— y vuelve a autorizar.
     """
+    if proposito.codigo in NUTRITION_PURPOSES:
+        from apps.nutrition.models import FormulaVersion, NutritionProfileVersion
+
+        model = NutritionProfileVersion if proposito.codigo == NUTRITION_PROFILE_REVIEW else FormulaVersion
+        versions = model.objects.filter(pk=resource_id)
+        ranch_id = versions.values_list('ranch_id', flat=True).first()
+        if ranch_id is None:
+            raise NotFound()
+        require_access(actor, ranch_id, proposito.adjuntar, section=proposito.seccion, professional=True)
+        if bloquear:
+            lock_ranch(ranch_id)
+            versions = versions.select_for_update()
+        version = versions.filter(ranch_id=ranch_id).first()
+        if version is None:
+            raise NotFound()
+        if bloquear:
+            require_access(actor, ranch_id, proposito.adjuntar, section=proposito.seccion, professional=True)
+        return Destino(ranch_id, nutrition_version=version)
+
     if proposito.destino == 'BIRTH':
         parto = Parto.objects.filter(pk=resource_id).first()
         if parto is None:
@@ -294,6 +346,8 @@ def _vinculo_a_sustituir(actor, values, destino, proposito):
         return None
     if proposito.codigo == 'COMMERCIAL':
         raise ValidationError({'replaces_file_id': 'Actualiza las fotos en la oferta.'})
+    if proposito.codigo in NUTRITION_PURPOSES:
+        raise ValidationError({'replaces_file_id': 'Los informes de revisión conservan su vínculo original.'})
     from apps.associations.services import regla_edicion_parto, requiere_correccion_animal
 
     require_access(actor, destino.ranch_id, PermissionCode.ANIMAL_EDIT_DIRECT, section=proposito.seccion)
@@ -466,6 +520,16 @@ def _adjuntar_a_ficha(actor, animal, archivo, proposito, ahora, anterior=None):
 def _vincular(actor, archivo, destino, proposito, ahora, anterior=None, *, historical=False):
     """Crea el vínculo tipado y lo aplica a las fichas. Devuelve los eventos por auditar."""
     eventos = []
+    if destino.nutrition_version is not None:
+        version = destino.nutrition_version
+        vinculo = EvidenceLink.objects.create(
+            **metadata(actor), file=archivo, ranch_id=destino.ranch_id, purpose=proposito.codigo,
+            linked_at=ahora, **{proposito.destino: version},
+        )
+        return [{'recurso': vinculo, 'antes': {},
+                 'despues': {'version_resource_id': str(version.pk), 'file_id': str(archivo.pk),
+                             'purpose': proposito.codigo},
+                 'version_antes': None, 'version_despues': vinculo.version}]
     if anterior is not None:
         anterior.unlinked_at = ahora
         anterior.updated_by = actor
@@ -584,6 +648,9 @@ def cargar_evidencia(actor, values, contenido, request_id, *, historical_destina
     curso y se retoma con la misma petición).
     """
     proposito = PROPOSITOS[values['purpose']]
+    pdf_only = proposito.codigo in NUTRITION_PURPOSES
+    if pdf_only and (historical_destination or import_destination):
+        raise ValidationError({'purpose': 'La evidencia de revisión nutricional se adjunta en línea.'})
     resolve_destination = historical_destination or import_destination or _resolver_destino
     # Antes de procesar bytes: sin acceso al registro no hay validación, acuse ni detalle.
     resolve_destination(actor, proposito, values['resource_id'], bloquear=False)
@@ -594,6 +661,8 @@ def cargar_evidencia(actor, values, contenido, request_id, *, historical_destina
     imagen, rechazo = None, None
     if values['sha256'] != recibida:
         rechazo = HASH_MISMATCH
+    elif pdf_only and not contenido.startswith(b'%PDF-'):
+        rechazo = UNSUPPORTED_TYPE
     else:
         try:
             image_only = historical_destination or import_destination or proposito.codigo == 'COMMERCIAL'
@@ -618,6 +687,10 @@ def _registro_en_el_rancho(vinculo, ranch_id):
     animal conserva ahí una estancia no anulada (la misma regla con que se consulta su ficha)."""
     if vinculo.birth_id is not None:
         return vinculo.birth.ranch_id == ranch_id
+    if vinculo.profile_version_id is not None:
+        return vinculo.profile_version.ranch_id == ranch_id
+    if vinculo.formula_version_id is not None:
+        return vinculo.formula_version.ranch_id == ranch_id
     return EstanciaAnimal.objects.filter(animal_id=vinculo.animal_id, ranch_id=ranch_id).exclude(status='ANNULLED').exists()
 
 
@@ -627,7 +700,12 @@ def _archivo_autorizado(actor, file_id):
     proposito = PROPOSITOS.get(archivo.purpose) if archivo is not None else None
     if proposito is None:
         raise NotFound()
-    vinculos = list(archivo.links.filter(unlinked_at__isnull=True)) if archivo.status == 'AVAILABLE' else []
+    vinculos = []
+    if archivo.status == 'AVAILABLE':
+        activos = archivo.links.filter(unlinked_at__isnull=True)
+        if proposito.codigo in NUTRITION_PURPOSES:
+            activos = activos.filter(purpose=proposito.codigo).select_related(proposito.destino)
+        vinculos = list(activos)
     vinculado = bool(vinculos)
     if vinculado:
         if proposito.codigo == 'COMMERCIAL':
@@ -637,7 +715,8 @@ def _archivo_autorizado(actor, file_id):
                 return archivo, True
         # Permiso actual, no el que hubo al cargar, sobre el rancho donde el registro quedó
         # respaldado; y el registro debe seguir perteneciendo a ese rancho.
-        require_access(actor, archivo.ranch_id, proposito.consultar, section=proposito.seccion)
+        require_access(actor, archivo.ranch_id, proposito.consultar, section=proposito.seccion,
+                       professional=proposito.codigo in NUTRITION_PURPOSES)
         if not any(_registro_en_el_rancho(vinculo, archivo.ranch_id) for vinculo in vinculos):
             raise NotFound()
     else:
@@ -649,7 +728,8 @@ def _archivo_autorizado(actor, file_id):
         # Sin vínculo durable no es evidencia de ningún registro: solo su autor ve la carga.
         if archivo.uploader_id != actor.pk:
             raise NotFound()
-        require_access(actor, archivo.ranch_id, proposito.adjuntar, section=proposito.seccion)
+        require_access(actor, archivo.ranch_id, proposito.adjuntar, section=proposito.seccion,
+                       professional=proposito.codigo in NUTRITION_PURPOSES)
     return archivo, vinculado
 
 

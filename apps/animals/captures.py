@@ -21,6 +21,18 @@ class WeightInput(Command):
     motivo = NameField(min_length=10, max_length=1000, required=False)
 
 
+class WeightCorrectionInput(Command):
+    base_version = BaseVersionField()
+    fecha_efectiva = StrictDate(required=False)
+    peso_kg = StrictNumber(max_digits=6, decimal_places=2, min_value=0.01, max_value=9999.99, required=False)
+    motivo = NameField(min_length=10, max_length=1000)
+
+    def validate(self, values):
+        if not {'peso_kg', 'fecha_efectiva'} & values.keys():
+            raise serializers.ValidationError('Indica el peso o la fecha que se quiere corregir.')
+        return values
+
+
 class CorralInput(Command):
     base_version = BaseVersionField()
     fecha_efectiva = StrictDate()

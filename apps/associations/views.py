@@ -238,7 +238,7 @@ class SolicitudesAsociacionView(VistaAfiliacion):
             Solicitud.objects.filter(association=asociacion).select_related('afiliacion', 'ranch', 'requested_by', 'resolved_by'),
             ahora,
         )
-        assigned = P.ranchos_asignados(request.user, association_id, ahora)
+        assigned = P.ranchos_asignados(request.user, association_id, ahora, permitir_suspendida=True)
         if assigned is not None:
             consulta = consulta.filter(ranch_id__in=assigned)
         estado = self.parametro('status')

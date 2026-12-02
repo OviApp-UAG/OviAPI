@@ -47,6 +47,7 @@ RETENTION_POLICIES = (
     RetentionPolicy("evidence.pending", EVIDENCE, "core.EvidenceFile", "created_at", timedelta(days=7), ("PENDING",)),
     RetentionPolicy("temporary.birth_reservations", TEMPORARY, "core.BirthReservation", "expires_at", timedelta(0), ("EXPIRED", "RELEASED")),
     RetentionPolicy("temporary.artifacts", TEMPORARY, "core.TemporaryArtifact", "expires_at", timedelta(0)),
+    RetentionPolicy("temporary.offline_downloads", TEMPORARY, "core.OfflineDownload", "expires_at", timedelta(0)),
 )
 
 
@@ -65,7 +66,26 @@ def _expired_queryset(policy, now):
         # Orphans cannot survive longer than seven days, even with a longer nominal expiry.
         from django.db.models import Q
         rows = model.objects.filter(Q(expires_at__lte=now) | Q(created_at__lte=now - timedelta(days=7)))
+    if policy.model_label == 'core.OfflineDownload':
+        rows = model.objects.filter(expires_at__lte=now).exclude(manifest={})
     return model, rows.distinct()
+
+
+def _purge_record(policy, record):
+    if policy.model_label == 'core.OfflineDownload':
+        # Keep only the technical replay marker. The old operation must return
+        # STATE_CONFLICT and cannot be used to generate a different snapshot.
+        deleted, _ = record.parts.all().delete()
+        if record.manifest:
+            record.manifest = {}
+            record.access_snapshot = {}
+            record.save(update_fields=('manifest', 'access_snapshot'))
+            deleted += 1
+        return deleted
+    if policy.model_label == 'core.TemporaryArtifact':
+        default_storage.delete(record.object_key)
+    deleted, _ = record.delete()
+    return deleted
 
 
 @transaction.atomic
@@ -84,13 +104,10 @@ def apply_retention(*, now=None):
                     _, current = _expired_queryset(policy, now)
                     if record is None or not current.filter(pk=object_id).exists():
                         continue
-                    if policy.model_label == 'core.TemporaryArtifact':
-                        default_storage.delete(record.object_key)
                     RetentionSuppression.objects.get_or_create(
                         model_label=policy.model_label, object_id=str(object_id), category=policy.category,
                         defaults={'policy_key': policy.key})
-                    deleted, _ = record.delete()
-                    summary[policy.category] += deleted
+                    summary[policy.category] += _purge_record(policy, record)
             except ProtectedError:
                 # Keep the surrogate required by business history; the savepoint
                 # also removes its tentative tombstone, so no deletion is claimed.
@@ -119,10 +136,7 @@ def reapply_suppressions(*, backup_cutoff=None, dispositions=None):
                 _, eligible = _expired_queryset(policy, timezone.now())
                 if not eligible.filter(pk=record.pk).exists():
                     raise ValueError('La evidencia restaurada requiere reconciliación de estado o vínculos.')
-            if policy.model_label == 'core.TemporaryArtifact':
-                default_storage.delete(record.object_key)
-            deleted, _ = record.delete()
-            counts[policy.category] += deleted
+            counts[policy.category] += _purge_record(policy, record)
         if 'suppressed_at' in item:
             RetentionSuppression.objects.get_or_create(
                 model_label=policy.model_label, object_id=item['object_id'], category=policy.category,

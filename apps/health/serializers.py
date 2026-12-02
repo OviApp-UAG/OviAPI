@@ -8,7 +8,7 @@ from apps.core.domain import TimeWithZoneField
 class ProductInput(Command):
     nombre = NameField(min_length=2, max_length=120)
     tipo = serializers.ChoiceField(choices=['MEDICATION', 'VACCINE', 'OTHER'])
-    unidad = StrictCharField(max_length=30)
+    unidad = NameField(max_length=30)
     principio_activo = NameField(max_length=120, required=False)
     concentracion = NameField(max_length=120, required=False)
     via = NameField(max_length=80, required=False)
@@ -40,7 +40,7 @@ class TreatmentInput(Command):
     producto_id = UUID4Field()
     producto_version = PositiveInteger(min_value=1)
     cantidad = StrictNumber(max_digits=12, decimal_places=3, min_value=0.001)
-    unidad = serializers.ChoiceField(choices=['mL', 'L', 'mg', 'g', 'kg', 'UI', 'dosis'])
+    unidad = NameField(max_length=30)
     via = NameField(min_length=1, max_length=80)
     motivo = NameField(min_length=10, max_length=1000)
     proxima_fecha = StrictDate(required=False, allow_null=True)

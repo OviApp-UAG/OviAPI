@@ -19,7 +19,7 @@ from apps.associations.models import Afiliacion, Association, Solicitud
 from apps.associations.services import confirmar_baja, solicitar_baja
 from apps.core.domain import ranch_today
 from apps.ranches.models import Ranch, Vinculo
-from apps.ranches.services import metadata
+from apps.ranches.services import OWNER_PERMISSIONS, OWNER_VERSION, metadata
 from apps.reproduction.birth_requests import RequestInput, create as create_correction
 from apps.reproduction.births import register_birth, submit
 from apps.reproduction.serializers import BirthInput
@@ -32,14 +32,6 @@ INSTITUTIONAL_GRANTS = (
     P.VINCULO_READ, P.VINCULO_MANAGE_INSTITUTIONAL_MEMBERS, P.AFFILIATION_RESOLVE,
     P.AFFILIATION_READ_SHARED, P.AFFILIATION_READ_FROZEN_ARCHIVE, P.CORRECTION_RESOLVE,
     P.EXPORT_READ_ALLOWED,
-)
-OWNER_GRANTS = (
-    P.RANCH_READ, P.RANCH_MANAGE, P.VINCULO_READ, P.VINCULO_MANAGE_WORKERS, P.VINCULO_MANAGE_VETS,
-    P.ANIMAL_READ, P.ANIMAL_CAPTURE, P.ANIMAL_EDIT_DIRECT, P.BIRTH_READ, P.BIRTH_CAPTURE,
-    P.BIRTH_ATTACH_EVIDENCE, P.MEASUREMENT_READ, P.AFFILIATION_REQUEST, P.AFFILIATION_REQUEST_WITHDRAWAL,
-    P.CORRECTION_REQUEST, P.EXPORT_READ_ALLOWED, P.EXPORT_EXECUTE, P.DATA_IMPORT,
-    P.FINANCE_VIEW, P.FINANCE_CAPTURE, P.FINANCE_AUTHORIZE, P.FINANCE_CLOSE,
-    P.NUTRITION_READ, P.NUTRITION_MANAGE_DRAFT,
 )
 
 
@@ -172,15 +164,15 @@ class PortalDemo:
         ranch = Ranch.objects.create(id=self.id_for(f'ranch/{key}'), name=name, country='México', state='Jalisco',
             municipality='Municipio DEMO', locality='Localidad DEMO', descriptive_location='Ubicación ficticia',
             official_owner=owner, **metadata(owner))
-        Vinculo.objects.create(user=owner, scope_type='RANCH', ranch=ranch, profile='OWNER', profile_version='1.1',
-            permissions=[grant.value for grant in OWNER_GRANTS], valid_from=self.started, principal=True, **metadata(owner))
+        Vinculo.objects.create(user=owner, scope_type='RANCH', ranch=ranch, profile='OWNER', profile_version=OWNER_VERSION,
+            permissions=OWNER_PERMISSIONS, valid_from=self.started, principal=True, **metadata(owner))
         return ranch
 
     def animals(self, ranch):
         owner, today = ranch.official_owner, ranch_today(ranch)
         for number, sex in enumerate(('FEMALE', 'FEMALE', 'MALE'), start=1):
             animal = Animal.objects.create(id=self.id_for(f'animal/{ranch.pk}/{number}'), sex=sex, breed_code=BREED,
-                color_code=COLOR, registry_status='COMPLETE', registered_at=self.started,
+                color_code=COLOR, registry_status='EVIDENCE_PENDING', registered_at=self.started,
                 birth_date=today - timedelta(days=480 + number), **metadata(owner))
             stay = EstanciaAnimal.objects.create(animal=animal, ranch=ranch, entry_date=today - timedelta(days=30),
                 entry_reason='PURCHASE', custodian=owner, **metadata(owner))

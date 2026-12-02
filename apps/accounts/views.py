@@ -14,6 +14,7 @@ from apps.core.versioning import update_versioned
 from apps.ranches.models import Vinculo
 
 from . import services
+from .access_policy import PermissionCode, ProfileCode, effective_vinculo_permissions
 from .authentication import OviJWTAuthentication, OviReauthenticationJWTAuthentication
 from .models import SesionDispositivo, User
 from .origin import origin_key
@@ -375,13 +376,22 @@ class MeView(APIView):
             scope = link.ranch if link.scope_type == "RANCH" else link.association
             if scope is None:
                 continue
+            permissions = list(link.permissions or ())
+            if link.scope_type == "RANCH":
+                # DOC-002 publica nombres comerciales para las facultades de movimiento
+                # que gobiernan las ofertas. Los alias solo se presentan al cliente.
+                effective = effective_vinculo_permissions(link)
+                if PermissionCode.MOVEMENT_DRAFT in effective:
+                    permissions.append("commercial.prepare")
+                if link.profile == ProfileCode.OWNER.value and PermissionCode.MOVEMENT_CONFIRM in effective:
+                    permissions.append("commercial.publish")
             result.append({
                 "id": str(link.pk),
                 "scope_type": link.scope_type,
                 "scope_id": str(scope.pk),
                 "scope_name": scope.name,
                 "profile": link.profile,
-                "permissions": link.permissions,
+                "permissions": permissions,
                 "principal": link.principal,
             })
         return result

@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from apps.auditing.services import MotivoInvalido, ambito_rancho, registrar_auditoria
 from apps.synchronization.services import fingerprint_payload
+from .pregnancies import episode_suggestions, events_match
 from apps.core.models import (
     Animal,
     CriaParto,
@@ -325,20 +326,23 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
         pregnancy = None
         pregnancy_id = payload.get("pregnancy_id")
         if pregnancy_id is not None:
-            pregnancy = Gestacion.objects.select_for_update().filter(pk=pregnancy_id).first()
+            pregnancy = Gestacion.objects.select_for_update(of=('self',)).select_related(
+                'breeding_event', 'diagnosis_event').filter(pk=pregnancy_id, mother=mother, ranch=ranch).first()
             if pregnancy is None:
-                raise ValidationError("La gestación no existe.", [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "Selecciona una gestación existente."}])
-            if pregnancy.mother_id != mother.pk or pregnancy.ranch_id != ranch.pk:
                 raise ValidationError(
                     "La gestación no coincide con la madre o el rancho del parto.",
                     [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "La gestación debe pertenecer a la misma madre y rancho."}],
                 )
+            if not events_match(pregnancy, effective_date):
+                raise ValidationError("La gestación no corresponde al parto.", [
+                    {"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "Revisa el ámbito y la fecha de la gestación."}])
             if pregnancy.status != "CONFIRMED":
                 raise StateConflictError(
                     "La gestación no está apta para confirmar un parto.",
                     [{"field": "pregnancy_id", "code": "STATE_CONFLICT", "message": f"La gestación tiene estado {pregnancy.status}; solo CONFIRMED admite parto."}],
                 )
 
+        suggested_father = episode_suggestions([pregnancy], ranch.pk)[pregnancy.pk] if pregnancy else None
         for child in payload["offspring"]:
             folio = normalize_folio(child["folio"])
             if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exists():
@@ -354,6 +358,9 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                 effective_time=effective_time,
                 responsible=payload.get("responsible", author),
                 registration_kind=payload.get("registration_kind", "CURRENT"),
+                captured_at=payload.get("captured_at"),
+                historical_reason=payload.get("historical_reason", ""),
+                no_pregnancy_reason=payload.get("no_pregnancy_reason", ""),
                 status="CONFIRMED",
                 pregnancy_id=payload.get("pregnancy_id"),
                 created_by=author,
@@ -371,6 +378,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                 required_complete = (
                     sex in {"MALE", "FEMALE"}
                     and child.get("breed_code") not in {None, "", "UNKNOWN", "NO_IDENTIFICADA"}
+                    and child.get("color_code") not in {None, "", "UNKNOWN", "NO_IDENTIFICADO"}
                     and child.get("birth_condition") in {"LIVE", "STILLBORN"}
                     and (child.get("birth_condition") == "STILLBORN" or child.get("birth_weight") is not None)
                 )
@@ -444,7 +452,10 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                 )
                 if child.get('father'):
                     from apps.animals.parentage import store_parentage
-                    store_parentage(author, ranch, animal, 'FATHER', child['father'], initial=True, authority=authority)
+                    father = child['father']
+                    from_episode = suggested_father and father.get('animal_id') == suggested_father['animal_id']
+                    store_parentage(author, ranch, animal, 'FATHER', father, initial=True, authority=authority,
+                                    source_pregnancy=pregnancy if from_episode else None)
 
                 if child.get("birth_condition") == "LIVE" and child.get("birth_weight") is None:
                     weight_missing = next(

@@ -1,5 +1,6 @@
 from django.urls import path
 from apps.accounts.access_policy import PermissionCode as P
+from apps.animals.weaning_alert_views import WeaningAlertAcknowledgementView
 from .views import TreatmentsView, AlertsView, FactView, ExternalExitView, HealthProductsView, HealthProductDetailView, AssessmentsView
 from .views import TreatmentCorrectionView, MissingResolutionView
 from .death_views import DeathAnnulView, DeathCorrectionView, DeathsView
@@ -17,6 +18,7 @@ urlpatterns = [
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/deaths/<uuid:death_id>/corrections/', DeathCorrectionView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/deaths/<uuid:death_id>/annul/', DeathAnnulView.as_view()),
     path('ranches/<uuid:ranch_id>/alerts/', AlertsView.as_view()),
+    path('ranches/<uuid:ranch_id>/alerts/<str:alert_id>/acknowledge/', WeaningAlertAcknowledgementView.as_view()),
     path('ranches/<uuid:ranch_id>/external-exits/', ExternalExitView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/reproductive-evaluations/', AssessmentsView.as_view()),
 ]

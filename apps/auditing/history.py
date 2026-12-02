@@ -33,6 +33,7 @@ RESOURCE_PERMISSIONS = {
     'NUTRITIONPROFILEVERSION': (PermissionCode.NUTRITION_READ, 'NUTRITION'),
     'FORMULAEVALUATION': (PermissionCode.NUTRITION_READ, 'NUTRITION'),
     'FORMULAVERSION': (PermissionCode.NUTRITION_READ, 'NUTRITION'),
+    'DIETASSIGNMENT': (PermissionCode.NUTRITION_READ, 'NUTRITION'),
 }
 SECTION_PERMISSIONS = {
     'IDENTIFICATION': PermissionCode.ANIMAL_READ,
@@ -58,6 +59,7 @@ ANIMAL_RELATIONS = {
     'WithdrawalAlert': ('animal', 'ranch'), 'Parentage': ('animal', 'ranch'),
     'EstanciaAnimal': ('animal', 'ranch'), 'FolioEstancia': ('estancia__animal', 'ranch'),
     'CriaParto': ('animal', 'birth__ranch'), 'Parto': ('mother', 'ranch'), 'Gestacion': ('mother', 'ranch'),
+    'DietAssignment': ('stay__animal', 'stay__ranch'),
 }
 
 
@@ -66,6 +68,8 @@ def field_section(resource_type, field, default=None):
     if any(word in key for word in ('EMAIL', 'TELEFONO', 'PHONE', 'PASSWORD', 'COORDINATES',
                                     'COORDENADAS', 'PRECISEADDRESS', 'DIRECCIONPRECISA', 'LATITUDE', 'LONGITUDE')):
         return 'PRIVATE'
+    if resource_type.upper() == 'PARTO' and key in {'CRIAS', 'CLIENTREFS'}:
+        return 'IDENTIFICATION'
     if key in {'COUNTERPARTY', 'PRECIO', 'MONTO', 'CONTRAPARTE', 'COSTO', 'PRICE'} or key.endswith('MXN'):
         return 'FINANCE'
     if key == 'AMOUNT' and default not in ('HEALTH', 'NUTRITION') and resource_type.upper() != 'HEALTHAPPLICATION':

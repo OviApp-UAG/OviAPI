@@ -25,6 +25,7 @@ class HealthApplication(BaseRegistro):
     product = models.ForeignKey(HealthProduct, on_delete=models.PROTECT)
     effective_date = models.DateField()
     effective_time = models.DateTimeField(null=True, blank=True)
+    effective_offset_minutes = models.SmallIntegerField(null=True, blank=True)
     responsible = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     amount = models.DecimalField(max_digits=12, decimal_places=3)
     unit = models.CharField(max_length=30)

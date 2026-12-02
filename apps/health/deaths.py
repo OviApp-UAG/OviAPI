@@ -17,6 +17,7 @@
 from datetime import timedelta
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
@@ -141,23 +142,37 @@ def _lock(actor, ranch, animal_id, death_id, permission, *, section=SECTION):
 
 
 LIVING_STATES = ('ACTIVE', 'TRANSFER_PENDING', 'MISSING')
-INVENTORY_KINDS = ('DEATH', 'EXIT', 'MISSING', 'RECOVERED', 'MISSING_CLOSED')
+INCOMPATIBLE_FACTS = ('DEATH', 'EXIT', 'MISSING', 'RECOVERED', 'MISSING_CLOSED', 'ISOLATION', 'REINTEGRATION')
 
 
-def require_alive(stay, day, *, death=None):
+def after_event(day, time):
+    later = Q(effective_date__gt=day)
+    if time is not None:
+        later |= Q(effective_date=day, effective_time__gt=time)
+    return later
+
+
+def require_alive(stay, day, *, time=None, death=None):
     """La muerte cae sobre un animal vivo (o extraviado) en ``day`` y sin hechos vivos posteriores.
 
     Un extravío puede terminar en muerte; una salida, otra muerte o un parto posteriores son
     incompatibles y deben resolverse antes (REGLAS 7.2). ``death`` es la muerte que se corrige.
     """
+    from apps.animals.domain_models import ReproductiveAssessment
+    from apps.animals.models import Medicion
     from apps.animals.projections import state_input
     from apps.reproduction.models import Parto
-    later = stay.facts.filter(annulled=False, effective_date__gt=day, kind__in=INVENTORY_KINDS)
+    from .models import HealthApplication
+
+    timing = after_event(day, time)
+    later = stay.facts.filter(timing, annulled=False, kind__in=INCOMPATIBLE_FACTS)
     if death is not None:
         later = later.exclude(pk=death.pk)
-    births = Parto.objects.filter(mother_id=stay.animal_id, ranch_id=stay.ranch_id, effective_date__gt=day).exclude(
+    births = Parto.objects.filter(timing, mother_id=stay.animal_id, ranch_id=stay.ranch_id).exclude(
         status='ANNULLED')
-    if later.exists() or births.exists():
+    if (later.exists() or births.exists() or HealthApplication.objects.filter(timing, stay=stay).exists()
+            or Medicion.objects.filter(stay=stay, effective_date__gt=day).exists()
+            or ReproductiveAssessment.objects.filter(timing, stay=stay, annulled=False).exists()):
         raise StateConflict()
     # Al adelantar la muerte, el estado en la nueva fecha ya no la incluye; al atrasarla, sí.
     if (death is None or day < death.effective_date) and state_input(stay, day)['estado_inventario'] not in LIVING_STATES:
@@ -170,7 +185,8 @@ def _check_correction(fact, changes):
     day = changes.get('fecha_efectiva', fact.effective_date)
     if day > ranch_today(fact.stay.ranch) or day < fact.stay.entry_date:
         raise ValidationError({'fecha_efectiva': 'La fecha debe estar dentro de la estancia y no ser futura.'})
-    require_alive(fact.stay, day, death=fact)
+    if 'fecha_efectiva' in changes:
+        require_alive(fact.stay, day, time=effective_time(day, changes.get('hora_efectiva')), death=fact)
 
 
 def _apply_correction(actor, fact, changes):

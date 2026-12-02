@@ -36,16 +36,18 @@ class BirthCorrectionInput(Command):
 
 
 def _birth_summary(birth, hora):
-    children = list(birth.crias.exclude(animal__registry_status='ANNULLED').order_by('pk').values_list('animal_id', 'client_ref', 'birth_condition'))
+    children = getattr(birth, 'effective_children', None)
+    if children is None:
+        children = birth.crias.exclude(animal__registry_status='ANNULLED').order_by('pk')
     return {
         **base_data(birth), 'tipo': 'BIRTH', 'status': birth.status,
         'fecha_efectiva': birth.effective_date.isoformat(), 'hora_efectiva': hora,
         'responsable_id': str(birth.responsible.public_id),
         'actor_id': str(birth.created_by.public_id) if birth.created_by_id else None,
         'madre_id': str(birth.mother_id), 'gestacion_id': str(birth.pregnancy_id) if birth.pregnancy_id else None,
-        'nacidos_vivos': sum(condition == 'LIVE' for _, _, condition in children),
-        'mortinatos': sum(condition == 'STILLBORN' for _, _, condition in children),
-        'client_refs': [{'client_ref': str(ref), 'animal_id': str(animal)} for animal, ref, _ in children],
+        'nacidos_vivos': sum(child.birth_condition == 'LIVE' for child in children),
+        'mortinatos': sum(child.birth_condition == 'STILLBORN' for child in children),
+        'client_refs': [{'client_ref': str(child.client_ref), 'animal_id': str(child.animal_id)} for child in children],
     }
 
 

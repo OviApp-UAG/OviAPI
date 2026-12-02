@@ -60,6 +60,9 @@ class Parto(BaseRegistro):
     effective_time = models.DateTimeField(null=True, blank=True)
     responsible = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="partos_responsables")
     registration_kind = models.CharField(max_length=20, choices=REGISTRATION_KIND_CHOICES, default="CURRENT")
+    captured_at = models.DateTimeField(null=True, blank=True)
+    historical_reason = models.CharField(max_length=1000, blank=True, default="")
+    no_pregnancy_reason = models.CharField(max_length=1000, blank=True, default="")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="CONFIRMED")
     pregnancy = models.ForeignKey(Gestacion, on_delete=models.PROTECT, null=True, blank=True, related_name="partos")
 

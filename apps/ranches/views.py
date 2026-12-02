@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from django.db.models import Prefetch, Q
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.utils import timezone
 from rest_framework.exceptions import NotAuthenticated, NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
@@ -69,10 +69,13 @@ class RanchCollectionView(RanchAPIView):
     }
 
     def get(self, request):
+        from apps.associations.services import anotar_estado_afiliacion
+
+        now = timezone.now()
         permitted_ids = filter_authorized_ranch_ids(request.user, PermissionCode.RANCH_READ)
         queryset = Ranch.objects.filter(pk__in=permitted_ids).prefetch_related(Prefetch(
             'afiliaciones',
-            queryset=Afiliacion.objects.filter(ranches.q_current_affiliation(timezone.now())),
+            queryset=Afiliacion.objects.filter(ranches.q_current_affiliation(now)),
             to_attr='current_affiliations',
         ))
         name = request.query_params.get('nombre')
@@ -80,7 +83,8 @@ class RanchCollectionView(RanchAPIView):
         if name:
             queryset = queryset.filter(name__icontains=name.strip())
         if affiliation:
-            queryset = queryset.filter(afiliaciones__status=affiliation).distinct()
+            affiliations = anotar_estado_afiliacion(Afiliacion.objects.filter(ranch_id=OuterRef('pk')), now)
+            queryset = queryset.filter(Exists(affiliations.filter(estado_efectivo=affiliation)))
         return self.page(queryset, ranches.ranch_data)
 
     def post(self, request):
@@ -122,6 +126,21 @@ class RanchMembersView(RanchAPIView):
         return self.page(queryset, lambda link: {
             **ranches.member_data(link), 'nombre': ranches.member_display_name(link, now),
         })
+
+
+class MemberPermissionsView(RanchAPIView):
+    def patch(self, request, ranch_id, member_id):
+        from apps.synchronization.idempotency import minimal_receipt
+        from apps.synchronization.views import receipt_response
+
+        operation = ranches.change_member_permissions(
+            request.user, ranch_id, member_id, self.input(inputs.MemberPermissionsUpdate), request_id_for(request),
+        )
+        if operation.status == 'CONFLICT':
+            return receipt_response(operation, 409, request)
+        receipt = minimal_receipt(operation)
+        receipt.update(resource_id=str(operation.resource_id), resource_version=operation.resource_version)
+        return Response({'success': True, 'data': operation.response_data, 'meta': {'receipt': receipt}})
 
 
 class CoOwnerRevokeView(RanchAPIView):
@@ -177,7 +196,8 @@ class OwnInvitationsView(InvitationListView):
         status = request.query_params.get('status')
         if status:
             records = [row for row in records if row[2]['status'] == status]
-        records.sort(key=lambda row: (row[0], row[1]), reverse=request.query_params.get('ordering', '-created_at').startswith('-'))
+        records.sort(key=lambda row: row[1])
+        records.sort(key=lambda row: row[0], reverse=request.query_params.get('ordering', '-created_at').startswith('-'))
         paginator = StrictPageNumberPagination()
         page = paginator.paginate_queryset(records, request, view=self)
         return paginator.get_paginated_response([row[2] for row in page])

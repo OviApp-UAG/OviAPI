@@ -9,7 +9,8 @@ from apps.synchronization.models import (Operacion)
 from apps.animals.domain_models import (ExternalAncestor, Parentage, AnimalFact, ReproductiveAssessment, ParentageChangeRequest, AnimalCatalogValue)
 from apps.reproduction.reservation_models import (BirthReservation, BirthReview)
 from apps.health.models import (HealthProduct, HealthApplication, WithdrawalAlert, WithdrawalAcknowledgement)
-from apps.nutrition.models import (IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation)
+from apps.nutrition.models import (DietAssignment, IngredientVersion, NutritionProfileVersion, FormulaVersion, FormulaComponent, FormulaEvaluation)
+from apps.nutrition.approval_models import (NutritionReview, NutritionReviewEvidence)
 from apps.storage.models import (EvidenceFile, EvidenceLink)
 from apps.animals.movement_models import (TransferCorrection, TransferProposal, TransferProposalMember)
 from apps.animals.capture_models import (WeightMilestone, WeightCapture, CorralAssignment)
@@ -20,6 +21,7 @@ from apps.imports.models import ImportAppliedIdentity, ImportBirthEvidence, Impo
 from apps.reports.models import (DataExport, DataExportPart)
 from apps.reproduction.correction_models import AnimalConsolidationRequest, AnimalIdentityAlias, BirthCorrectionRequest
 from apps.commercial.models import Offer
-from apps.animals.weaning_config_models import WeaningDetail, WeaningExpectation, WeaningPreview, WeaningReference
+from apps.animals.weaning_config_models import WeaningAlertAcknowledgement, WeaningDetail, WeaningExpectation, WeaningPreview, WeaningReference
 from apps.animals.identifier_request_models import IdentifierRequest
 from apps.health.death_models import DeathCorrectionRequest
+from apps.synchronization.download_models import OfflineDownload, OfflineDownloadPart

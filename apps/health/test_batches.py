@@ -23,6 +23,7 @@ class TreatmentBatchTests(TestCase):
         reason = 'Animal excluido del tratamiento de ensayo'
         created = client.post(base, {
             'operation_id': str(uuid4()), 'fecha_efectiva': today.isoformat(),
+            'hora_efectiva': '23:00:00-06:00',
             'responsable_id': str(owner.public_id), 'producto_id': str(product.identity),
             'producto_version': 1, 'cantidad': 1.5, 'unidad': 'mL', 'via': 'IM',
             'motivo': 'Aplicación sanitaria de ensayo', 'animal_ids': [str(included.pk)],
@@ -37,6 +38,10 @@ class TreatmentBatchTests(TestCase):
         self.assertEqual(batch['animal_ids'], [str(included.pk)])
         self.assertEqual(batch['excluded_animal_ids'], [{'animal_id': str(excluded.pk), 'motivo': reason}])
         self.assertEqual(batch['responsable_id'], str(owner.public_id))
+        self.assertEqual(batch['hora_efectiva'], '23:00:00-06:00')
+        self.assertEqual(batch['actor_id'], str(owner.public_id))
+        self.assertEqual(created.json()['data']['resultados'], batch['resultados'])
+        self.assertEqual(created.json()['data']['hora_efectiva'], batch['hora_efectiva'])
         treatment = HealthApplication.objects.get()
         self.assertEqual(treatment.animal_id, included.pk)
         by_animal = {item['animal_id']: item for item in batch['resultados']}

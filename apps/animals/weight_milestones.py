@@ -23,15 +23,20 @@ Qué hace este módulo y qué no:
 from datetime import timedelta
 
 from django.core.exceptions import ObjectDoesNotExist
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.response import Response
 
 from apps.accounts.access_policy import PermissionCode as P
-from apps.core.domain import StrictDate, actor_stay, json_data
+from apps.core.domain import DomainAPIView, StrictDate, actor_stay, json_data, ranch_today, write_operation
+from apps.core.exceptions import StateConflict
+from apps.core.responses import request_id_for
+from apps.ranches.services import assert_version
 from .capture_models import WeightMilestone
-from .captures import WeightsView
+from .captures import WeightCorrectionInput, WeightsView
 from .estado_animal import DESCONOCIDA, ESTIMADA, EXACTA, AnimalStateValidationError, compute_age
 from .identities import family_ids
 from .models import Medicion
+from .weaning_config_models import WeaningDetail
 
 # Hitos por ventana de §5.3: código -> (días de edad, tolerancia ± en días).
 # Los códigos coinciden con los que ya envía la app móvil (MOB-028).
@@ -116,6 +121,53 @@ def weight_data(row, animal):
         'motivo': (capture.reason or None) if capture else None,
         'edad': age_at(animal, row.effective_date),
     }
+
+
+def correct_weight(actor, ranch, animal_id, measurement_id, values):
+    stay = actor_stay(actor, ranch.pk, animal_id, P.ANIMAL_EDIT_DIRECT, lock=True, section='INVENTORY')
+    family = family_ids(animal_id, ranch.pk)
+    row = Medicion.objects.select_for_update(of=('self',)).filter(
+        pk=measurement_id, animal_id__in=family, type='WEIGHT', stay__ranch=ranch,
+    ).exclude(stay__status='ANNULLED').select_related('stay', 'responsible', 'created_by', 'weightcapture').first()
+    if row is None:
+        raise NotFound()
+    # El peso que originó el parto se corrige junto con ese registro y sus reglas de afiliación.
+    if row.created_by_rule == 'create_birth_atomic' or stay.animal.registry_status in ('ANNULLED', 'UNDER_REVIEW'):
+        raise StateConflict()
+    assert_version(row, values)
+
+    day = values.get('fecha_efectiva', row.effective_date)
+    amount = values.get('peso_kg', row.value)
+    measurement_stay = row.stay
+    if day != row.effective_date:
+        if (day > ranch_today(ranch) or day < measurement_stay.entry_date
+                or (measurement_stay.exit_date and day > measurement_stay.exit_date)):
+            raise ValidationError({'fecha_efectiva': 'La fecha no corresponde a la estancia de la medición.'})
+        if WeaningDetail.objects.filter(measurement=row).exclude(fact__effective_date=day).exists():
+            raise ValidationError({'fecha_efectiva': 'El peso asociado a un destete conserva la fecha del destete.'})
+        if measurement_stay.facts.filter(kind__in=['DEATH', 'EXIT'], annulled=False, effective_date__lte=day).exists():
+            raise StateConflict()
+
+    before = weight_data(row, stay.animal)
+    if amount == row.value and day == row.effective_date:
+        return row, before, {'skip': True}
+    row.value = amount
+    row.effective_date = day
+    row.version += 1
+    row.updated_by = actor
+    row.save(update_fields=['value', 'effective_date', 'version', 'updated_by', 'updated_at'])
+    after = weight_data(row, stay.animal)
+    return row, after, {'action': 'CORRECT', 'before': before, 'after': after}
+
+
+class WeightCorrectionView(DomainAPIView):
+    def post(self, request, ranch_id, animal_id, measurement_id):
+        values = self.input(WeightCorrectionInput)
+        return Response(write_operation(
+            request.user, ranch_id, P.ANIMAL_EDIT_DIRECT, values, 'WEIGHT_CORRECTION',
+            f'{animal_id}:{measurement_id}', request_id_for(request),
+            lambda ranch: correct_weight(request.user, ranch, animal_id, measurement_id, values), section='INVENTORY',
+        ))
 
 
 def milestone_filter(value):

@@ -22,11 +22,12 @@ from apps.animals.models import Animal, EstanciaAnimal
 from apps.animals.movement_models import TransferProposal, TransferProposalMember
 from apps.animals.projections import state_input
 from apps.associations.models import Afiliacion, Association
-from apps.associations.services import fecha_limite_baja
+from apps.associations.services import REGLA_VENCIMIENTO, fecha_limite_baja, vencer_si_corresponde
 from apps.auditing.models import Auditoria
 from apps.core.domain import ranch_today
 from apps.core.test_integrated_domains import seed_animal, seed_owner
 from apps.ranches.models import Vinculo
+from apps.ranches.services import OWNER_PERMISSIONS
 from apps.storage.almacen_memoria import AlmacenMemoria, RUTA
 from apps.storage.models import EvidenceFile, EvidenceLink
 from apps.storage.test_evidencias import huella, jpeg
@@ -192,6 +193,39 @@ class OfferBase:
 class OfferLifecycleTests(OfferBase, TestCase):
     def setUp(self):
         self.seed()
+
+    def test_me_advertises_only_applicable_commercial_capabilities(self):
+        worker, worker_client = self.worker()
+        owner_membership, = self.client.get('/api/v1/auth/me/').json()['data']['memberships']
+        worker_membership, = worker_client.get('/api/v1/auth/me/').json()['data']['memberships']
+        self.assertIn('movement.confirm', owner_membership['permissions'])
+        self.assertIn('commercial.publish', owner_membership['permissions'])
+        self.assertIn('commercial.prepare', worker_membership['permissions'])
+        self.assertNotIn('commercial.publish', worker_membership['permissions'])
+        self.assertNotIn('commercial.prepare', Vinculo.objects.get(user=worker, ranch=self.ranch).permissions)
+
+    def test_revoking_publish_permission_closes_the_offer_in_member_patch(self):
+        coowner = seed_user('Codueña QA')
+        permissions = list(OWNER_PERMISSIONS)
+        link = Vinculo.objects.create(user=coowner, ranch=self.ranch, scope_type='RANCH', profile='OWNER',
+            status='ACTIVE', permissions=permissions, valid_from=timezone.now() - timedelta(days=1))
+        publisher = client_for(coowner)
+        draft = self.draft(client=publisher, contacto_autorizado={
+            'canal': 'PHONE', 'valor': coowner.phone, 'consentimiento': True,
+        })
+        offer = self.step(draft, 'publish', self.confirmation(), client=publisher)['data']
+
+        self.send('patch', f'{self.root}/members/{link.pk}/permissions/', {
+            'base_version': link.version, 'permissions': [p for p in permissions if p != 'movement.confirm'],
+            'motivo': 'Revocación de la facultad de publicación de prueba',
+        }, 200)
+
+        persisted = Offer.objects.get(pk=offer['id'])
+        self.assertEqual(persisted.status, 'CLOSED')
+        self.assertEqual(persisted.closure_kind, 'PERMISSION_WITHDRAWN')
+        self.assertEqual(Auditoria.objects.get(resource_id=persisted.pk, action='CLOSE').actor_id, self.owner.pk)
+        membership, = publisher.get('/api/v1/auth/me/').json()['data']['memberships']
+        self.assertNotIn('commercial.publish', membership['permissions'])
 
     def test_draft_is_private_and_idempotent(self):
         data = {'operation_id': str(uuid4()), **self.draft_data()}
@@ -753,6 +787,24 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
         with transaction.atomic():
             availability.on_audience_ended(self.affiliation, self.owner)
         self.assertEqual(self.closed(), ('CLOSED', 'PERMISSION_WITHDRAWN', None))
+
+    def test_withdrawal_deadline_closes_published_offer_and_preserves_system_actor(self):
+        self.send('post', f'{self.root}/affiliations/{self.affiliation.pk}/withdraw/', {
+            'base_version': self.affiliation.version, 'motivo': 'Solicitud de retiro de afiliación de prueba',
+        }, 202)
+        ended_at = timezone.now() - timedelta(seconds=1)
+        Afiliacion.objects.filter(pk=self.affiliation.pk).update(
+            withdrawal_requested_at=ended_at - timedelta(hours=1), withdrawal_due_at=ended_at,
+        )
+
+        self.assertTrue(vencer_si_corresponde(self.affiliation.pk))
+        self.assertFalse(vencer_si_corresponde(self.affiliation.pk))
+        self.assert_withdrawn()
+        offer = Offer.objects.get(pk=self.offer['id'])
+        self.assertEqual((offer.status, offer.closed_at, offer.closed_by_id), ('CLOSED', ended_at, None))
+        event = Auditoria.objects.get(resource_id=offer.pk, action='CLOSE')
+        self.assertEqual(event.actor_type, 'SYSTEM')
+        self.assertEqual(event.system_rule, REGLA_VENCIMIENTO)
 
     def test_published_data_is_not_replaced_by_later_changes(self):
         Animal.objects.filter(pk=self.animal.pk).update(breed_code='DORPER', sex='MALE')

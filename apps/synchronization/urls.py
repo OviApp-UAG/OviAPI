@@ -1,9 +1,14 @@
 from django.urls import path
+from .download_views import DownloadCollectionView, DownloadConfirmView, DownloadDetailView, DownloadPartView
 from .views import (AuthorizationView, OperationsView, OperationReceiptView, ConflictListView,
     ConflictResolveView, OperationsBatchView, PendingSummaryView, HistoricalReviewListView,
     HistoricalReviewResolveView)
 
 urlpatterns = [
+    path('offline/downloads/', DownloadCollectionView.as_view(), name='offline-downloads'),
+    path('offline/downloads/<uuid:download_id>/', DownloadDetailView.as_view(), name='offline-download-detail'),
+    path('offline/downloads/<uuid:download_id>/parts/<int:part_number>/', DownloadPartView.as_view(), name='offline-download-part'),
+    path('offline/downloads/<uuid:download_id>/confirm/', DownloadConfirmView.as_view(), name='offline-download-confirm'),
     path("sync/authorization/", AuthorizationView.as_view(), name="sync-authorization"),
     path("sync/operations/", OperationsView.as_view(), name="sync-operations"),
     path("sync/batches/", OperationsBatchView.as_view(), name="sync-batches"),

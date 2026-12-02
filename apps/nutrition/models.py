@@ -1,6 +1,7 @@
 import uuid
+from django.conf import settings
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
 from apps.core.base_models import BaseRegistro
 
 
@@ -10,6 +11,21 @@ class NutritionVersion(BaseRegistro):
     ranch = models.ForeignKey('core.Ranch', on_delete=models.PROTECT)
     name = models.CharField(max_length=120)
     active = models.BooleanField(default=True)
+
+    class Meta:
+        abstract = True
+
+
+class ProfessionallyReviewedVersion(NutritionVersion):
+    class Status(models.TextChoices):
+        DRAFT = 'DRAFT', 'Borrador'
+        VALIDATED = 'VALIDATED', 'Validado'
+        REVOKED = 'REVOKED', 'Revocado'
+
+    validated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
+                                     related_name='+')
+    validated_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
 
     class Meta:
         abstract = True
@@ -34,29 +50,30 @@ class IngredientVersion(NutritionVersion):
         ]
 
 
-class NutritionProfileVersion(NutritionVersion):
+class NutritionProfileVersion(ProfessionallyReviewedVersion):
     species = models.CharField(max_length=40)
     category = models.CharField(max_length=40)
     physiological_state = models.CharField(max_length=80)
+    criteria = models.JSONField(default=dict, blank=True)
     source = models.CharField(max_length=1000)
     valid_from = models.DateField()
     valid_until = models.DateField(null=True, blank=True)
+    min_weight_kg = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
+    max_weight_kg = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
     limits = models.JSONField(default=list)
     restrictions = models.JSONField(default=list)
-    status = models.CharField(max_length=12, default='DRAFT')
 
     class Meta:
         app_label = 'core'
         constraints = [models.UniqueConstraint(fields=['identity', 'revision'], name='nutrition_profile_identity_revision')]
 
 
-class FormulaVersion(NutritionVersion):
+class FormulaVersion(ProfessionallyReviewedVersion):
     base = models.CharField(max_length=3, default='TCO')
     profile = models.ForeignKey(NutritionProfileVersion, null=True, blank=True, on_delete=models.PROTECT)
     daily_kg = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
     valid_from = models.DateField(null=True, blank=True)
     valid_until = models.DateField(null=True, blank=True)
-    status = models.CharField(max_length=12, default='DRAFT')
 
     class Meta:
         app_label = 'core'
@@ -85,3 +102,28 @@ class FormulaEvaluation(BaseRegistro):
 
     class Meta:
         app_label = 'core'
+
+
+class DietAssignment(BaseRegistro):
+    class Status(models.TextChoices):
+        ACTIVE = 'ACTIVE', 'Activa'
+        PENDING_REEVALUATION = 'PENDING_REEVALUATION', 'Pendiente de reevaluación'
+        ENDED = 'ENDED', 'Terminada'
+
+    stay = models.ForeignKey('core.EstanciaAnimal', on_delete=models.PROTECT, related_name='diet_assignments')
+    formula = models.ForeignKey(FormulaVersion, on_delete=models.PROTECT, related_name='diet_assignments')
+    daily_kg = models.DecimalField(max_digits=12, decimal_places=6)
+    start_date = models.DateField()
+    end_date = models.DateField(null=True, blank=True)
+    reason = models.CharField(max_length=1000)
+    supersedes = models.OneToOneField('self', on_delete=models.PROTECT, related_name='superseded_by', null=True, blank=True)
+    condition_at_assignment = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        app_label = 'core'
+        indexes = [models.Index(fields=['stay', 'start_date'], name='diet_assignment_stay_start_idx')]
+        constraints = [
+            models.CheckConstraint(condition=Q(daily_kg__gt=0), name='diet_assignment_positive_kg'),
+            models.CheckConstraint(condition=Q(end_date__isnull=True) | Q(end_date__gte=F('start_date')),
+                                   name='diet_assignment_date_order'),
+        ]

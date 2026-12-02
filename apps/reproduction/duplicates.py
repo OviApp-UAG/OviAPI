@@ -191,6 +191,8 @@ def capture_data(review, receipt=None, *, display_names=False):
         'actor_id': review.created_by.public_id if review.created_by_id else None,
         **({'actor_name': review.created_by.nombre if review.created_by_id else None} if display_names else {}),
         'fecha_efectiva': payload.get('fecha_efectiva'),
+        'captured_at': instant(review.captured_at),
+        'motivo_historico': payload.get('motivo_historico'), 'motivo_sin_gestacion': payload.get('motivo_sin_gestacion'),
         'instante_efectivo': _instant_of(payload.get('fecha_efectiva'), payload.get('hora_efectiva')),
         'gestacion_id': payload.get('gestacion_id'), 'responsable_id': payload.get('responsable_id'),
         'evidence_ids': list(payload.get('evidence_ids') or []),
@@ -298,6 +300,7 @@ class _Page:
                 'responsible_name': birth.responsible.nombre,
             } if self.display_names else {}),
             'fecha_efectiva': birth.effective_date, 'instante_efectivo': instant(birth.effective_time),
+            'registration_kind': birth.registration_kind, 'captured_at': instant(birth.captured_at),
             'gestacion_id': birth.pregnancy_id, 'responsable_id': birth.responsible.public_id,
             'evidence_ids': sorted(self.evidence[birth.pk]),
             'crias': offspring,
@@ -431,8 +434,14 @@ def _admit(review, ranch, device_id, capture, authority):
         files = capture_evidence(review.created_by, ranch.pk, values.get('evidence_ids', []), review_id=review.pk)
         # La reserva, si la hubo, se consumió al recibir la captura. El dispositivo es el de
         # quien admite: la operación del alta nace en esta petición.
+        captured_at = review.captured_at
+        if captured_at is None and capture is not None:
+            captured_at = capture.reviewed_capture_at or capture.capture_contrastada_at
+            if captured_at is None and capture.offline_authorization_id is None:
+                captured_at = review.created_at
         return register_birth(review.created_by, ranch, mother, values, device_id, responsible, files,
-                            operation_id=values['operation_id'], resolve_responsible=resolve_person, authority=authority)
+                            operation_id=values['operation_id'], resolve_responsible=resolve_person, authority=authority,
+                            captured_at=captured_at, historical_review=review.institutional_review)
     except ValidationError as exc:
         # La captura ya no puede guardarse tal como se recibió (catálogo, responsable,
         # evidencia o estancia de la madre). Los campos son de la captura, no de esta petición.

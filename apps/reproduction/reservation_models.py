@@ -41,6 +41,7 @@ class BirthReview(BaseRegistro):
     status = models.CharField(max_length=20, default='UNDER_REVIEW')
     reason = models.CharField(max_length=80)
     payload = models.JSONField()
+    captured_at = models.DateTimeField(null=True, blank=True)
     # Primer envío recibido con el que coincide y por qué dato coincidió.
     first_birth = models.ForeignKey('core.Parto', null=True, blank=True, on_delete=models.PROTECT, related_name='duplicate_reviews')
     first_review = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='later_reviews')

@@ -6,7 +6,9 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotAuthenticated, NotFound, PermissionDenied, ValidationError
 
-from apps.accounts.access_policy import PROFILE_CATALOG, PermissionCode, evaluate_access, vinculo_is_active
+from apps.accounts.access_policy import (
+    PROFILE_CATALOG, PermissionCode, effective_vinculo_permissions, evaluate_access, grant_vinculo_permissions, vinculo_is_active,
+)
 from apps.accounts.credentials import DatabaseAccreditationReader
 from apps.accounts.delivery import mask_destination
 from apps.associations.models import Afiliacion
@@ -119,13 +121,18 @@ def without_phone(data):
 def confirm_operation(actor, ranch, kind, values, fingerprint, resource, body):
     if isinstance(resource, RanchOwnerInvitation):
         body = {**body, 'invitation': without_phone(body['invitation'])} if 'invitation' in body else without_phone(body)
+    return _record_operation(actor, ranch, kind, values, fingerprint, resource, body, status='CONFIRMED')
+
+
+def _record_operation(actor, ranch, kind, values, fingerprint, resource, body, *, status, safe_error=None):
     try:
         with transaction.atomic():
             return Operacion.objects.create(
                 **metadata(actor), author=actor, ranch=ranch, kind=kind,
                 operation_id=values['operation_id'], normalized_fingerprint=fingerprint,
-                received_at=timezone.now(), status='CONFIRMED', base_version=values.get('base_version'),
+                received_at=timezone.now(), status=status, base_version=values.get('base_version'),
                 resource_id=resource.pk, resource_version=getattr(resource, 'version', 1), response_data=body,
+                safe_error=safe_error,
             )
     except IntegrityError as exc:
         if getattr(getattr(exc.__cause__, 'diag', None), 'constraint_name', None) != 'uniq_operation_author_operation_id':
@@ -454,10 +461,77 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
 
 
 @transaction.atomic
+def change_member_permissions(actor, ranch_id, member_id, values, request_id):
+    from apps.commercial.availability import PUBLISH_PERMISSION, on_permission_withdrawn
+
+    kind = 'MEMBER_PERMISSIONS_UPDATE'
+    access = allowed(actor, ranch_id, PermissionCode.VINCULO_READ)
+    if access.http_status == 404:
+        raise NotFound()
+    if access.http_status == 401:
+        raise NotAuthenticated()
+    if not access.effective_permissions.intersection(INVITE_PERMISSIONS.values()):
+        raise PermissionDenied()
+    members = Vinculo.objects.filter(ranch_id=ranch_id, scope_type='RANCH')
+    target = members.filter(pk=member_id).first()
+    if target is None:
+        raise NotFound()
+    permission = INVITE_PERMISSIONS.get(target.profile)
+    if permission is None:
+        raise PermissionDenied()
+    require_ranch_access(actor, ranch_id, permission, owner=True)
+    fingerprint, replay = operation_replay(actor, kind, values, [ranch_id, member_id], ranch_id=ranch_id)
+    ranch = lock_ranch(ranch_id)
+    target = members.filter(pk=member_id).first()
+    if target is None:
+        raise NotFound()
+    permission = INVITE_PERMISSIONS.get(target.profile)
+    if permission is None or target.user_id in (actor.pk, ranch.official_owner_id):
+        raise PermissionDenied()
+    if target.profile == 'OWNER' and actor.pk != ranch.official_owner_id:
+        raise PermissionDenied()
+    require_ranch_access(actor, ranch_id, permission, owner=True)
+    if replay is not None:
+        return Operacion.objects.get(author=actor, operation_id=values['operation_id'])
+    try:
+        if not vinculo_is_active(target, timezone.now()):
+            raise StateConflict()
+        assert_version(target, values)
+    except (StateConflict, VersionConflict) as exc:
+        return _record_operation(
+            actor, ranch, kind, values, fingerprint, target, {}, status='CONFLICT',
+            safe_error={'code': exc.default_code},
+        )
+
+    class ChangeAudit:
+        def write(self, *, target_vinculo, action, antes, despues, **kwargs):
+            self.operation = confirm_operation(
+                actor, ranch, kind, values, fingerprint, target_vinculo, member_data(target_vinculo),
+            )
+            audit_snapshot(
+                target_vinculo, action, actor, ranch, self.operation, request_id, despues,
+                before=antes, motivo=values['motivo'],
+            )
+
+    audit = ChangeAudit()
+    try:
+        updated = grant_vinculo_permissions(
+            actor, target, values['permissions'], reason=values['motivo'], audit_writer=audit,
+        )
+    except PermissionError as exc:
+        raise PermissionDenied() from exc
+    if (target.profile == 'OWNER' and PUBLISH_PERMISSION in effective_vinculo_permissions(target)
+            and PUBLISH_PERMISSION not in effective_vinculo_permissions(updated)):
+        on_permission_withdrawn(ranch_id, target.user, actor)
+    return audit.operation
+
+
+@transaction.atomic
 def revoke_member(actor, ranch_id, member_id, values, request_id, *, authorization):
     from apps.accounts.account_lifecycle import revoke_ranch_link
     from apps.accounts.revocation_adapters import REVOCATION_PERMISSIONS
     from apps.accounts.sensitive_action_policy import ActingSessionState
+    from apps.commercial.availability import on_permission_withdrawn
 
     session = authorization.acting_session()
     if (session is None or session.state is not ActingSessionState.ACTIVE
@@ -484,6 +558,8 @@ def revoke_member(actor, ranch_id, member_id, values, request_id, *, authorizati
         authorization=authorization, base_version=values['base_version'],
         record_operation=record, request_id=request_id,
     )
+    if revoked.profile == 'OWNER':
+        on_permission_withdrawn(ranch_id, revoked.user, actor)
     return member_data(revoked)
 
 

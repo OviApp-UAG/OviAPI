@@ -13,18 +13,30 @@ from .models import Animal, EstanciaAnimal, FolioEstancia, Medicion, Faltante, n
 from .parentage import store_parentage
 from .estado_animal import compute_age, AnimalStateValidationError
 from .domain_models import AnimalCatalogValue
-from .completion import registry_status
+from .completion import UNKNOWN_CATALOG_CODES, registry_status
 
 
-def check_catalogs(values):
+CATALOG_VERSION = '1.0'
+
+
+def check_catalogs(values, *, known_only=False):
     for field, kind in [('raza_codigo', 'BREED'), ('color_codigo', 'COLOR')]:
-        if not AnimalCatalogValue.objects.filter(kind=kind, code=values[field], version='1.0', active=True).exists():
+        if field not in values:
+            continue
+        if known_only and values[field] in UNKNOWN_CATALOG_CODES[field]:
+            raise ValidationError({field: 'Indica el dato identificado para completar o editar la ficha.'})
+        if not AnimalCatalogValue.objects.filter(
+            kind=kind, code=values[field], version=CATALOG_VERSION, active=True,
+        ).exists():
             raise ValidationError({field: 'El código no pertenece al catálogo central vigente.'})
 
 
 def register_purchase(actor, ranch, values, *, authority=None, resolve_responsible=require_responsible):
     _advisory_lock('parentage-graph', 'global')
-    check_catalogs(values)
+    # Los códigos reservados expresan desconocimiento explícito, con motivo y responsable.
+    missing = {field for field, code in [('raza_codigo', 'NO_IDENTIFICADA'), ('color_codigo', 'NO_IDENTIFICADO')]
+               if values[field] == code}
+    check_catalogs({field: value for field, value in values.items() if field not in missing}, known_only=True)
     if values['fecha_ingreso'] > ranch_today(ranch):
         raise ValidationError({'fecha_ingreso': 'La fecha no puede ser futura.'})
     owner = require_responsible(ranch.pk, values['propietario_id'])
@@ -44,7 +56,6 @@ def register_purchase(actor, ranch, values, *, authority=None, resolve_responsib
     except AnimalStateValidationError:
         raise ValidationError({'fecha_nacimiento': 'Las fechas de edad deben ser compatibles con el ingreso.'}) from None
     files = evidence_for(ranch.pk, values.get('evidence_ids', []), ['PURCHASE', 'ANIMAL'])
-    missing = set()
     if values['sexo'] == 'UNDETERMINED':
         missing.add('sexo')
     if values.get('peso_actual_kg') is None:

@@ -147,6 +147,28 @@ class CorralsAndWeaningAlertsTests(DesteteBase):
         self.confirmar([self.cria(self.cria_a, peso_kg=20)])
         self.assertEqual(self.client.get(url).json()['data'], [])
 
+    def test_weaning_alert_recognition_and_silence_are_personal(self):
+        url = f'{self.root}/alerts/?tipo=WEANING&animal_id={self.cria_a.pk}'
+        alert, = self.client.get(url).json()['data']
+        acknowledgement = f"{self.root}/alerts/{alert['id']}/acknowledge/"
+        count = AnimalFact.objects.filter(kind='WEANING').count()
+        recognized = self.client.post(acknowledgement, {}, format='json')
+        self.assertEqual(recognized.status_code, 200, recognized.data)
+        self.assertFalse(recognized.json()['data']['silenciado'])
+        silenced = self.client.post(acknowledgement, {'silenciar': True}, format='json')
+        self.assertEqual(silenced.status_code, 200, silenced.data)
+        self.assertTrue(silenced.json()['data']['silenciado'])
+        self.assertEqual(recognized.json()['data']['acknowledged_at'], silenced.json()['data']['acknowledged_at'])
+        self.assertEqual(self.client.get(url).json()['data'], [])
+        self.assertEqual(AnimalFact.objects.filter(kind='WEANING').count(), count)
+
+        worker = usuario('Trabajador responsable')
+        Vinculo.objects.create(user=worker, ranch=self.ranch, scope_type='RANCH', profile='WORKER',
+                               status='ACTIVE', permissions=WORKER_PERMISSIONS, valid_from=timezone.now())
+        client = APIClient()
+        authenticate_client(client, worker)
+        self.assertEqual([item['id'] for item in client.get(url).json()['data']], [alert['id']])
+
 
 class ReferenciaDeDesteteTests(DesteteBase):
     def test_referencia_inicial_de_75_dias_sin_escribir(self):

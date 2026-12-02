@@ -745,10 +745,13 @@ def _actualizar_acuse_de_baja(solicitud_baja, *, ambito, actor, regla, motivo, o
 def _terminar(afiliacion, solicitud_baja, *, ended_at, actor, regla, motivo, operacion):
     """Pasa a ENDED, resuelve la baja, cierra trámites y congela el expediente, en la
     transacción en curso y con los bloqueos de ``_bloquear`` ya tomados."""
+    from apps.commercial.availability import on_audience_ended
+
     ambito = ambito_asociacion(afiliacion.association_id)
     antes_a, version_a = _foto(afiliacion, CAMPOS_AFILIACION), afiliacion.version
     afiliacion.status, afiliacion.ended_at = 'ENDED', ended_at
     _guardar(afiliacion, ['status', 'ended_at'], actor)
+    on_audience_ended(afiliacion, actor, regla=regla)
     antes_s, version_s = _foto(solicitud_baja, CAMPOS_SOLICITUD), solicitud_baja.version
     solicitud_baja.status = 'APPROVED'
     solicitud_baja.resolved_at = ended_at

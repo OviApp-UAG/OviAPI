@@ -12,6 +12,8 @@ from django.db.models import Q
 from apps.core.base_models import BaseRegistro
 
 SHA256_REGEX = r'^[0-9a-f]{64}$'
+NUTRITION_PROFILE_REVIEW = 'NUTRITION_PROFILE_REVIEW'
+NUTRITION_FORMULA_REVIEW = 'NUTRITION_FORMULA_REVIEW'
 
 
 class EvidenceFile(BaseRegistro):
@@ -94,6 +96,12 @@ class EvidenceLink(BaseRegistro):
     birth = models.ForeignKey(
         'core.Parto', on_delete=models.PROTECT, null=True, blank=True, related_name='evidence_links',
     )
+    profile_version = models.ForeignKey(
+        'core.NutritionProfileVersion', on_delete=models.PROTECT, null=True, blank=True, related_name='evidence_links',
+    )
+    formula_version = models.ForeignKey(
+        'core.FormulaVersion', on_delete=models.PROTECT, null=True, blank=True, related_name='evidence_links',
+    )
     linked_at = models.DateTimeField()
     unlinked_at = models.DateTimeField(null=True, blank=True)
     replaces_link = models.ForeignKey(
@@ -105,9 +113,18 @@ class EvidenceLink(BaseRegistro):
         app_label = 'core'
         constraints = [
             models.CheckConstraint(
-                condition=(Q(animal__isnull=False) & Q(birth__isnull=True))
-                | (Q(animal__isnull=True) & Q(birth__isnull=False)),
+                condition=(Q(profile_version__isnull=True, formula_version__isnull=True)
+                           & ~Q(purpose__in=(NUTRITION_PROFILE_REVIEW, NUTRITION_FORMULA_REVIEW))
+                           & (Q(animal__isnull=False, birth__isnull=True) | Q(animal__isnull=True, birth__isnull=False)))
+                | (Q(animal__isnull=True, birth__isnull=True, profile_version__isnull=False, formula_version__isnull=True,
+                     purpose=NUTRITION_PROFILE_REVIEW))
+                | (Q(animal__isnull=True, birth__isnull=True, profile_version__isnull=True, formula_version__isnull=False,
+                     purpose=NUTRITION_FORMULA_REVIEW)),
                 name='evidencelink_un_solo_destino',
+            ),
+            models.UniqueConstraint(
+                fields=['file'], condition=Q(purpose__in=(NUTRITION_PROFILE_REVIEW, NUTRITION_FORMULA_REVIEW)),
+                name='uniq_evidencelink_nutricion_archivo',
             ),
             models.UniqueConstraint(
                 fields=['file', 'animal'], condition=Q(animal__isnull=False, unlinked_at__isnull=True),

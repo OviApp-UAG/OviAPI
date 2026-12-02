@@ -730,13 +730,16 @@ def _grant_vinculo_permissions_atomic(
     from apps.core.models import Vinculo
 
     target_pk = target_vinculo.pk
-    # target_pk is resolved from Vinculo before target.user_id is known; account activity
-    # (is_active/status) is checked globally in authentication and this grant filter, so User
-    # does not need a cross-table lock.
+    # The caller may already hold the ranch and its links. Lock the delegator
+    # only in the target scope to keep the same order across concurrent writes.
     locked_vinculos = list(
         Vinculo.objects.filter(
             Q(pk=target_pk)
-            | Q(user=actor, user__is_active=True, user__status="ACTIVE")
+            | Q(
+                user=actor, user__is_active=True, user__status="ACTIVE",
+                scope_type=target_vinculo.scope_type, ranch_id=target_vinculo.ranch_id,
+                association_id=target_vinculo.association_id,
+            )
         ).select_for_update(of=("self",)).order_by("id")
     )
     locked_target = next((link for link in locked_vinculos if link.pk == target_pk), None)
@@ -820,12 +823,15 @@ def _grant_vinculo_permissions_atomic(
         "permissions": list(target_vinculo.permissions or []),
         "profile_version": target_vinculo.profile_version,
     }
-    target_vinculo.permissions = list(requested)
+    target_vinculo.permissions = sorted(permission.value for permission in requested)
     if profile_version is not None:
         target_vinculo.profile_version = profile_version
     target_vinculo.access_revision = getattr(target_vinculo, "access_revision", 1) + 1
     target_vinculo.version = before_version + 1
-    target_vinculo.save(update_fields=["permissions", "profile_version", "access_revision", "version", "updated_at"])
+    target_vinculo.updated_by = actor
+    target_vinculo.save(update_fields=[
+        "permissions", "profile_version", "access_revision", "version", "updated_by", "updated_at",
+    ])
 
     despues = {
         "permissions": list(target_vinculo.permissions or []),

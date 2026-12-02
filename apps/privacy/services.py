@@ -185,13 +185,17 @@ def resolve_request(*, row_id, actor, values, request_id=None):
         changes = values['changes']
         if values.get('fields') and set(changes) - set(values['fields']):
             raise ValidationError({'changes': 'Hay cambios fuera del alcance aprobado.'})
+        changed_contacts = {field for field in ('phone', 'email')
+                            if field in changes and changes[field] != getattr(target, field)}
         for field, value in changes.items():
             setattr(target, field, value)
-            if field in ('phone', 'email'):
+            if field in changed_contacts:
                 setattr(target, field + '_verified', False)
                 setattr(target, field + '_verified_at', None)
         target.version += 1
         target.save()
+        if changed_contacts:
+            revoke_subject_sessions(target)
         resolution_data['fields'] = sorted(changes)
     elif approved and treatment == 'BLOCK_ACCOUNT':
         if target.status == 'CLOSED':

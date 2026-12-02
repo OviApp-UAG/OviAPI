@@ -9,10 +9,24 @@
   la que ya tenía para que la versión nueva rija solo nacimientos futuros.
 - El detalle de destete enlaza el hecho de destete con su peso, destino y fecha prevista.
 """
+from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
 from apps.core.base_models import BaseRegistro
+
+
+class WeaningAlertAcknowledgement(models.Model):
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    ranch = models.ForeignKey('core.Ranch', on_delete=models.PROTECT)
+    alert_id = models.UUIDField()
+    acknowledged_at = models.DateTimeField(auto_now_add=True)
+    silenced = models.BooleanField(default=False)
+
+    class Meta:
+        app_label = 'core'
+        constraints = [models.UniqueConstraint(fields=['recipient', 'ranch', 'alert_id'],
+                                               name='weaning_alert_recipient_unique')]
 
 
 class WeaningReference(BaseRegistro):

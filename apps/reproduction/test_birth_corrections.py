@@ -9,6 +9,7 @@ from rest_framework.test import APIClient
 
 from apps.accounts.access_policy import PermissionCode
 from apps.accounts.test_helpers import authenticate_client
+from apps.animals.domain_models import AnimalCatalogValue, ParentageChangeRequest
 from apps.animals.models import Animal, EstanciaAnimal, Medicion
 from apps.associations.models import Afiliacion, Association
 from apps.auditing.models import Auditoria
@@ -186,12 +187,12 @@ class InstitutionalBirthCorrectionTests(BaseParto, TestCase):
         )
         return reviewer, client
 
-    def create_birth(self, folio):
+    def create_birth(self, folio, **child_values):
         self.birth_sequence += 1
         affiliation_active = self.affiliation.status == 'ACTIVE'
         if affiliation_active:
             Afiliacion.objects.filter(pk=self.affiliation.pk).update(status='ENDED', ended_at=timezone.now())
-        body = self.cuerpo([ficha(folio)], fecha_efectiva=f'2026-11-{10 + self.birth_sequence:02d}')
+        body = self.cuerpo([ficha(folio, **child_values)], fecha_efectiva=f'2026-11-{10 + self.birth_sequence:02d}')
         result = self.confirmar(body)
         birth = Parto.objects.get(pk=result['data']['id'])
         if affiliation_active:
@@ -200,6 +201,34 @@ class InstitutionalBirthCorrectionTests(BaseParto, TestCase):
             self.affiliation.refresh_from_db()
             birth.refresh_from_db()
         return birth
+
+    def test_completing_protected_catalog_fields_reuses_the_resolvable_birth_workflow(self):
+        AnimalCatalogValue.objects.create(kind='COLOR', code='NO_IDENTIFICADO', version='1.0', label='No identificado')
+        missing = {'field': 'color_codigo', 'motivo': 'Color pendiente de confirmar en campo.',
+                   'responsable_id': str(self.duena.public_id)}
+        birth = self.create_birth('CRIA-COLOR', sexo='UNDETERMINED', color_codigo='NO_IDENTIFICADO', faltantes=[missing])
+        child = birth.crias.get().animal
+        self.assertEqual(child.registry_status, 'PROVISIONAL')
+        completion = self.client.post(f'{self.raiz}/animals/{child.pk}/completions/', {
+            'operation_id': str(uuid4()), 'base_version': child.version, 'values': {'sexo': 'FEMALE'},
+            'motivo': 'Color corroborado por el responsable de campo.',
+        }, format='json')
+        self.assertEqual(completion.status_code, 409, completion.content)
+        self.assertEqual(completion.json()['error']['code'], 'STATE_CONFLICT')
+        self.assertFalse(ParentageChangeRequest.objects.exists())
+        proposal = self.request_body(birth)
+        proposal['proposed_changes'] = [{'field': 'crias', 'value': [
+            {'animal_id': str(child.pk), 'base_version': child.version, 'color_codigo': 'BLANCO', 'sexo': 'FEMALE'},
+        ]}]
+        created = self.client.post(f'{self.raiz}/correction-requests/', proposal, format='json')
+        self.assertEqual(created.status_code, 201, created.content)
+        decision, _ = self.resolve(created.json()['data'], birth, 'APPROVE')
+        self.assertEqual(decision.status_code, 200, decision.content)
+        child.refresh_from_db()
+        self.assertEqual(child.color_code, 'BLANCO')
+        self.assertEqual(child.sex, 'FEMALE')
+        self.assertEqual(child.registry_status, 'EVIDENCE_PENDING')
+        self.assertEqual(child.faltantes.get(field='color_codigo').status, 'RESOLVED')
 
     def request_body(self, birth, *, operation_id=None, resource_version=None, value='2026-11-09', reason=None):
         return {

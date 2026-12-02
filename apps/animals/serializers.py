@@ -52,9 +52,23 @@ class CompletionValues(StrictSerializer):
     madre = ParentInput(required=False)
     padre = ParentInput(required=False)
     sexo = serializers.ChoiceField(choices=['MALE', 'FEMALE'], required=False)
+    raza_codigo = StrictCharField(max_length=40, required=False)
+    color_codigo = StrictCharField(max_length=40, required=False)
     peso_actual_kg = StrictNumber(max_digits=6, decimal_places=2, min_value=0.01, max_value=9999.99, required=False)
     fecha_peso = StrictDate(required=False)
     edad = AgeInput(required=False)
+
+    def to_internal_value(self, data):
+        if isinstance(data, list):
+            normalized = {}
+            for item in data:
+                if not isinstance(item, dict) or item.keys() != {'field', 'value'} or not isinstance(item['field'], str):
+                    raise serializers.ValidationError('Cada dato requiere field y value.')
+                if item['field'] in normalized:
+                    raise serializers.ValidationError('Indica cada campo una sola vez.')
+                normalized[item['field']] = item['value']
+            data = normalized
+        return super().to_internal_value(data)
 
     def validate(self, values):
         if not values:
@@ -77,12 +91,34 @@ class EffectiveInput(Command):
     motivo = NameField(required=False, min_length=10, max_length=1000)
 
 
+class AssessmentMeasurementInput(StrictSerializer):
+    tipo = serializers.ChoiceField(choices=['WEIGHT', 'TESTICULAR_CIRCUMFERENCE'])
+    valor = StrictNumber(max_digits=6, decimal_places=2, min_value=0.01, max_value=9999.99)
+    unidad = serializers.ChoiceField(choices=['kg', 'cm'])
+    fecha_efectiva = StrictDate()
+    responsable_id = UUID4Field()
+
+    def validate(self, values):
+        unit = 'kg' if values['tipo'] == 'WEIGHT' else 'cm'
+        if values['unidad'] != unit:
+            raise serializers.ValidationError({'unidad': 'La unidad no corresponde al tipo de medición.'})
+        return values
+
+
+class AssessmentMeasurementField(serializers.Field):
+    def to_internal_value(self, value):
+        # Se conservan las referencias de las capturas anteriores al contrato tipado.
+        if isinstance(value, str):
+            return UUID4Field().run_validation(value)
+        return AssessmentMeasurementInput().run_validation(value)
+
+
 class AssessmentInput(EffectiveInput):
     resultado = serializers.ChoiceField(choices=['FIT', 'UNFIT', 'REEVALUATION_REQUIRED', 'NOT_EVALUATED'])
     protocolo_ref = NameField(min_length=1, max_length=1000)
     observaciones = NameField(min_length=1, max_length=2000)
     evidence_ids = serializers.ListField(child=UUID4Field(), max_length=20, required=False)
-    mediciones = serializers.ListField(child=UUID4Field(), max_length=20, required=False)
+    mediciones = serializers.ListField(child=AssessmentMeasurementField(), max_length=20, required=False)
     proxima_revision = StrictDate(required=False, allow_null=True)
 
 
@@ -107,7 +143,7 @@ class MissingInput(StrictSerializer):
 
 class PurchaseMissingInput(MissingInput):
     # Solo los datos que la ficha de compra admite dejar pendientes (REGLAS 5.1).
-    field = serializers.ChoiceField(choices=['sexo', 'peso_actual_kg', 'evidence_ids', 'edad'])
+    field = serializers.ChoiceField(choices=['sexo', 'raza_codigo', 'color_codigo', 'peso_actual_kg', 'evidence_ids', 'edad'])
 
 
 class AnimalPurchaseInput(Command):
@@ -128,7 +164,7 @@ class AnimalPurchaseInput(Command):
     padre = ParentInput(required=False)
     situacion_lactancia = serializers.ChoiceField(choices=['NURSING', 'ENDED_BY_WEANING', 'NO_ACTIVE_OFFSPRING_REVIEW', 'NO_CYCLE'], required=False, allow_null=True)
     evidence_ids = serializers.ListField(child=UUID4Field(), required=False, max_length=20)
-    faltantes = serializers.ListField(child=PurchaseMissingInput(), required=False, max_length=4)
+    faltantes = serializers.ListField(child=PurchaseMissingInput(), required=False, max_length=6)
 
     def validate(self, values):
         fields = [item['field'] for item in values.get('faltantes', [])]
@@ -139,6 +175,20 @@ class AnimalPurchaseInput(Command):
             raise serializers.ValidationError('Usa nacimiento exacto o estimación completa, sin mezclarlos.')
         if (values.get('peso_actual_kg') is None) != (values.get('fecha_peso') is None):
             raise serializers.ValidationError('Aporta peso y fecha juntos.')
+        return values
+
+
+class AnimalEditInput(Command):
+    base_version = BaseVersionField()
+    raza_codigo = StrictCharField(max_length=40, required=False)
+    color_codigo = StrictCharField(max_length=40, required=False)
+    observaciones = StrictCharField(max_length=1000, required=False, allow_blank=True, allow_null=True)
+
+    def validate(self, values):
+        if not {'raza_codigo', 'color_codigo', 'observaciones'} & values.keys():
+            raise serializers.ValidationError('Indica al menos un dato editable de la ficha.')
+        if 'observaciones' in values and values['observaciones'] is None:
+            values['observaciones'] = ''
         return values
 
 

@@ -74,6 +74,21 @@ class PrivacyRequestAPITests(TestCase):
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(PrivacyRequest.objects.count(), 2)
 
+    def test_approved_contact_rectification_requires_fresh_verification_and_revokes_sessions(self):
+        created = self.client.post(API, self.payload(request_type='RECTIFICATION'), format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+        resolution = self.gov_client.post(API + f"{created.data['data']['id']}/resolve/", {
+            'operation_id': str(uuid4()), 'base_version': 1, 'decision': 'APPROVED',
+            'motivo': 'Cambio autorizado tras validar el expediente.', 'exception_validated': False,
+            'changes': {'email': 'rectified@example.test'},
+        }, format='json')
+        self.assertEqual(resolution.status_code, 200, resolution.data)
+        self.owner.refresh_from_db()
+        self.owner_session.refresh_from_db()
+        self.assertEqual(self.owner.email, 'rectified@example.test')
+        self.assertFalse(self.owner.email_verified)
+        self.assertEqual(self.owner_session.status, 'REVOKED')
+
     def test_receipt_idempotency_contact_claim_is_not_identity_and_foreign_detail_is_hidden(self):
         payload = self.payload(request_type='CANCELLATION', contact_claim='new-contact@example.test')
         created = self.client.post(API, payload, format='json')

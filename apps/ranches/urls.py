@@ -2,7 +2,7 @@ from django.urls import path
 
 from .serializers import OptionalReasonOperation, ReasonOperation
 from .views import (
-    CoOwnerRevokeView, InvitationActionView, OwnInvitationsView, RanchCollectionView, RanchDetailView,
+    CoOwnerRevokeView, InvitationActionView, MemberPermissionsView, OwnInvitationsView, RanchCollectionView, RanchDetailView,
     RanchInvitationsView, RanchMembersView,
 )
 from .views import PermissionProfilesView
@@ -12,6 +12,10 @@ urlpatterns = [
     path('ranches/', RanchCollectionView.as_view(), name='ranch-list'),
     path('ranches/<uuid:ranch_id>/', RanchDetailView.as_view(), name='ranch-detail'),
     path('ranches/<uuid:ranch_id>/members/', RanchMembersView.as_view(), name='ranch-members'),
+    path(
+        'ranches/<uuid:ranch_id>/members/<uuid:member_id>/permissions/',
+        MemberPermissionsView.as_view(), name='ranch-member-permissions',
+    ),
     path('ranches/<uuid:ranch_id>/members/<uuid:member_id>/revoke/', CoOwnerRevokeView.as_view(), name='ranch-member-revoke'),
     path('ranches/<uuid:ranch_id>/invitations/', RanchInvitationsView.as_view(), name='ranch-invitations'),
     path(

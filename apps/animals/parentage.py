@@ -32,7 +32,8 @@ def visible_parent_stay(actor, parent_id, preferred_ranch_id):
     return None
 
 
-def store_parentage(actor, ranch, animal, role, value, *, initial=False, authority=None, reviewed_request=None):
+def store_parentage(actor, ranch, animal, role, value, *, initial=False, authority=None, reviewed_request=None,
+                    source_pregnancy=None):
     """El llamador aporta autorización, operación y TX. Serializa el grafo completo."""
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('La filiación se escribe dentro de una transacción.')
@@ -92,7 +93,7 @@ def store_parentage(actor, ranch, animal, role, value, *, initial=False, authori
     row = Parentage.objects.create(
         **metadata(actor), animal=child, ranch=ranch, role=role, kind=value['tipo'],
         parent_id=parent_id, external_parent_id=external_id,
-        certainty=value['certeza'], reason=value.get('motivo', ''),
+        certainty=value['certeza'], reason=value.get('motivo', ''), source_pregnancy=source_pregnancy,
         review_required=result['resultado'] == 'REVIEW', review_reasons=result['motivos'],
     )
     row.evidence.set(files)

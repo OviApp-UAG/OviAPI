@@ -2,7 +2,8 @@
 from datetime import datetime, time, timedelta
 from collections import defaultdict
 from zoneinfo import ZoneInfo
-from django.db.models import Q
+from django.db.models import Case, F, Q, When
+from django.db.models.functions import TruncDate
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.exceptions import APIException
@@ -16,6 +17,18 @@ from .estado_animal import animal_dimensions
 from .inventario import inventory_at, reconcile
 from .models import FolioEstancia
 from .movement_models import TransferProposalMember
+
+
+def _gestations_at(ranch, cut):
+    no_events = Q(diagnosis_event__isnull=True, breeding_event__isnull=True)
+    return Gestacion.objects.filter(ranch=ranch).select_related('breeding_event', 'diagnosis_event').filter(
+        Q(diagnosis_event__effective_date__lte=cut) | Q(breeding_event__effective_date__lte=cut)
+        | (no_events & Q(created_at__date__lte=cut)),
+    ).annotate(projection_date=Case(
+        When(diagnosis_event__effective_date__lte=cut, then=F('diagnosis_event__effective_date')),
+        When(breeding_event__effective_date__lte=cut, then=F('breeding_event__effective_date')),
+        default=TruncDate('created_at'),
+    )).order_by('projection_date', 'created_at', 'pk')
 
 
 def pending_transfers(ranch_id, cut, zone):
@@ -94,9 +107,7 @@ class ProjectionContext:
             self.birth_by_child[child.animal_id] = child
         for child in CriaParto.objects.filter(animal_id__in=identities).exclude(birth__status='ANNULLED').select_related('birth'):
             self.birth_by_child[child.animal_id] = child
-        for pregnancy in Gestacion.objects.filter(ranch=ranch).filter(
-            Q(diagnosis_event__effective_date__lte=cut) | Q(diagnosis_event__isnull=True, created_at__date__lte=cut),
-        ).order_by('created_at'):
+        for pregnancy in _gestations_at(ranch, cut):
             self.gestations[pregnancy.mother_id] = pregnancy
         cutoff = datetime.combine(cut + timedelta(days=1), time.min, ZoneInfo(ranch.timezone))
         for folio in FolioEstancia.objects.filter(estancia__in=stays, valid_from__lt=cutoff).exclude(status='ANNULLED').filter(
@@ -142,9 +153,8 @@ def state_input(stay, cut, context=None):
     pending = context.pending if context is not None else pending_transfers(stay.ranch_id, cut, stay.ranch.timezone)
     if inventory == 'ACTIVE' and animal.pk in pending:
         inventory = 'TRANSFER_PENDING'
-    pregnancy = context.gestations.get(animal.pk) if context is not None else Gestacion.objects.filter(mother=animal, ranch=stay.ranch).filter(
-        Q(diagnosis_event__effective_date__lte=cut) | Q(diagnosis_event__isnull=True, created_at__date__lte=cut),
-    ).order_by('-created_at').first()
+    pregnancy = (context.gestations.get(animal.pk) if context is not None
+                 else _gestations_at(stay.ranch, cut).filter(mother=animal).last())
     gestation = pregnancy.status if pregnancy else 'NO_DIAGNOSIS'
     ended_by_birth = pregnancy is not None and (pregnancy.pk in context.pregnancies_with_birth if context is not None else pregnancy.partos.filter(effective_date__lte=cut).exclude(status='ANNULLED').exists())
     if ended_by_birth:
@@ -153,6 +163,8 @@ def state_input(stay, cut, context=None):
         gestation = 'CONFIRMED'
     if pregnancy and gestation == 'ENDED_BY_LOSS' and pregnancy.ended_at and pregnancy.ended_at.date() > cut:
         gestation = 'CONFIRMED'
+    if pregnancy and pregnancy.diagnosis_event and pregnancy.diagnosis_event.effective_date > cut and not ended_by_birth:
+        gestation = 'EXPOSED'
     sanitary = 'NO_ALERT'
     for fact in facts:
         if fact.kind == 'ISOLATION':
@@ -181,7 +193,8 @@ def state_input(stay, cut, context=None):
                     missing = False
             children.append({'estado_inventario': 'DEAD' if dead else 'EXITED' if exited else 'MISSING' if missing else 'ACTIVE',
                              'destetada': any(f.kind == 'WEANING' for f in child_facts)})
-    assessment = [{'id': str(e.pk), 'fecha': e.effective_date, 'resultado': e.result, 'version': e.version}
+    assessment = [{'id': str(e.pk), 'fecha': e.effective_date, 'hora': e.effective_time, 'registrada': e.created_at,
+                   'resultado': e.result, 'version': e.version}
                   for e in (context.assessments[animal.pk] if context is not None else ReproductiveAssessment.objects.filter(animal=animal, stay__ranch=stay.ranch, annulled=False, effective_date__lte=cut))]
     estimated = None
     if snapshot is None and animal.estimation_date:
@@ -259,6 +272,7 @@ def inventory_rows(actor, ranch_id, cut, filters):
     context = ProjectionContext(stays, cut)
     for stay in stays:
         detail = animal_data(stay, cut, context)
+        detail['fecha_ingreso'] = stay.entry_date.isoformat()
         details[str(stay.animal_id)] = detail
         row = {'estancia_id': str(stay.pk), 'animal_id': str(stay.animal_id), 'rancho_id': str(ranch.pk),
                'entrada': stay.entry_date, 'motivo_entrada': stay.entry_reason, 'estado_registro': detail['estado_registro'],

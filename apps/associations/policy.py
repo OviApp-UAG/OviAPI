@@ -82,7 +82,8 @@ def exigir_cuenta_activa(usuario):
 
 
 def _evaluar(usuario, ambito, permiso, ahora, **contexto):
-    return evaluate_access(usuario, ambito, permiso, now=ahora, accreditation_reader=LectorInstitucional(ahora), **contexto)
+    lector = LectorInstitucional(ahora, permitir_suspendida=permiso is PERMISO_REVISION)
+    return evaluate_access(usuario, ambito, permiso, now=ahora, accreditation_reader=lector, **contexto)
 
 
 def _exigir(usuario, ambito, permiso, ahora, **contexto):
@@ -278,12 +279,13 @@ def en_ambito_delegado(usuario, asociacion_id, rancho_id, ahora=None, *, permiti
 
 
 class LectorInstitucional:
-    def __init__(self, ahora):
+    def __init__(self, ahora, *, permitir_suspendida=False):
         self.ahora = ahora
+        self.permitir_suspendida = permitir_suspendida
 
     def is_verified(self, actor, scope):
         if scope.kind is ScopeKind.RANCH:
             return DatabaseAccreditationReader().is_verified(actor, scope)
         if scope.kind is ScopeKind.ASSOCIATION:
-            return bool(ranchos_asignados(actor, scope.id, self.ahora))
+            return bool(ranchos_asignados(actor, scope.id, self.ahora, permitir_suspendida=self.permitir_suspendida))
         return False

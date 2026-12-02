@@ -2,6 +2,7 @@ from rest_framework import serializers
 from apps.accounts.serializers import NameField, StrictCharField, StrictSerializer
 from apps.core.domain import Command, UUID4Field, PositiveInteger, StrictDate, StrictNumber
 from apps.core.versioning import BaseVersionField
+from .applicability import DIMENSIONS
 
 
 def number(**kwargs):
@@ -62,21 +63,49 @@ class RestrictionInput(StrictSerializer):
         return values
 
 
+class ProfileCriteriaInput(StrictSerializer):
+    sexo = serializers.ChoiceField(choices=sorted(DIMENSIONS['sexo']), required=False)
+    gestacion = serializers.ChoiceField(choices=sorted(DIMENSIONS['gestacion']), required=False)
+    lactancia = serializers.ChoiceField(choices=sorted(DIMENSIONS['lactancia']), required=False)
+    sanidad = serializers.ChoiceField(choices=sorted(DIMENSIONS['sanidad']), required=False)
+
+
 class ProfileInput(Command):
     nombre = NameField(min_length=2, max_length=120)
     especie = StrictCharField(max_length=40)
     categoria = StrictCharField(max_length=40)
     situacion_fisiologica = StrictCharField(max_length=80)
+    criterios = ProfileCriteriaInput(required=False)
     fuente = NameField(min_length=1, max_length=1000)
     vigencia_desde = StrictDate()
+    vigencia_hasta = StrictDate(allow_null=True, required=False)
+    peso_desde_kg = StrictNumber(max_digits=12, decimal_places=6, min_value=0.000001, allow_null=True, required=False)
+    peso_hasta_kg = StrictNumber(max_digits=12, decimal_places=6, min_value=0.000001, allow_null=True, required=False)
     limites = serializers.ListField(child=LimitInput(), min_length=1, max_length=50)
     restricciones_ingredientes = serializers.ListField(child=RestrictionInput(), required=False, max_length=100)
 
     def validate(self, values):
+        criteria = values.get('criterios', {})
+        label = values['situacion_fisiologica']
+        for key in ('gestacion', 'lactancia', 'sanidad'):
+            if label in DIMENSIONS[key] and key in criteria and criteria[key] != label:
+                raise serializers.ValidationError({'criterios': 'La situación y el criterio de la misma dimensión se contradicen.'})
+        maternal = ('gestacion' in criteria or 'lactancia' in criteria
+                    or label in DIMENSIONS['gestacion'] or label in DIMENSIONS['lactancia'])
+        if maternal and criteria.get('sexo') == 'MALE':
+            raise serializers.ValidationError({'criterios': 'Los estados de gestación y lactancia materna corresponden a hembras.'})
+        if (criteria.get('gestacion', label) == 'NO_DIAGNOSIS'
+                and criteria.get('lactancia', label) == 'NURSING'):
+            raise serializers.ValidationError({'criterios': 'La lactancia exige aclarar la situación gestacional para este alcance.'})
         codes = [item['nutriente_codigo'] for item in values['limites']]
         ids = [item['ingrediente_id'] for item in values.get('restricciones_ingredientes', [])]
         if len(set(codes)) != len(codes) or len(set(ids)) != len(ids):
             raise serializers.ValidationError('No repitas límites ni restricciones.')
+        if values.get('vigencia_hasta') and values['vigencia_desde'] > values['vigencia_hasta']:
+            raise serializers.ValidationError({'vigencia_hasta': 'La vigencia está invertida.'})
+        low, high = values.get('peso_desde_kg'), values.get('peso_hasta_kg')
+        if low is not None and high is not None and low > high:
+            raise serializers.ValidationError({'peso_hasta_kg': 'El rango de peso está invertido.'})
         return values
 
 
@@ -92,7 +121,7 @@ class FormulaInput(Command):
     ingredientes = serializers.ListField(child=ComponentInput(), min_length=1, max_length=100)
     perfil_id = UUID4Field(allow_null=True, required=False)
     perfil_version = PositiveInteger(min_value=1, allow_null=True, required=False)
-    cantidad_diaria_kg = number(min_value=0.000001, required=False, allow_null=True)
+    cantidad_diaria_kg = StrictNumber(max_digits=12, decimal_places=6, min_value=0.000001, required=False, allow_null=True)
     vigencia_desde = StrictDate(required=False, allow_null=True)
     vigencia_hasta = StrictDate(required=False, allow_null=True)
     base_version = BaseVersionField(required=False)
@@ -121,3 +150,39 @@ class EvaluationInput(Command):
     perfil_id = UUID4Field()
     perfil_version = PositiveInteger(min_value=1)
     sustituciones = serializers.ListField(child=SubstitutionInput(), required=False, max_length=100)
+    fecha_aplicacion = StrictDate(required=False)
+
+
+class ProfileValidationInput(Command):
+    base_version = PositiveInteger(min_value=1)
+    evidence_ids = serializers.ListField(child=UUID4Field(), max_length=100)
+    motivo = NameField(min_length=10, max_length=1000)
+
+
+class FormulaValidationInput(ProfileValidationInput):
+    evaluation_id = UUID4Field()
+    evaluation_version = PositiveInteger(min_value=1)
+
+
+class NutritionRevocationInput(Command):
+    base_version = PositiveInteger(min_value=1)
+    motivo = NameField(min_length=10, max_length=1000)
+
+
+class ProfileRevisionInput(ProfileInput):
+    base_version = PositiveInteger(min_value=1)
+    motivo = NameField(min_length=10, max_length=1000)
+
+
+class DietAssignmentInput(Command):
+    formula_id = UUID4Field()
+    formula_version = PositiveInteger(min_value=1)
+    cantidad_diaria_kg = StrictNumber(max_digits=12, decimal_places=6, min_value=0.000001)
+    fecha_inicio = StrictDate()
+    fecha_fin = StrictDate(allow_null=True, required=False)
+    motivo = NameField(min_length=10, max_length=1000)
+
+    def validate(self, values):
+        if values.get('fecha_fin') and values['fecha_inicio'] > values['fecha_fin']:
+            raise serializers.ValidationError({'fecha_fin': 'El período de asignación está invertido.'})
+        return values

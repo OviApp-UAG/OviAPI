@@ -4,11 +4,13 @@ from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from apps.accounts.access_policy import PermissionCode
 from apps.core.domain import DomainAPIView, actor_stay, metadata, ranch_today, require_access, write_operation, evidence_for
+from apps.core.pagination import StrictPageNumberPagination
 from apps.core.responses import request_id_for
 from apps.ranches.models import Ranch
 from apps.ranches.services import audit_snapshot
 from . import serializers as inputs
 from .domain_models import ExternalAncestor
+from .models import normalize_folio
 from .movement_models import TransferProposalMember
 from .parentage import genealogy
 from .projections import inventory_rows, permitted_detail, detail_visibility
@@ -87,7 +89,8 @@ class InventoryView(DomainAPIView):
 
 
 class AnimalCollectionView(InventoryView):
-    ordering = {'created_at': 'created_at', 'folio': 'folio', 'fecha_nacimiento': 'fecha_nacimiento'}
+    ordering = {'created_at': 'created_at', 'folio': 'folio', 'fecha_nacimiento': 'fecha_nacimiento',
+                'fecha_ingreso': 'fecha_ingreso'}
 
     def post(self, request, ranch_id):
         from .registration import register_purchase
@@ -108,10 +111,29 @@ class AnimalCollectionView(InventoryView):
         _, details, summary = inventory_rows(request.user, ranch_id, cut, values)
         visibility = detail_visibility(request.user, ranch_id)
         rows = [permitted_detail(request.user, ranch_id, details[identity], visibility) for identity in summary['animales']]
-        return self.list_page(rows)
+        ordering = request.query_params.get('ordering', 'folio')
+        field = self.ordering.get(ordering.lstrip('-'), 'folio')
+        present = [row for row in rows if row[field] is not None]
+        missing = [row for row in rows if row[field] is None]
+        present.sort(key=lambda row: normalize_folio(row['folio']) if field == 'folio' else row[field],
+                     reverse=ordering.startswith('-'))
+        # El inventario entrega IDs ascendentes y el ordenamiento estable conserva el desempate.
+        paginator = StrictPageNumberPagination()
+        page = paginator.paginate_queryset(present + missing, request, view=self)
+        response = paginator.get_paginated_response(page)
+        response.data['meta']['fecha_corte'] = cut.isoformat()
+        return response
 
 
 class AnimalDetailView(DomainAPIView):
+    def patch(self, request, ranch_id, animal_id):
+        from .editing import edit_animal
+        values = self.input(inputs.AnimalEditInput)
+        result = edit_animal(request.user, ranch_id, animal_id, values, request_id_for(request))
+        if isinstance(result, dict):
+            result = permitted_detail(request.user, ranch_id, result)
+        return Response(result)
+
     def get(self, request, ranch_id, animal_id):
         from .completion import ficha_detail
         stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ)

@@ -6,6 +6,7 @@ from apps.core.base_models import BaseRegistro
 class TreatmentBatch(BaseRegistro):
     ranch = models.ForeignKey('core.Ranch', on_delete=models.PROTECT)
     effective_date = models.DateField()
+    effective_hour = models.CharField(max_length=32, blank=True, default='')
     responsible = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
 
     class Meta:

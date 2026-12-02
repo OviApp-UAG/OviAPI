@@ -178,7 +178,13 @@ def latest_aptitude(evaluaciones, fecha_consulta=None):
                and not e.get("anulada") and (fecha_consulta is None or e["fecha"] <= fecha_consulta)]
     if not validas:
         return {"aptitud": "NOT_EVALUATED", "evaluacion_id": None}
-    ultima = max(validas, key=lambda e: (e["fecha"], e.get("version", 1)))
+    ultimo_dia = max(e["fecha"] for e in validas)
+    candidatas = [e for e in validas if e["fecha"] == ultimo_dia]
+    usar_hora = all(e.get("hora") is not None for e in candidatas)
+    ultima = max(candidatas, key=lambda e: (
+        e["hora"] if usar_hora else None, e.get("registrada") is not None, e.get("registrada"),
+        e.get("version", 1), e.get("id") or "",
+    ))
     return {"aptitud": ultima["resultado"], "evaluacion_id": ultima.get("id")}
 
 

@@ -101,6 +101,7 @@ class ReproductiveAssessment(BaseRegistro):
     stay = models.ForeignKey('core.EstanciaAnimal', on_delete=models.PROTECT)
     effective_date = models.DateField()
     effective_time = models.DateTimeField(null=True, blank=True)
+    effective_offset_minutes = models.SmallIntegerField(null=True, blank=True)
     responsible = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     result = models.CharField(max_length=24, choices=[(x, x) for x in ('FIT', 'UNFIT', 'REEVALUATION_REQUIRED', 'NOT_EVALUATED')])
     protocol = models.CharField(max_length=1000)

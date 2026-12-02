@@ -20,6 +20,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.accounts.access_policy import PROFILE_CATALOG
+from apps.accounts.credentials import ProfessionalAccreditation
 from apps.accounts.models import User
 from apps.animals.models import Animal, EstanciaAnimal, FolioEstancia
 from apps.auditing.models import Auditoria
@@ -994,6 +995,28 @@ class ResolucionTests(BaseAfiliacion):
         Association.objects.filter(pk=self.s1.pk).update(status='SUSPENDED')
         self.assert_error(self.resolver(solicitud), 409, 'STATE_CONFLICT')
         self.assertEqual(self.resolver(solicitud, 'REJECT').status_code, 200)
+
+    def test_tecnico_revisa_solo_tramites_asignados_en_asociacion_suspendida(self):
+        asignada = self.solicitar()
+        otra = self.solicitar(rancho=self.rancho_b, dueno=self.dueno_b)
+        tecnico = Vinculo.objects.get(user=self.tecnico_s1, association=self.s1)
+        tecnico.profile_version = '1.1'
+        tecnico.permissions = ['affiliation.resolve', 'affiliation.read_shared']
+        tecnico.save(update_fields=['profile_version', 'permissions'])
+        tecnico.delegated_ranches.add(self.rancho_a)
+        ProfessionalAccreditation.objects.create(
+            user=self.tecnico_s1, ranch=self.rancho_a, reference='Acreditación sintética QA',
+            verified_by=self.admin_s1, valid_from=self.desde,
+        )
+        Association.objects.filter(pk=self.s1.pk).update(status='SUSPENDED')
+
+        respuesta = self.get(self.tecnico_s1, self.url_solicitudes(self.s1), status='PENDING')
+        self.assertEqual(respuesta.status_code, 200, respuesta.content)
+        self.assertEqual([item['id'] for item in respuesta.json()['data']], [asignada['id']])
+        self.assert_error(self.resolver(otra, 'REJECT', admin=self.tecnico_s1), 404, 'NOT_FOUND')
+        self.assert_error(self.resolver(asignada, admin=self.tecnico_s1), 409, 'STATE_CONFLICT')
+        self.assertEqual(self.resolver(asignada, 'REJECT', admin=self.tecnico_s1).status_code, 200)
+        self.assert_error(self.get(self.tecnico_s1, self.url_ranchos(self.s1)), 404, 'NOT_FOUND')
 
     def test_repetir_la_resolucion_no_la_aplica_dos_veces(self):
         solicitud = self.solicitar()

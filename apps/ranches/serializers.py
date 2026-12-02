@@ -114,9 +114,7 @@ class RanchUpdate(RanchCreate, VersionedOperation):
         return attrs
 
 
-class OwnerInvitationCreate(OnlineOperation):
-    telefono = PhoneField(source='phone')
-    profile = serializers.ChoiceField(choices=['OWNER', 'WORKER', 'PRIVATE_VETERINARIAN', 'ASSOCIATION_VETERINARIAN', 'PRIVATE_VET', 'ASSOCIATION_VET'])
+class RanchPermissionList(StrictSerializer):
     permissions = serializers.ListField(
         child=serializers.ChoiceField(choices=[item.value for item in PermissionCode]),
         max_length=len(PermissionCode),
@@ -126,3 +124,12 @@ class OwnerInvitationCreate(OnlineOperation):
         if len(value) != len(set(value)):
             raise serializers.ValidationError('No se admiten permisos repetidos.')
         return sorted(value)
+
+
+class MemberPermissionsUpdate(ReasonOperation, RanchPermissionList):
+    pass
+
+
+class OwnerInvitationCreate(OnlineOperation, RanchPermissionList):
+    telefono = PhoneField(source='phone')
+    profile = serializers.ChoiceField(choices=['OWNER', 'WORKER', 'PRIVATE_VETERINARIAN', 'ASSOCIATION_VETERINARIAN', 'PRIVATE_VET', 'ASSOCIATION_VET'])

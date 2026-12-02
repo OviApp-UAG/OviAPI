@@ -10,9 +10,8 @@ Dos piezas:
   hecho que las invalida, aunque ningún cliente pulse cerrar. Las llama
   ``apps.health.services`` al registrar muerte, salida o cierre de extravío, con el rancho ya
   bloqueado.
-- ``on_permission_withdrawn`` y ``on_audience_ended`` hacen lo mismo para el retiro de un
-  vínculo y el fin de una afiliación. Todavía no las llama ninguna ruta (README, «API-054»,
-  «Límites»); mientras tanto la lectura ya no muestra esas ofertas.
+- ``on_permission_withdrawn`` y ``on_audience_ended`` cierran al retirar las facultades
+  del publicador y al terminar la afiliación que sostiene la audiencia.
 """
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
@@ -108,8 +107,8 @@ def unavailable_reasons(offer):
     return reasons
 
 
-def _close(offers, kind, actor, *, movement=None, reason=None):
-    closed, now = [], timezone.now()
+def _close(offers, kind, actor, *, movement=None, reason=None, regla=None, effective_at=None):
+    closed, now = [], effective_at or timezone.now()
     for offer in offers.select_for_update(of=('self',)).exclude(status='CLOSED').order_by('pk'):
         before = {'status': offer.status}
         offer.status = 'CLOSED'
@@ -124,6 +123,7 @@ def _close(offers, kind, actor, *, movement=None, reason=None):
         # aplicó el servidor. Sin esta auditoría la transacción del hecho se revierte.
         registrar_auditoria(
             ambito=ambito_rancho(offer.ranch_id), recurso=offer, accion='CLOSE', actor=actor,
+            regla_sistema=regla, hora_efectiva=effective_at,
             motivo=offer.closure_reason, antes=before,
             despues={'status': 'CLOSED', 'closure_kind': kind,
                      'movement_id': str(movement.pk) if offer.movement_id else None},
@@ -158,7 +158,8 @@ def on_permission_withdrawn(ranch_id, user, actor):
                   'PERMISSION_WITHDRAWN', actor)
 
 
-def on_audience_ended(affiliation, actor):
+def on_audience_ended(affiliation, actor, *, regla=None):
     """Fin de una afiliación: se cierran las ofertas publicadas con esa misma afiliación."""
     return _close(Offer.objects.filter(affiliation=affiliation).exclude(status='DRAFT'),
-                  'PERMISSION_WITHDRAWN', actor)
+                  'PERMISSION_WITHDRAWN', actor, regla=regla, effective_at=affiliation.ended_at,
+                  reason='Cierre automático: terminó la afiliación de la audiencia de la oferta.')

@@ -5,6 +5,7 @@ from apps.accounts.access_policy import PermissionCode as P
 from apps.accounts.serializers import StrictSerializer, NameField
 from apps.core.domain import DomainAPIView, UUID4Field, actor_stay, metadata, require_access, require_responsible, write_operation
 from apps.core.responses import request_id_for
+from apps.ranches.services import base_data
 from .batch_models import TreatmentBatch, TreatmentBatchMember
 from .serializers import TreatmentInput
 from .services import create_treatment
@@ -28,10 +29,33 @@ class TreatmentBatchInput(TreatmentInput):
         return values
 
 
+def batch_data(batch, members):
+    return {
+        **base_data(batch),
+        'tipo': 'TREATMENT_BATCH',
+        'fecha_efectiva': batch.effective_date,
+        'hora_efectiva': batch.effective_hour or None,
+        'responsable_id': str(batch.responsible.public_id),
+        'actor_id': str(batch.created_by.public_id) if batch.created_by_id else None,
+        'animal_ids': [item['animal_id'] for item in members if item['included']],
+        'excluded_animal_ids': [{'animal_id': item['animal_id'], 'motivo': item['motivo']}
+                                for item in members if not item['included']],
+        'resultados': [
+            {'animal_id': item['animal_id'],
+             'inclusion_status': 'INCLUDED' if item['included'] else 'EXCLUDED',
+             'resultado': 'APPLIED' if item['included'] else 'NOT_APPLIED',
+             'tratamiento_id': item['application_id'],
+             'motivo': item['motivo']}
+            for item in members
+        ],
+    }
+
+
 def create_batch(actor, ranch, values, *, authority=None, resolve_responsible=require_responsible):
     responsible = resolve_responsible(ranch.pk, values['responsable_id'])
     row = TreatmentBatch.objects.create(**metadata(actor), ranch=ranch,
-        effective_date=values['fecha_efectiva'], responsible=responsible)
+        effective_date=values['fecha_efectiva'], effective_hour=values.get('hora_efectiva') or '',
+        responsible=responsible)
     results = []
     excluded = {item['animal_id']: item['motivo'] for item in values.get('excluded_animal_ids', [])}
     for animal_id in sorted(values['animal_ids'] + list(excluded), key=str):
@@ -44,7 +68,7 @@ def create_batch(actor, ranch, values, *, authority=None, resolve_responsible=re
             application=application, excluded_reason=excluded.get(animal_id, ''))
         results.append({'animal_id': str(animal_id), 'included': application is not None,
             'application_id': str(application.pk) if application else None, 'motivo': excluded.get(animal_id)})
-    return row, {'id': str(row.pk), 'version': row.version, 'members': results}
+    return row, {**batch_data(row, results), 'members': results}
 
 
 class TreatmentBatchesView(DomainAPIView):
@@ -63,25 +87,12 @@ class TreatmentBatchDetailView(DomainAPIView):
         ).first()
         if batch is None:
             raise NotFound()
-        members = list(batch.members.order_by('animal_id').values('animal_id', 'application_id', 'excluded_reason'))
-        return Response({
-            'id': str(batch.pk),
-            'version': batch.version,
-            'tipo': 'TREATMENT_BATCH',
-            'fecha_efectiva': batch.effective_date,
-            'responsable_id': str(batch.responsible.public_id),
-            'actor_id': str(batch.created_by.public_id) if batch.created_by_id else None,
-            'animal_ids': [str(member['animal_id']) for member in members if member['application_id'] is not None],
-            'excluded_animal_ids': [
-                {'animal_id': str(member['animal_id']), 'motivo': member['excluded_reason']}
-                for member in members if member['application_id'] is None
-            ],
-            'resultados': [
-                {'animal_id': str(member['animal_id']),
-                 'inclusion_status': 'INCLUDED' if member['application_id'] else 'EXCLUDED',
-                 'resultado': 'APPLIED' if member['application_id'] else 'NOT_APPLIED',
-                 'tratamiento_id': str(member['application_id']) if member['application_id'] else None,
-                 'motivo': member['excluded_reason'] or None}
-                for member in members
-            ],
-        })
+        members = [{
+            'animal_id': str(animal_id),
+            'included': application_id is not None,
+            'application_id': str(application_id) if application_id else None,
+            'motivo': excluded_reason or None,
+        } for animal_id, application_id, excluded_reason in batch.members.order_by('animal_id').values_list(
+            'animal_id', 'application_id', 'excluded_reason',
+        )]
+        return Response(batch_data(batch, members))

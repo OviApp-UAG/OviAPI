@@ -8,15 +8,17 @@ from rest_framework.exceptions import ValidationError
 
 from apps.accounts.serializers import StrictSerializer, StrictCharField
 from apps.accounts.services import _advisory_lock
-from apps.animals.domain_models import AnimalCatalogValue
+from apps.animals.completion import CATALOG_ATTRIBUTES, UNKNOWN_CATALOG_CODES
 from apps.animals.models import Animal, EstanciaAnimal
 from apps.animals.parentage import store_parentage
+from apps.animals.registration import CATALOG_VERSION, check_catalogs
 from apps.animals.serializers import ParentInput
 from apps.core.domain import StrictDate, StrictNumber, TimeWithZoneField, UUID4Field, effective_time, metadata
 from apps.core.exceptions import StateConflict, VersionConflict
 from apps.core.versioning import BaseVersionField
 from .births import validate_mother
 from .models import CriaParto, Gestacion, Parto
+from .pregnancies import episode_suggestions, events_match
 
 
 class ChildChange(StrictSerializer):
@@ -146,18 +148,18 @@ def _correct_date(actor, ranch, birth, animals, day, trail, changing_fathers, an
             _amend(actor, weight, {'effective_date': day}, trail)
 
 
-def _correct_child(actor, ranch, birth, child, animal, values, day, trail, reviewed):
+def _correct_child(actor, ranch, birth, child, animal, values, day, trail, reviewed, pregnancy, suggested_father):
     from apps.animals.models import Medicion
     stay = _birth_stay(animal, ranch)
     if animal.registry_status == 'ANNULLED' or stay.status != 'OPEN' or animal.estancias.exclude(pk=stay.pk).exists():
         raise StateConflict()
     trail_size = len(trail)
     changes = {}
-    for external, field, kind in [('raza_codigo', 'breed_code', 'BREED'), ('color_codigo', 'color_code', 'COLOR')]:
+    check_catalogs(values)
+    for external, attribute in CATALOG_ATTRIBUTES.items():
         if external in values:
-            if not AnimalCatalogValue.objects.filter(kind=kind, code=values[external], version='1.0', active=True).exists():
-                raise ValidationError({external: 'Código fuera del catálogo vigente.'})
-            changes[field] = values[external]
+            changes[f'{attribute}_code'] = values[external]
+            changes[f'{attribute}_catalog_version'] = CATALOG_VERSION
     if 'sexo' in values:
         sex = 'UNKNOWN' if values['sexo'] == 'UNDETERMINED' else values['sexo']
         if sex != animal.sex and (animal.descendant_links.exists() or animal.partos.exists() or animal.gestaciones.exists()):
@@ -184,13 +186,17 @@ def _correct_child(actor, ranch, birth, child, animal, values, day, trail, revie
         raise ValidationError({'peso_nacimiento_kg': 'Indica el peso de la cría viva.'})
     if 'padre' in values:
         previous = animal.parentages.filter(role='FATHER', active=True).first()
-        parent, _ = store_parentage(actor, ranch, animal, 'FATHER', values['padre'], reviewed_request=reviewed)
+        from_episode = suggested_father and values['padre'].get('animal_id') == suggested_father['animal_id']
+        parent, _ = store_parentage(actor, ranch, animal, 'FATHER', values['padre'], reviewed_request=reviewed,
+                                    source_pregnancy=pregnancy if from_episode else None)
         if previous:
             previous.refresh_from_db()
             trail[type(previous), previous.pk] = (previous, {'active': True}, {'active': False, 'retired_at': previous.retired_at})
         trail[type(parent), parent.pk] = (parent, None, {'parent_id': parent.parent_id, 'certainty': parent.certainty,
                                                        'previous_id': previous.pk if previous else None})
     resolved = set()
+    resolved.update(field for field in CATALOG_ATTRIBUTES if field in values
+                    and values[field] not in UNKNOWN_CATALOG_CODES[field])
     if 'peso_nacimiento_kg' in values or child.birth_condition == 'STILLBORN':
         resolved.add('birth_weight')
     if values.get('sexo') in ('MALE', 'FEMALE'):
@@ -203,7 +209,8 @@ def _correct_child(actor, ranch, birth, child, animal, values, day, trail, revie
     if animal.registry_status in ('PROVISIONAL', 'COMPLETE', 'EVIDENCE_PENDING'):
         pending = animal.faltantes.filter(status='PENDING').exclude(field='evidence_ids').exists()
         complete = (not pending and changes.get('sex', animal.sex) in ('FEMALE', 'MALE')
-                    and changes.get('breed_code', animal.breed_code) not in ('UNKNOWN', 'NO_IDENTIFICADA')
+                    and all(changes.get(f'{attr}_code', getattr(animal, f'{attr}_code')) not in UNKNOWN_CATALOG_CODES[field]
+                            for field, attr in CATALOG_ATTRIBUTES.items())
                     and (weight is not None or child.birth_condition == 'STILLBORN'))
         if complete:
             from .births import offspring_without_birth_evidence
@@ -264,12 +271,11 @@ def apply_changes(actor, ranch, birth, changes, *, reviewed=None):
         if reviewed.reviewed_date_versions != date_review_versions(birth, changes, animals=animals.values()):
             raise VersionConflict()
     pregnancy_id = fields.get('gestacion_id', birth.pregnancy_id)
+    pregnancy = birth.pregnancy if pregnancy_id else None
     if pregnancy_id and ('gestacion_id' in fields or day != birth.effective_date):
         pregnancy = Gestacion.objects.select_for_update(of=('self',)).filter(pk=pregnancy_id, ranch=ranch,
             mother=birth.mother).select_related('diagnosis_event', 'breeding_event').first()
-        if (not pregnancy or (pregnancy_id != birth.pregnancy_id and pregnancy.status != 'CONFIRMED')
-                or any(event and event.effective_date > day for event in
-                       (pregnancy.breeding_event, pregnancy.diagnosis_event))
+        if (not events_match(pregnancy, day) or (pregnancy_id != birth.pregnancy_id and pregnancy.status != 'CONFIRMED')
                 or Parto.objects.filter(pregnancy=pregnancy, status='CONFIRMED').exclude(pk=birth.pk).exists()):
             raise ValidationError({'gestacion_id': 'Gestación incompatible con este parto o con su fecha.'})
     if 'evidence_replace' in fields:
@@ -291,9 +297,13 @@ def apply_changes(actor, ranch, birth, changes, *, reviewed=None):
     if day != birth.effective_date:
         changing_fathers = {item['animal_id'] for item in fields.get('crias', ()) if 'padre' in item}
         _correct_date(actor, ranch, birth, animals, day, trail, changing_fathers, annulled)
+    suggested_father = None
+    if pregnancy and any('padre' in item for item in fields.get('crias', ())):
+        suggested_father = episode_suggestions([pregnancy], ranch.pk)[pregnancy.pk]
     for item in fields.get('crias', ()):
         animal_id = item['animal_id']
-        _correct_child(actor, ranch, birth, children[animal_id], animals[animal_id], item, day, trail, reviewed)
+        _correct_child(actor, ranch, birth, children[animal_id], animals[animal_id], item, day, trail, reviewed,
+                       pregnancy, suggested_father)
     for item in fields.get('anular_crias', ()):
         animal = animals[item['animal_id']]
         stay = _birth_stay(animal, ranch)
