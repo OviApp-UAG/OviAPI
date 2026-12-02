@@ -2,6 +2,9 @@
 
 API REST compartida de OviApp para el móvil y el portal de asociación. Base inicial con **Python 3.12, Django 5.2 LTS, Django REST Framework y PostgreSQL 17**.
 
+La validación temporal de capturas offline de nacimientos (API-024) y sus sellos
+persistidos se documentan en [docs/API-024.md](docs/API-024.md).
+
 ## Qué incluye
 
 API compartida para cuentas/permisos, ranchos y asociaciones, animales, reproducción, sanidad, nutrición, sincronización, finanzas, indicadores, Excel, evidencias y privacidad.
@@ -24,7 +27,7 @@ Completa `DJANGO_SECRET_KEY` y `DB_PASSWORD` en `.env` con valores de desarrollo
 docker compose up --build
 ```
 
-Compose ejecuta las migraciones y arranca el servidor de desarrollo con recarga automática. API y PostgreSQL están en **contenedores separados**; la DB no publica puertos y conserva datos en un volumen. Solo la API se publica en 127.0.0.1:8000.
+Compose espera a que PostgreSQL esté saludable y el contenedor API confirma también que `DB_HOST:DB_PORT` acepte conexiones antes de ejecutar migraciones. Esa espera acotada absorbe retrasos breves de DNS/red; si no hay conexión en 60 segundos, el log indica el host y puerto fallidos. Después arranca el servidor de desarrollo con recarga automática. API y PostgreSQL están en **contenedores separados**; la DB no publica puertos y conserva datos en un volumen. Solo la API se publica en 127.0.0.1:8000.
 
 - Estado del proceso: http://127.0.0.1:8000/api/health/
 - Administrador: http://127.0.0.1:8000/admin/

@@ -218,7 +218,7 @@ def _raise_integrity_error(exc):
             "La gestación ya tiene un parto confirmado.",
             [{"field": "pregnancy_id", "code": "INVALID_VALUE", "message": "La gestación ya fue cerrada por un parto."}],
         ) from exc
-    if constraint in {"uniq_active_official_identifier", "official_identifier_reservation_guard", "uniq_active_management_identifier_ranch"}:
+    if constraint in {"uniq_active_siniiga", "uniq_active_official_identifier", "official_identifier_reservation_guard", "uniq_active_management_identifier_ranch"}:
         raise IdentifierConflictError(
             "El identificador ya está asignado.",
             [{"field": "valor", "code": "ALREADY_EXISTS", "message": "Usa un identificador disponible."}],
@@ -341,7 +341,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
         for child in payload["offspring"]:
             folio = normalize_folio(child["folio"])
-            if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exclude(status="ANNULLED").exists():
+            if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exists():
                 raise FolioConflictError("El folio ya está registrado en este rancho.", [{"field": "folio", "code": "ALREADY_EXISTS", "message": "Elige otro folio."}])
 
         try:
@@ -488,7 +488,8 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             operation.resource_id = birth.id
             operation.resource_version = birth.version
             operation.status = "CONFIRMED"
-            operation.save(update_fields=["resource_id", "resource_version", "status", "updated_at"])
+            operation.accepted_at = timezone.now()
+            operation.save(update_fields=["resource_id", "resource_version", "status", "accepted_at", "updated_at"])
 
             # API-055: el servicio único escribe el evento en esta misma transacción. Un alta
             # factual no lleva motivo inventado: solo el que haya escrito la persona. La hora
@@ -587,18 +588,31 @@ def create_measurement(*, author, animal, stay, **kwargs):
     return creada
 
 
+def _official_identifier_key(tipo, valor, emisor):
+    """Clave de unicidad de un identificador oficial: el SINIIGA completo no depende del emisor (5.1)."""
+    key = {"tipo": tipo, "valor": str(valor)}
+    if tipo != "SINIIGA":
+        key["emisor"] = emisor
+    return key
+
+
 def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs):
     """Crea un identificador preservando ceros y aplicando unicidad por tipo/ámbito."""
     if not isinstance(valor, str) or not valor.strip():
         raise ValidationError("El identificador no puede estar vacío.", [{"field": "valor", "code": "REQUIRED", "message": "Captura un identificador textual no vacío."}])
     valor = valor.strip()
+    if any(name in kwargs for name in ("verification_status", "verified_at", "verified_by")):
+        raise ValidationError(
+            "Un identificador nuevo se registra como declarado.",
+            [{"field": "verification_status", "code": "INVALID_VALUE", "message": "La verificación la realiza un revisor competente."}],
+        )
     if not animal.estancias.filter(ranch=ranch, status="OPEN").exists():
         raise ValidationError(
             "El animal no pertenece al rancho indicado.",
             [{"field": "ranch_id", "code": "INVALID_VALUE", "message": "El ámbito no coincide con la estancia vigente."}],
         )
     if tipo in {"SINIIGA", "OFFICIAL"}:
-        same_animal = IdentificadorAnimal.objects.filter(tipo=tipo, valor=str(valor), emisor=emisor)
+        same_animal = IdentificadorAnimal.objects.filter(**_official_identifier_key(tipo, valor, emisor))
         active_owner = same_animal.filter(status="ACTIVE").values_list("animal_id", flat=True).first()
         if active_owner is not None and active_owner != animal.pk:
             raise IdentifierConflictError("El identificador ya está asignado.", [{"field": "valor", "code": "ALREADY_EXISTS", "message": "Usa un identificador disponible."}])
@@ -606,8 +620,8 @@ def create_identifier(*, author, animal, ranch, tipo, valor, emisor="", **kwargs
     try:
         with transaction.atomic():
             if tipo in {"SINIIGA", "OFFICIAL"}:
-                IdentificadorAnimal.objects.select_for_update().filter(tipo=tipo, valor=str(valor), emisor=emisor).first()
-                reserved = IdentificadorAnimal.objects.filter(tipo=tipo, valor=str(valor), emisor=emisor).exclude(status="ANNULLED").first()
+                IdentificadorAnimal.objects.select_for_update().filter(**_official_identifier_key(tipo, valor, emisor)).first()
+                reserved = IdentificadorAnimal.objects.filter(**_official_identifier_key(tipo, valor, emisor)).exclude(status="ANNULLED").first()
                 if reserved is not None:
                     if reserved.status == "ACTIVE" and reserved.animal_id != animal.pk:
                         raise IdentifierConflictError("El identificador ya está asignado.", [{"field": "valor", "code": "ALREADY_EXISTS", "message": "Usa un identificador disponible."}])

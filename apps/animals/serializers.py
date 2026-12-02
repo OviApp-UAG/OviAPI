@@ -110,3 +110,18 @@ class AnimalPurchaseInput(Command):
         if (values.get('peso_actual_kg') is None) != (values.get('fecha_peso') is None):
             raise serializers.ValidationError('Aporta peso y fecha juntos.')
         return values
+
+
+class FolioCorrectionInput(Command):
+    base_version = BaseVersionField()
+    folio = StrictCharField(max_length=20)
+    motivo = NameField(min_length=10, max_length=1000)
+
+    def validate_folio(self, value):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from .models import normalize_folio
+        try:
+            normalize_folio(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
+        return value

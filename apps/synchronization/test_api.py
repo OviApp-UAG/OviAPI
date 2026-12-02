@@ -14,6 +14,7 @@ from apps.accounts.services import ACCESS_TTL, SESSION_TTL, _issue_session_token
 from apps.accounts.session_adapters import acting_session_for_sensitive_policy
 from apps.auditing.models import Auditoria
 from apps.core.models import Ranch, Vinculo
+from apps.core.domain import ranch_today
 from .models import AutorizacionOffline, Operacion
 from .services import fingerprint_payload
 
@@ -69,10 +70,10 @@ class OfflineSyncApiTests(APITestCase):
     def payload(self, auth, **overrides):
         instant = timezone.now()
         payload = {"operation_id": str(uuid4()), "authorization_id": str(auth.pk), "device_id": str(self.session.device_id), "ranch_id": str(self.ranch.pk),
-            "kind": "ISOLATION_CREATE", "resource_id": str(self.animal.pk), "base_version": None, "fecha_efectiva": instant.date().isoformat(),
+            "kind": "ISOLATION_CREATE", "resource_id": str(self.animal.pk), "base_version": None, "fecha_efectiva": ranch_today(self.ranch).isoformat(),
             "capture_context": {"declared_at": instant.isoformat(), "server_reference_at": auth.server_reference_at.isoformat(),
                 "monotonic_elapsed_ms": 0, "boot_context_id": str(uuid4()), "time_confidence": "CONTRASTABLE"},
-            "payload": {"fecha_efectiva": instant.date().isoformat(), "motivo": "Synthetic QA isolation", "responsable_id": str(self.user.public_id)}}
+            "payload": {"fecha_efectiva": ranch_today(self.ranch).isoformat(), "motivo": "Synthetic QA isolation", "responsable_id": str(self.user.public_id)}}
         payload.update(overrides)
         return payload
 
@@ -211,6 +212,8 @@ class OfflineSyncApiTests(APITestCase):
         response = self.client.post("/api/v1/sync/operations/", data, format="json")
         self.assertEqual(response.status_code, 202, response.data)
         self.assertEqual(response.data["data"]["status"], "UNDER_REVIEW")
+        self.assertEqual(Operacion.objects.get(operation_id=data["operation_id"]).temporal_review_reason,
+                         "PERMISSION_CUTOFF_CROSSED")
         self.assertNotIn("review_data", response.data["data"])
         self.assertEqual(Operacion.objects.get(operation_id=data["operation_id"]).response_data["review_data"]["payload"], data["payload"])
 
@@ -356,7 +359,7 @@ class OfflineSyncApiTests(APITestCase):
             'sections': ['INVENTORY', 'HEALTH', 'BIRTHS']}, format='json')
         self.assertEqual(response.status_code, 201, response.data)
         auth = AutorizacionOffline.objects.get(pk=response.data['data']['id'])
-        common = {'fecha_efectiva': self.now.date().isoformat(), 'responsable_id': str(self.user.public_id)}
+        common = {'fecha_efectiva': ranch_today(self.ranch).isoformat(), 'responsable_id': str(self.user.public_id)}
         payloads = {
             'WEIGHT_CREATE': {**common, 'peso_kg': 22.5},
             'ISOLATION_CREATE': {**common, 'motivo': 'Synthetic isolation reason'},
@@ -369,7 +372,7 @@ class OfflineSyncApiTests(APITestCase):
                     'sexo': 'FEMALE', 'raza_codigo': 'PELIBUEY', 'color_codigo': 'BLANCO',
                     'padre': {'tipo': 'UNKNOWN', 'certeza': 'DECLARED',
                               'motivo': 'Synthetic unknown parent'}}]},
-            'ANIMAL_CREATE': {'fecha_ingreso': self.now.date().isoformat(), 'propietario_id': str(self.other.public_id),
+            'ANIMAL_CREATE': {'fecha_ingreso': ranch_today(self.ranch).isoformat(), 'propietario_id': str(self.other.public_id),
                 'motivo_ingreso': 'PURCHASE', 'folio': 'QA-NEW', 'sexo': 'FEMALE',
                 'raza_codigo': 'PELIBUEY', 'color_codigo': 'BLANCO'},
         }
@@ -483,7 +486,7 @@ class OfflineSyncApiTests(APITestCase):
         self.assertEqual(issued.status_code, 201, issued.data)
         auth = AutorizacionOffline.objects.get(pk=issued.data['data']['id'])
         return self.payload(auth, kind='BIRTH_CREATE', payload={
-            'madre_id': str(self.animal.pk), 'fecha_efectiva': self.now.date().isoformat(),
+            'madre_id': str(self.animal.pk), 'fecha_efectiva': ranch_today(self.ranch).isoformat(),
             'responsable_id': str(self.user.public_id), 'motivo_sin_gestacion': 'Synthetic historic birth',
             'crias': [{'client_ref': str(uuid4()), 'folio': 'QA-CROSS-BIRTH', 'sexo': 'FEMALE',
                 'raza_codigo': 'PELIBUEY', 'color_codigo': 'BLANCO', 'condicion_nacimiento': 'LIVE',
@@ -525,6 +528,64 @@ class OfflineSyncApiTests(APITestCase):
         self.assertEqual(retry.status_code, 202, retry.data)
         self.assertEqual(retry.data['meta']['receipt'], first.data['data'])
         self.assertFalse(Parto.objects.filter(mother=self.animal).exists())
+
+
+@override_settings(ALLOWED_HOSTS=['testserver'])
+class TemporalIntegrationTests(APITestCase):
+    setUp = OfflineSyncApiTests.setUp
+    make_session = OfflineSyncApiTests.make_session
+    issue_authorization = OfflineSyncApiTests.issue_authorization
+
+    def temporal_payload(self, auth, **overrides):
+        instant = timezone.now()
+        effective_day = ranch_today(self.ranch)
+        elapsed_ms = max(0, int((instant - auth.server_reference_at).total_seconds() * 1000))
+        payload = {"operation_id": str(uuid4()), "authorization_id": str(auth.pk),
+            "device_id": str(self.session.device_id), "ranch_id": str(self.ranch.pk),
+            "kind": "ISOLATION_CREATE", "resource_id": str(self.animal.pk), "base_version": None,
+            "fecha_efectiva": effective_day.isoformat(),
+            "capture_context": {"declared_at": instant.isoformat(),
+                "server_reference_at": auth.server_reference_at.isoformat(),
+                "monotonic_elapsed_ms": elapsed_ms, "boot_context_id": str(uuid4()),
+                "time_confidence": "CONTRASTABLE"},
+            "payload": {"fecha_efectiva": effective_day.isoformat(),
+                "motivo": "Synthetic QA isolation", "responsable_id": str(self.user.public_id)}}
+        payload.update(overrides)
+        return payload
+
+    def test_valid_capture_received_later_keeps_four_independent_moments(self):
+        auth = self.issue_authorization()
+        data = self.temporal_payload(auth)
+        captured = auth.server_reference_at
+        data['capture_context'].update(declared_at=captured.isoformat(), monotonic_elapsed_ms=0)
+
+        response = self.client.post('/api/v1/sync/operations/', data, format='json')
+
+        self.assertEqual(response.status_code, 201, response.data)
+        operation = Operacion.objects.get(operation_id=data['operation_id'])
+        self.assertEqual(operation.capture_contrastada_at, captured)
+        self.assertEqual(operation.capture_window_start_at, captured)
+        self.assertEqual(operation.capture_window_end_at, captured)
+        self.assertLess(operation.capture_contrastada_at, operation.received_at)
+        self.assertLessEqual(operation.received_at, operation.accepted_at)
+        self.assertNotEqual(operation.capture_contrastada_at, operation.accepted_at)
+
+    def test_manipulated_device_clock_is_retained_for_review_without_capture_credit(self):
+        auth = self.issue_authorization()
+        data = self.temporal_payload(auth)
+        data['capture_context'].update(
+            declared_at=(auth.server_reference_at + timedelta(minutes=6)).isoformat(),
+            monotonic_elapsed_ms=0,
+        )
+
+        response = self.client.post('/api/v1/sync/operations/', data, format='json')
+
+        self.assertEqual(response.status_code, 202, response.data)
+        operation = Operacion.objects.get(operation_id=data['operation_id'])
+        self.assertEqual(operation.status, 'UNDER_REVIEW')
+        self.assertIsNone(operation.capture_contrastada_at)
+        self.assertEqual(operation.temporal_review_reason, 'CLOCK_SKEW')
+        self.assertIsNone(operation.accepted_at)
 
 
 @override_settings(ALLOWED_HOSTS=['testserver'])

@@ -2,18 +2,21 @@ from datetime import date
 import re
 from uuid import UUID
 
+from django.db.models import Q
 from django.db.models.functions import Upper
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
-from apps.accounts.access_policy import PermissionCode
+from apps.accounts.access_policy import PermissionCode, effective_vinculo_permissions
 from apps.associations import policy as affiliation_policy
 from apps.associations.models import ArchivoAfiliacion
 from apps.core.domain import DomainAPIView, require_access, actor_stay
 from apps.core.models import Auditoria
+from apps.ranches.models import Vinculo
 from apps.core.pagination import StrictPageNumberPagination
 
 
+from .transfer_history import shared_event, shared_history
 from .history import (
     RESOURCE_PERMISSIONS, SECTION_PERMISSIONS, animal_resources, archive_permissions,
     archived_animal_resources, project_archive, project_event,
@@ -91,7 +94,7 @@ def _archive(actor, ranch_id, animal_id=None):
     return list(history.values())
 
 
-def _live_page(view, rows, grants, params):
+def _live_page(view, rows, grants, params, *, local_scope=None):
     allowed_types = [name for name, requirement in RESOURCE_PERMISSIONS.items() if requirement in grants]
     rows = rows.alias(audit_type=Upper('resource_type')).filter(audit_type__in=allowed_types)
     if params.get('resource_id') and not rows.exists():
@@ -111,7 +114,9 @@ def _live_page(view, rows, grants, params):
         # resource uses a different grant for the same section.
         base_section = RESOURCE_PERMISSIONS[event.resource_type.upper()][1]
         record = project_event(event, sections | {base_section})
-        if event.actor_id and event.actor.nombre:
+        if local_scope is not None and event.scope != local_scope:
+            record = shared_event(event, record)
+        elif event.actor_id and event.actor.nombre:
             record['actor_name'] = event.actor.nombre
         records.append(record)
     return paginator.get_paginated_response(records)
@@ -142,14 +147,28 @@ class AnimalHistoryView(DomainAPIView):
     def get(self, request, ranch_id, animal_id):
         params = _parse_query(request, {"tipo", "fecha_desde", "fecha_hasta"})
         try:
-            actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='IDENTIFICATION')
+            stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section='IDENTIFICATION')
         except (PermissionDenied, NotFound):
             return self.list_page(_filter_archive(_archive(request.user, ranch_id, animal_id), params))
         grants = _current_access(request.user, ranch_id)
-        rows = Auditoria.objects.filter(scope=f'ranch:{ranch_id}').filter(animal_resources(ranch_id, animal_id))
+        scope = f'ranch:{ranch_id}'
+        match = Q(scope=scope) & animal_resources(ranch_id, animal_id)
+        if stay.exit_date is not None and stay.status == 'CLOSED':
+            match &= Q(effective_date__isnull=True) | Q(effective_date__lte=stay.exit_date)
+        now = timezone.now()
+        # El historial recibido por transferencia pertenece al expediente del
+        # rancho receptor y no se propaga a sus afiliaciones institucionales.
+        links = Vinculo.objects.filter(user=request.user, ranch_id=ranch_id, scope_type='RANCH',
+                                  status='ACTIVE', valid_from__lte=now).filter(
+            Q(valid_until__isnull=True) | Q(valid_until__gt=now)
+        )
+        direct = {permission for link in links for permission in effective_vinculo_permissions(link)}
+        if PermissionCode.ANIMAL_READ in direct:
+            match |= shared_history(stay, {grant for grant in grants if grant[0] in direct})
+        rows = Auditoria.objects.filter(match)
         if params.get('tipo'):
             rows = rows.filter(action=params['tipo'].upper()) | rows.filter(resource_type__iexact=params['tipo'])
-        return _live_page(self, rows, grants, params)
+        return _live_page(self, rows, grants, params, local_scope=scope)
 
 
 class RanchAuditEventsView(DomainAPIView):

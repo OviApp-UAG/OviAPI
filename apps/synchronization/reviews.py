@@ -145,6 +145,7 @@ def admit(request, operation, saved, values):
             operation.ranch, operation, request_id, audit.get('after', body),
             before=audit.get('before'), motivo=payload.get('motivo', ''))
     operation.reviewed_capture_at = captured
+    operation.capture_contrastada_at = captured
     operation.pending_evidence = business_evidence_pending(operation)
     if operation.status == 'CONFIRMED' and operation.pending_evidence:
         operation.status = 'EVIDENCE_PENDING'
@@ -184,6 +185,8 @@ def resolve_review(request, review_id, values):
         if not author.is_active or author.status != 'ACTIVE':
             raise GlobalSuspensionRequiresSupport()
         body = admit(request, operation, saved, values)
+        if operation.status != 'UNDER_REVIEW':
+            operation.accepted_at = timezone.now()
         operation.response_data = {**json_data(body), 'review_data': saved}
     else:
         operation.status = 'REJECTED'
@@ -192,6 +195,7 @@ def resolve_review(request, review_id, values):
     operation.version += 1
     operation.updated_by = request.user
     operation.save(update_fields=['status', 'version', 'resource_id', 'resource_version', 'reviewed_capture_at',
+        'capture_contrastada_at', 'accepted_at',
         'pending_evidence', 'safe_error', 'response_data', 'updated_by', 'updated_at'])
     result = json_data({'review_id': operation.pk, 'operation_id': operation.operation_id,
         'decision': values['decision'], 'status': operation.status, 'version': operation.version,

@@ -69,6 +69,8 @@ def create_weaning(actor, ranch, values, *, authority=None, resolve_responsible=
 
 class WeaningsView(DomainAPIView):
     def post(self, request, ranch_id):
+        from .weaning_config import confirm_weaning
+
         values = self.input(WeaningInput)
         return Response(write_operation(request.user, ranch_id, PermissionCode.ANIMAL_CAPTURE, values,
-            'WEANING_CREATE', str(ranch_id), request_id_for(request), lambda ranch: create_weaning(request.user, ranch, values)), status=201)
+            'WEANING_CREATE', str(ranch_id), request_id_for(request), lambda ranch: confirm_weaning(request.user, ranch, values)), status=201)

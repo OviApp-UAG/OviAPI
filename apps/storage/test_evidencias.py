@@ -677,7 +677,7 @@ class ContenidoYLimitesTests(Escenario, TestCase):
         foto, parto = jpeg(), self.parto_qa['id']
         casos = {
             'campo desconocido': self.subir(foto, parto, extra={'object_key': 'evidencias/otro'}),
-            'propósito no admitido': self.subir(foto, parto, 'CORRECTION'),
+            'propósito no admitido': self.subir(foto, parto, 'OFFER'),
             'file_id que no es v4': self.subir(foto, parto, file_id=UUID(int=7)),
             'huella en mayúsculas': self.subir(foto, parto, sha256=huella(foto).upper()),
             'archivo vacío': self.subir(b'', parto),

@@ -4,7 +4,7 @@ from apps.core.domain import write_operation, json_data, require_responsible
 from apps.reproduction.births import submit as submit_birth
 from apps.animals.registration import register_purchase
 from apps.animals.captures import create_weight, assign_corral
-from apps.animals.weaning import create_weaning
+from apps.animals.weaning_config import confirm_weaning
 from apps.health.services import create_fact, create_treatment
 from apps.health.batches import create_batch
 from apps.finances.services import apply_entry
@@ -37,7 +37,7 @@ def domain_capture(kind, author, ranch, animal_id, values, request_id, *, author
                   'TREATMENT_CREATE': create_treatment}
     if kind in individual:
         return individual[kind](author, ranch, animal_id, values, **options)
-    collective = {'TREATMENT_BATCH_CREATE': create_batch, 'WEANING_CREATE': create_weaning,
+    collective = {'TREATMENT_BATCH_CREATE': create_batch, 'WEANING_CREATE': confirm_weaning,
                   'ANIMAL_CREATE': register_purchase}
     if kind in collective:
         return collective[kind](author, ranch, values, **options)

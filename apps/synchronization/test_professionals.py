@@ -140,8 +140,20 @@ class ProfessionalOfflineTests(APITestCase):
         affiliation.status, affiliation.ended_at = 'ENDED', timezone.now()
         affiliation.save(update_fields=['status', 'ended_at'])
         self.assertEqual(self.request_authorization().status_code, 403)
-        historical = self.send(self.envelope('TREATMENT_CREATE', self.treatment()))
+        reference = affiliation.ended_at - timedelta(seconds=1)
+        AutorizacionOffline.objects.filter(pk=self.auth.pk).update(
+            issued_at=reference, server_reference_at=reference)
+        self.auth.refresh_from_db()
+        data = self.envelope('TREATMENT_CREATE', self.treatment())
+        data['capture_context']['declared_at'] = (reference + timedelta(seconds=1)).isoformat()
+        historical = self.send(data)
         self.assertEqual(historical.status_code, 202, historical.data)
+        pending = Operacion.objects.get(operation_id=historical.data['data']['operation_id'])
+        self.assertEqual(pending.temporal_review_reason, 'PERMISSION_CUTOFF_CROSSED')
+        self.assertIsNotNone(pending.capture_window_start_at)
+        self.assertIsNotNone(pending.capture_window_end_at)
+        self.assertIsNone(pending.capture_contrastada_at)
+        self.assertIsNone(pending.accepted_at)
         self.assertEqual(HealthApplication.objects.count(), 1)
 
     def test_offline_capture_cannot_confirm_professional_withdrawals(self):
