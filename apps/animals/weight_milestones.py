@@ -29,7 +29,8 @@ from apps.accounts.access_policy import PermissionCode as P
 from apps.core.domain import StrictDate, actor_stay, json_data
 from .capture_models import WeightMilestone
 from .captures import WeightsView
-from .estado_animal import DESCONOCIDA, ESTIMADA, EXACTA, months_between
+from .estado_animal import DESCONOCIDA, ESTIMADA, EXACTA, AnimalStateValidationError, compute_age
+from .identities import family_ids
 from .models import Medicion
 
 # Hitos por ventana de §5.3: código -> (días de edad, tolerancia ± en días).
@@ -47,28 +48,25 @@ CAUSA_SIN_NACIMIENTO_EXACTO = 'BIRTH_DATE_NOT_EXACT'
 
 
 def age_at(animal, day):
-    """Edad del animal en la fecha real de la medición, con su precisión.
+    """Edad del animal en la fecha real de la medición, con su precisión (API-019).
 
-    Con nacimiento exacto: días y meses cumplidos (EXACT). Con edad aproximada:
-    solo meses, marcados ESTIMATED; no se inventa un día de nacimiento. Sin
-    ninguno de los dos, UNKNOWN.
+    Usa `compute_age` tal como está: con nacimiento exacto, días y meses
+    cumplidos (EXACT); con edad aproximada, solo meses marcados ESTIMATED, sin
+    inventar un día de nacimiento. Un pesaje anterior al nacimiento o a la fecha
+    de estimación no se extrapola hacia atrás: queda sin edad.
     """
-    if animal.birth_date is not None:
-        if day < animal.birth_date:
-            return {'dias': None, 'meses': None, 'precision': DESCONOCIDA, 'fecha_estimacion': None}
-        return {'dias': (day - animal.birth_date).days, 'meses': months_between(animal.birth_date, day),
-                'precision': EXACTA, 'fecha_estimacion': None}
-    if (animal.estimation_date is None or animal.estimated_age_years is None
-            or animal.estimated_age_months is None):
-        return {'dias': None, 'meses': None, 'precision': DESCONOCIDA, 'fecha_estimacion': None}
-    base = animal.estimated_age_years * 12 + animal.estimated_age_months
-    if day >= animal.estimation_date:
-        meses = base + months_between(animal.estimation_date, day)
-    else:
-        meses = base - months_between(day, animal.estimation_date)
-        if meses < 0:
-            meses = None
-    return {'dias': None, 'meses': meses, 'precision': ESTIMADA, 'fecha_estimacion': animal.estimation_date}
+    estimada = None
+    if animal.estimation_date is not None:
+        estimada = {'edad_anios': animal.estimated_age_years, 'edad_meses': animal.estimated_age_months,
+                    'fecha_estimacion': animal.estimation_date}
+    precision = EXACTA if animal.birth_date is not None else ESTIMADA if estimada else DESCONOCIDA
+    try:
+        edad = compute_age(day, animal.birth_date, estimada)
+    except AnimalStateValidationError:
+        return {'dias': None, 'meses': None, 'precision': precision,
+                'fecha_estimacion': animal.estimation_date if precision == ESTIMADA else None}
+    return {'dias': edad['dias'], 'meses': edad['meses'], 'precision': edad['precision'],
+            'fecha_estimacion': edad['fecha_estimacion']}
 
 
 def select_milestone(measurements, code, birth_date):
@@ -115,7 +113,7 @@ def weight_data(row, animal):
         'peso_kg': row.value, 'unidad': row.unit,
         'hito': capture.milestone_id if capture else None,
         'valor_extraordinario_confirmado': capture.extraordinary_confirmed if capture else False,
-        'motivo': capture.reason if capture else '',
+        'motivo': (capture.reason or None) if capture else None,
         'edad': age_at(animal, row.effective_date),
     }
 
@@ -146,7 +144,9 @@ class WeightRecordsView(WeightsView):
         if desde and hasta and desde > hasta:
             raise ValidationError({'fecha_desde': 'La fecha inicial no puede ser posterior a la final.'})
         # Solo pesos tomados en estancias de este rancho: los de otro dueño no se muestran.
-        rows = list(Medicion.objects.filter(animal_id=animal.pk, type='WEIGHT', stay__ranch_id=ranch_id)
+        # Incluye las identidades consolidadas en este rancho (los pesos de una ficha duplicada).
+        family = family_ids(animal.pk, ranch_id)
+        rows = list(Medicion.objects.filter(animal_id__in=family, type='WEIGHT', stay__ranch_id=ranch_id)
                     .exclude(stay__status='ANNULLED')
                     .select_related('responsible', 'created_by', 'weightcapture'))
         hito = params.get('hito')

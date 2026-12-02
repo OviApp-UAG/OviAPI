@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -22,6 +24,7 @@ from apps.animals.weight_milestones import (
 )
 from apps.auditing.models import Auditoria
 from apps.core.models import Operacion
+from apps.reproduction.correction_models import AnimalConsolidationRequest, AnimalIdentityAlias
 from apps.ranches.models import Ranch, Vinculo
 from apps.ranches.services import OWNER_PERMISSIONS
 
@@ -103,7 +106,9 @@ class SeleccionDeHitosTests(SimpleTestCase):
         self.assertEqual(age_at(exacto, date(2026, 3, 2)), {'dias': 60, 'meses': 2, 'precision': 'EXACT', 'fecha_estimacion': None})
         estimado = SimpleNamespace(birth_date=None, estimation_date=date(2026, 6, 1), estimated_age_years=1, estimated_age_months=2)
         self.assertEqual(age_at(estimado, date(2026, 9, 1))['meses'], 17)
-        self.assertEqual(age_at(estimado, date(2026, 4, 1))['meses'], 12)
+        # Antes de la fecha de estimación no se extrapola hacia atrás.
+        self.assertEqual(age_at(estimado, date(2026, 4, 1)), {'dias': None, 'meses': None, 'precision': 'ESTIMATED',
+                                                              'fecha_estimacion': date(2026, 6, 1)})
         self.assertIsNone(age_at(estimado, date(2026, 9, 1))['dias'])
         self.assertEqual(age_at(estimado, date(2026, 9, 1))['precision'], 'ESTIMATED')
         desconocido = SimpleNamespace(birth_date=None, estimation_date=None, estimated_age_years=None, estimated_age_months=None)
@@ -182,7 +187,7 @@ class PesosEHitosApiTests(TestCase):
         futura = (timezone.now() + timedelta(days=3)).date().isoformat()
         response = self.client.post(self.url, {'operation_id': str(uuid4()), 'fecha_efectiva': futura,
             'responsable_id': str(self.owner.public_id), 'peso_kg': 12.0}, format='json')
-        self.assertNotEqual(response.status_code, 201)
+        self.assertEqual(response.status_code, 400, response.content)
         self.pesar(-1, expected=404)
         self.assertFalse(Medicion.objects.filter(animal=self.animal).exists())
 
@@ -211,7 +216,12 @@ class PesosEHitosApiTests(TestCase):
         WeightMilestone.objects.create(code='DIA_60', label='60 días (catálogo sintético de prueba)')
         self.pesar(62, '18.40', hito='DIA_60')
         operaciones, auditorias, mediciones = Operacion.objects.count(), Auditoria.objects.count(), Medicion.objects.count()
-        body = self.listar()
+        with CaptureQueriesContext(connection) as consultas:
+            body = self.listar()
+            self.listar('?hito=DIA_60')
+        escrituras = [q['sql'] for q in consultas.captured_queries
+                      if q['sql'].lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE'))]
+        self.assertEqual(escrituras, [])
         self.assertEqual((Operacion.objects.count(), Auditoria.objects.count(), Medicion.objects.count()),
                          (operaciones, auditorias, mediciones))
         [item] = body['data']
@@ -223,6 +233,8 @@ class PesosEHitosApiTests(TestCase):
         self.assertEqual(item['responsable_id'], str(self.owner.public_id))
         self.assertEqual(item['actor_id'], str(self.owner.public_id))
         self.assertEqual(item['edad'], {'dias': 62, 'meses': 2, 'precision': 'EXACT', 'fecha_estimacion': None})
+        self.assertIsNone(item['motivo'])
+        self.assertIsNone(item['hora_efectiva'])
         hitos = {h['hito']: h for h in body['meta']['hitos']}
         self.assertEqual(set(hitos), {'DIA_60', 'DIA_120', 'DIA_150'})
         self.assertEqual(hitos['DIA_60']['estado'], 'SELECTED')
@@ -291,7 +303,7 @@ class PesosEHitosApiTests(TestCase):
                                 effective_date=NACIMIENTO + timedelta(days=60), responsible=otro_dueno)
         en_mi_rancho = self.listar(url=f'/api/v1/ranches/{self.ranch.pk}/animals/{ajeno.pk}/weights/', expected=404)
         inexistente = self.listar(url=f'/api/v1/ranches/{self.ranch.pk}/animals/{uuid4()}/weights/', expected=404)
-        self.assertEqual(en_mi_rancho['error']['code'], inexistente['error']['code'])
+        self.assertEqual(en_mi_rancho['error'], inexistente['error'])
         self.listar(url=f'/api/v1/ranches/{otro_rancho.pk}/animals/{ajeno.pk}/weights/', expected=404)
 
     def test_pesos_de_una_estancia_en_otro_rancho_no_se_muestran(self):
@@ -322,3 +334,38 @@ class PesosEHitosApiTests(TestCase):
             'responsable_id': str(self.owner.public_id), 'peso_kg': 12.0}, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertFalse(WeightCapture.objects.exists())
+
+    def test_paginacion_y_orden(self):
+        ids = {dia: self.pesar(dia, '10.00').json()['data']['id'] for dia in (70, 50, 60)}
+        por_fecha = self.listar('?ordering=fecha_efectiva')['data']
+        self.assertEqual([i['id'] for i in por_fecha], [ids[50], ids[60], ids[70]])
+        inverso = self.listar('?ordering=-fecha_efectiva')['data']
+        self.assertEqual([i['id'] for i in inverso], [ids[70], ids[60], ids[50]])
+        recientes = self.listar()['data']
+        self.assertEqual([i['id'] for i in recientes], [ids[60], ids[50], ids[70]])
+        pagina = self.listar('?ordering=fecha_efectiva&page=2&page_size=2')
+        self.assertEqual([i['id'] for i in pagina['data']], [ids[70]])
+        self.assertEqual(pagina['meta']['pagination']['total_items'], 3)
+        self.assertEqual(len(pagina['meta']['hitos']), 3)
+        self.listar('?ordering=peso_kg', expected=400)
+
+    def test_estancia_anulada_no_aporta_pesos(self):
+        propia = self.pesar(60, '17.00').json()['data']['id']
+        anulada = EstanciaAnimal.objects.create(animal=self.animal, ranch=self.ranch, custodian=self.owner,
+            entry_date=NACIMIENTO, entry_reason='BIRTH', status='ANNULLED')
+        Medicion.objects.create(animal=self.animal, stay=anulada, type='WEIGHT', value=Decimal('99.00'), unit='kg',
+                                effective_date=NACIMIENTO + timedelta(days=59), responsible=self.owner)
+        body = self.listar()
+        self.assertEqual([i['id'] for i in body['data']], [propia])
+        self.assertEqual({h['hito']: h['medicion_id'] for h in body['meta']['hitos']}['DIA_60'], propia)
+
+    def test_pesos_de_una_ficha_consolidada_cuentan_para_la_canonica(self):
+        duplicada, estancia_duplicada = sembrar_animal(self.owner, self.ranch, 'QA-PESO-DUP')
+        peso = Medicion.objects.create(animal=duplicada, stay=estancia_duplicada, type='WEIGHT', value=Decimal('16.75'),
+                                       unit='kg', effective_date=NACIMIENTO + timedelta(days=61), responsible=self.owner)
+        solicitud = AnimalConsolidationRequest.objects.create(ranch=self.ranch, canonical=self.animal, duplicate=duplicada,
+            canonical_version=1, duplicate_version=1, reason='Consolidación sintética de prueba', status='APPROVED')
+        AnimalIdentityAlias.objects.create(ranch=self.ranch, canonical=self.animal, duplicate=duplicada, resolution=solicitud)
+        body = self.listar('?hito=DIA_60')
+        self.assertEqual([i['id'] for i in body['data']], [str(peso.pk)])
+        self.assertEqual(body['meta']['hitos'][0]['estado'], 'SELECTED')

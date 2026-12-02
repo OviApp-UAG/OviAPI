@@ -1111,12 +1111,15 @@ fecha, responsable, sin cero para faltantes, repetición idempotente y conflicto
 Cada peso trae `id`, `version`, `created_at`, `updated_at`, `tipo` (`WEIGHT`), `animal_id`,
 `fecha_efectiva`, `hora_efectiva` (`null`: la medición no guarda hora), `responsable_id`,
 `actor_id`, `peso_kg`, `unidad`, `hito` (el capturado, o `null`),
-`valor_extraordinario_confirmado`, `motivo` y `edad` a la fecha real de la medición:
-`{dias, meses, precision, fecha_estimacion}`. Con nacimiento exacto `precision` es `EXACT`
-y trae días y meses; con edad aproximada es `ESTIMATED`, solo meses y la fecha de
-estimación (no se inventa un día de nacimiento); sin datos, `UNKNOWN`.
+`valor_extraordinario_confirmado`, `motivo` (`null` si no hay) y `edad` a la fecha real
+de la medición: `{dias, meses, precision, fecha_estimacion}`, calculada con `compute_age` de
+API-019. Con nacimiento exacto `precision` es `EXACT` y trae días y meses; con edad
+aproximada es `ESTIMATED`, solo meses y la fecha de estimación (no se inventa un día de
+nacimiento ni se extrapola a fechas anteriores a la estimación); sin datos, `UNKNOWN`.
 
-Solo se listan pesos tomados en estancias de ese rancho. Un animal de otro rancho responde
+Se listan los pesos tomados en estancias no anuladas de ese rancho, también los de una ficha
+duplicada ya consolidada en él (`family_ids` de `apps/animals/identities.py`). Un animal de
+otro rancho responde
 404 igual que uno inexistente; sin `measurement.read`, 403. La consulta no escribe nada
 (ADR-008): ni operaciones, ni auditoría, ni mediciones.
 
@@ -1153,21 +1156,32 @@ cada hito.
 python manage.py test apps.animals.test_pesos_hitos
 ```
 
-25 pruebas: 9 sin base de datos para las ventanas, desempates, captura tardía, nacimiento
-no exacto y edad; 16 contra PostgreSQL con las vistas reales y sesiones de API-006 para la
-captura existente y la consulta nueva.
+28 pruebas: 9 sin base de datos para las ventanas, desempates, captura tardía, nacimiento
+no exacto y edad; 19 contra PostgreSQL con las vistas reales y sesiones de API-006 para la
+captura existente y la consulta nueva (incluye que el `GET` no emite `INSERT`, `UPDATE` ni
+`DELETE`, paginación y orden, estancia anulada e identidad consolidada).
 
 ### Límites y pendientes
 
-- **Catálogo `WEIGHT_MILESTONE` vacío.** La tabla `WeightMilestone` no tiene valores
-  sembrados y `catalogs/` solo publica `BREED` y `COLOR`, así que `POST weights/` rechaza
-  cualquier `hito` (la app móvil envía `NACIMIENTO`, `DESTETE`, `DIA_60`, `DIA_120`,
-  `DIA_150` y `ACTUAL`). Sembrar y publicar ese catálogo corresponde a los catálogos
-  centrales (API-015); la selección por ventana no depende de él.
+- **Catálogo `WEIGHT_MILESTONE` vacío.** La tabla `WeightMilestone` (migración
+  `core.0015`) no tiene valores y `catalogs/` solo publica `BREED` y `COLOR`, así que hoy
+  `POST weights/` rechaza cualquier `hito` (la app móvil envía `NACIMIENTO`, `DESTETE`,
+  `DIA_60`, `DIA_120`, `DIA_150` y `ACTUAL`). No se sembró aquí porque esa tabla y la
+  validación del `POST` son de otra entrega; falta que un mantenedor decida quién siembra y
+  publica el catálogo. La selección por ventana no depende de él.
 - **Corrección de pesos.** `POST A/weights/{id}/corrections/` (DOC-002 §1.6.7) no está
   implementada; la medición no tiene historial de versiones.
 - **Hitos de nacimiento, destete y peso actual.** No se seleccionan por ventana; se ven por
-  su fecha en la lista o, cuando el catálogo exista, con el filtro por hito capturado.
+  su fecha en la lista. Los pesos del parto, del destete y del alta por compra no crean
+  `WeightCapture`, así que su `hito` es `null` y el filtro por hito capturado no los
+  encontrará aunque el catálogo se siembre.
+- **Pesos de estancias en otros ranchos.** Para un animal comprado no se muestran los pesos
+  que tomó el criador en su rancho, así que su `DIA_60` puede quedar `NO_MEASUREMENT`.
+  Sigue la misma regla que el historial (`apps/auditing/history.py`); REGLAS 7.4 («El
+  comprador accede al historial propio del animal necesario para su manejo») deja abierto
+  si los pesos previos forman parte de ese historial.
+- **Filtros antes del ámbito.** Como en el resto de `DomainAPIView`, un parámetro inválido da
+  400 antes de comprobar el rancho; con parámetros válidos un rancho ajeno da 404.
 - **Fecha anterior al ingreso.** El `POST` existente responde 404 (no encuentra estancia en
   esa fecha) en lugar de 400; no se cambió por ser de otro issue.
 
