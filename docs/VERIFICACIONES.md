@@ -274,6 +274,78 @@ orden entre foto y peso; `completions/` sin fotos; permisos; versión obsoleta; 
 anulada; completar peso y edad; padres desconocidos sin fusionar; autofiliación y
 ciclo. Los casos de foto de parto los cubre `apps.storage.test_evidencias`.
 
+## API-045 · Muerte, corrección y anulación autorizada
+
+API-045 (épica EP-11, «Mortalidad, otras bajas y transferencias») aplica RF-16, RF-17 y
+RNF-08 del SRS 1.0 (REGLAS 7.2–7.4 y 8.1) y se comprueba con A-20 y A-26. Depende de
+API-015, API-026 y API-043. El identificador es local y se vinculará al issue de GitHub
+cuando exista el backlog.
+
+| Ruta bajo `/api/v1/` | Permiso | Resultado |
+|---|---|---|
+| GET `ranches/{ranch_id}/animals/{animal_id}/deaths/` | `animal.read` | Muertes del animal, con las anuladas marcadas (`anulada`, `anulada_por`, `anulada_en`, `motivo_anulacion`) |
+| POST `…/deaths/` | `mortality.capture` | `201`. Ya existía; ahora comprueba que el animal esté vivo o extraviado en la fecha y responde con `causa_pendiente`, `precision` y `hora_efectiva` |
+| POST `…/deaths/{id}/corrections/` | `animal.edit_direct`; completar una causa Pendiente: `mortality.capture` | `200`. Corrige fecha, hora o causa con Motivo. En un rancho afiliado responde `409` y se usa la solicitud |
+| POST `…/deaths/{id}/annul/` | `animal.edit_direct` | `200`. Anulación única con Motivo y versión. En un rancho afiliado responde `409` |
+| POST `ranches/{ranch_id}/correction-requests/` | `correction.request` (dueño o trabajador) | `201` con `kind` `DEATH_CORRECTION` o `DEATH_ANNULMENT`, `resource_id` (la muerte), `resource_version`, `proposed_changes` solo en la corrección, Motivo y evidencia o `sin_evidencia_motivo` |
+| GET, `{id}/`, `{id}/resolve/`, `{id}/cancel/` y GET `associations/{id}/correction-requests/` | Las mismas de los demás tipos | Listan, consultan, resuelven o cancelan las solicitudes de muerte junto con las de parto y consolidación |
+
+### Reglas aplicadas
+
+- **Captura.** Fecha efectiva y responsable son obligatorios. La causa puede quedar
+  Pendiente (`causa_pendiente: true`); el motivo de captura ya no se guarda como causa.
+  No se admite foto: `evidence_ids` se rechaza con `400`. Si se conoce la hora se
+  conserva (`precision: HORA`); si no, `precision: FECHA`.
+- **Animal vivo en la fecha.** Solo muere un animal en inventario vivo, con
+  transferencia pendiente o extraviado (el extraviado puede hallarse muerto). Una
+  segunda muerte, o una muerte anterior a una salida, extravío, recuperación o parto ya
+  registrados, responde `409`. La corrección de fecha aplica la misma regla.
+- **Retiro del vivo.** El animal deja el inventario vivo desde la fecha efectiva y
+  aparece en `muertos`. La ficha, la genealogía y la descendencia no cambian.
+- **Quién corrige o anula.** El criterio es el de los nacimientos (REGLAS 3.4 y 7.2):
+  una muerte registrada desde el inicio de la afiliación vigente se corrige o anula por
+  solicitud a la asociación. La resuelve un administrador o técnico de su ámbito, nunca
+  quien la pidió. Una muerte de un rancho independiente, o registrada antes de la
+  afiliación, la corrigen o anulan el dueño o el trabajador con `animal.edit_direct`
+  (perfil 1.1). Las rutas directas responden `409` cuando corresponde la solicitud.
+- **Completar la causa.** Completar una causa Pendiente no es una corrección: lo hace
+  quien captura muertes, también en un rancho afiliado, y el animal sigue muerto.
+  Cambiar una causa ya conocida, o la fecha, sí es corrección.
+- **Anulación única.** La muerte original se conserva marcada como anulada, con quien la
+  anuló, cuándo y por qué, y con auditoría `ANNUL`. El animal vuelve a la situación
+  válida anterior (activo, o extraviado si lo estaba). Un reintento con el mismo
+  `operation_id` devuelve el mismo acuse. Un intento nuevo, una solicitud ya resuelta o
+  una segunda solicitud pendiente sobre la misma muerte responden `409`: el animal no se
+  reanima dos veces ni se duplica.
+- **Fin de la afiliación.** Las solicitudes de muerte pendientes se cancelan con la
+  explicación del sistema, como las de parto y consolidación.
+
+### Cómo se prueba
+
+```bash
+python manage.py test apps.core.test_muertes_api045 --noinput
+```
+
+Son 28 pruebas con vistas reales y PostgreSQL:
+
+- **Captura.** Fecha y responsable obligatorios; causa Pendiente sin tomar el motivo;
+  hora con su precisión; foto rechazada; fecha no textual con `400`; sin segunda
+  muerte ni muerte tras una salida; extraviado hallado muerto pero no antes del reporte.
+- **Retiro.** Sale del inventario vivo solo desde la fecha efectiva; ficha, filiación e
+  hija intactas. A-20/A-26: la conciliación del periodo cuenta la muerte una vez,
+  cuadra inicio + entradas − bajas = final, y tras anular vuelve exactamente al estado
+  previo.
+- **Rancho independiente.** Anulación por el dueño o el trabajador corrector, una sola
+  vez (reintento idempotente y nuevo intento con `409`); vuelta a extraviado; versión
+  vieja; corrección de fecha y causa por el corrector, con `403` para un trabajador sin
+  ese permiso; causa Pendiente completada sin reanimar; sin retroceder antes de un hecho
+  posterior ni a una fecha futura; una muerte anulada no se corrige.
+- **Rancho afiliado.** Rutas directas con `409`; anulación y corrección aprobadas por la
+  asociación; corrección limitada a la muerte; rechazo sin cambios; el dueño no se
+  autoaprueba; listas del solicitante y de la asociación; cancelación; causa Pendiente
+  completada sin solicitud; muerte anterior a la afiliación con edición directa; el fin
+  de la afiliación cancela la solicitud pendiente.
+
 ## API-046 · Otras salidas, extravío y comprador sin cuenta
 
 API-046 (épica EP-11, «Mortalidad, otras bajas y transferencias») aplica RF-05, RF-16,
@@ -534,7 +606,11 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Completar `raza_codigo`, `color_codigo` o el peso de nacimiento por `completions/` (API-016) | DOC-002 los menciona. Raza y color siempre se capturan al alta. El peso de nacimiento pertenece a la corrección del parto (`R/births/{id}/corrections/`), que no existe |
 | `destinatario_externo` obligatorio en venta y sacrificio (API-046) | DOC-002 §1.6.9 lo marca opcional (`destinatario_externo?`); REGLAS 7.3 exige el destinatario mínimo de la venta y el destino del sacrificio. Falta actualizar el contrato en OviDocs |
 | Consulta propia de salidas externas y extravíos (API-046) | DOC-002 no define `GET` para `external-exits/` ni `missing-reports/`; se leen en `A/history/` y en el corte del inventario |
-| Corrección, rectificación y anulación de muerte y salidas (API-045, REGLAS 7.2 y 7.3) | API-045 no está en `testing`: solo existe `POST A/deaths/`. La rectificación de salidas corresponde a `movement-corrections/` |
+| Rectificación y anulación de salidas externas (REGLAS 7.3) | API-045 cubre la muerte; la rectificación de salidas corresponde a `movement-corrections/`, que no existe |
+| Aviso a responsables de cierres tras una corrección retroactiva de muerte (REGLAS 7.2) | El inventario y la conciliación se recalculan al consultar; no existe el aviso ni la versión de rectificación de informes emitidos |
+| Oferta comercial retirada por la muerte (API-045) | Al anular la muerte, la oferta cerrada no se reabre sola; el dueño la publica de nuevo |
+| Eventos no inventariales al adelantar una muerte (API-045) | La corrección de fecha comprueba salidas, extravíos, muertes y partos posteriores; no tratamientos, pesos ni evaluaciones entre la nueva fecha y la anterior |
+| `mortality.annul_direct` (API-045) | El perfil Trabajador no puede tenerlo, pero REGLAS 7.2 deja anular al trabajador corrector. La anulación directa exige `animal.edit_direct`, que el dueño también tiene |
 | A-20 con el conjunto D4 de 8.1 (API-046) | Las pruebas de API-046 comprueban que salidas, extravíos y muertes se separan en el corte; no recargan el conjunto numérico completo de 8.1 |
 | Extravío cerrado y hallado después (API-046) | REGLAS 7.3 solo define Reportado, Recuperado y Cierre; un cierre no se reabre |
 
@@ -556,6 +632,10 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 9. **Fecha efectiva del parto sin tipar** (API-002, `core/services.py`, `create_birth_atomic`): tras validar la fecha, `effective_date` se reasigna con el texto original del cuerpo. La hora (`effective_time`) también llegaba sin validar; **corregido en `testing` con el PR #68**, que la valida como hora con zona y la combina con la fecha. Desde entonces la auditoría del parto copia ese mismo instante (revisión del PR #71).
 10. **Motivo de revocación y de folio más cortos que el contrato** (API-002, `core/models.py`, líneas 114 y 252): `Vinculo.revocation_reason` y `FolioEstancia.motivo` admiten 500 caracteres; el tipo Motivo de CONTRATOS_API §1.6.2 admite hasta 1,000. **Corregido en `testing` con el PR #68** (1,000 caracteres, editando `core/0001`).
 11. **Borrado en cascada de las crías de un parto** (API-002, `core/models.py`, línea 400): `CriaParto.birth` usa `CASCADE`. Ninguna ruta borra partos, pero REGLAS 7.1 descarta borrar hechos guardados; `PROTECT` sería coherente con el resto del esquema. **Corregido en `testing` con el PR #68** (`PROTECT`).
+
+Punto encontrado durante API-045:
+
+12. **Una fecha que no es texto respondía `500`** (`core/domain.py`, `StrictDate`): rechazaba un número o una lista con `fail('invalid')`, pero el mensaje de DRF interpola `{format}` y lanzaba `KeyError`. **Corregido** en esta tarea con `format='YYYY-MM-DD'` y la prueba `CapturaTests.test_non_text_date_is_a_validation_error_not_a_server_error`.
 
 ## Registro de evidencia
 
@@ -594,6 +674,7 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 | 2026-12-02 11:00 | Árbol de API-016 sin commit sobre `c811d8c` (rama de API-015); la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 640 encontradas, 637 ejecutadas, 3 omitidas, 0 fallos; incluyen las 19 de `apps.core.test_ficha_api016`. Concurrencia (gthread): pasó. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-110059.md) |
 | 2026-12-02 12:07 | Merge de `origin/testing` (`eaf7df9`) en `feature/juan_api016` (`50db27d`) con los conflictos resueltos, antes de su commit; la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero (8 apps). Pruebas: 1281 ejecutadas, 3 omitidas, 0 fallos; incluyen las 19 de `apps.core.test_ficha_api016` y `apps.storage`. Ensayo (gthread): 33 pasan, 19 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-120741.md) |
 | 2026-12-02 12:55 | Árbol de API-046 sin commit sobre `ab96f05` (`origin/testing`); la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero (8 apps). Pruebas: 1300 ejecutadas, 3 omitidas, 0 fallos; incluyen las 19 de `apps.core.test_salidas_api046`. Ensayo (gthread): 33 pasan, 19 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-125524.md) |
+| 2026-12-02 15:05 | Árbol de API-045 sin commit sobre `369f03a` (`origin/testing`); la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero (8 apps). Pruebas: 1328 ejecutadas, 3 omitidas, 0 fallos; incluyen las 28 de `apps.core.test_muertes_api045`. Ensayo (gthread): 33 pasan, 19 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-150519.md) |
 
 Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin commit; la evidencia del ensayo ya lo incluye.
 

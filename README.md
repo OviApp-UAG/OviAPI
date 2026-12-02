@@ -1140,6 +1140,9 @@ describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-c
 La ficha completa con faltantes explícitos, la compra con edad aproximada y padres desconocidos, y la foto
 fallida que se sube después a la misma ficha se describen en [API-016](docs/VERIFICACIONES.md#api-016--ficha-completa-compra-y-foto-fallida).
 
+La muerte con causa Pendiente y sin foto, su corrección y su anulación única, directa en un rancho independiente o
+por solicitud a la asociación en uno afiliado, se describen en [API-045](docs/VERIFICACIONES.md#api-045--muerte-corrección-y-anulación-autorizada).
+
 La venta, donación y sacrificio externos con su destino, el comprador sin cuenta y el extravío con recuperación o
 cierre se describen en [API-046](docs/VERIFICACIONES.md#api-046--otras-salidas-extravío-y-comprador-sin-cuenta).
 
