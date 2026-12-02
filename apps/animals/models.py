@@ -123,6 +123,17 @@ class EstanciaAnimal(BaseRegistro):
         ]
 
 
+class FolioReservation(models.Model):
+    ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT)
+    folio_normalizado = models.CharField(max_length=20)
+
+    class Meta:
+        app_label = 'core'
+        constraints = [
+            models.UniqueConstraint(fields=['ranch', 'folio_normalizado'], name='uniq_reserved_folio_per_ranch'),
+        ]
+
+
 class FolioEstancia(BaseRegistro):
     STATUS_CHOICES = (("EFFECTIVE", "Vigente"), ("RETIRED", "Retirado"), ("ANNULLED", "Anulado"))
 

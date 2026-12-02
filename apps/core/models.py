@@ -1,5 +1,5 @@
 """Registro compatible de modelos de todos los módulos integrados."""
-from apps.animals.models import (FOLIO_PATTERN, Animal, Corral, EstanciaAnimal, Faltante, FolioEstancia, IdentificadorAnimal, Medicion, normalize_folio, validate_weight)
+from apps.animals.models import (FOLIO_PATTERN, Animal, Corral, EstanciaAnimal, Faltante, FolioEstancia, FolioReservation, IdentificadorAnimal, Medicion, normalize_folio, validate_weight)
 from apps.associations.models import (Afiliacion, Association, ArchivoAfiliacion, ArchivoAfiliacionQuerySet, ArchivoInmutable, Solicitud)
 from apps.auditing.models import (AUDIT_ACTION_REGEX, AUDIT_CHANGE_ACTIONS, AUDIT_CHANGES_SECRET_PATH, AUDIT_CHANGES_SHAPE_PATH, AUDIT_CREATION_ACTIONS, AUDIT_MAX_CHANGES_TEXT, AUDIT_MAX_REASON, AUDIT_MIN_REASON, AUDIT_REASON_REQUIRED_ACTIONS, AUDIT_RESOURCE_TYPE_REGEX, AUDIT_SCOPE_REGEX, AUDIT_SECRET_NAME_REGEX, AUDIT_SYSTEM_RULE_REGEX, Auditoria, AuditoriaInmutable, AuditoriaQuerySet, _jsonb_path_exists, RetentionSuppression, TemporaryArtifact)
 from apps.core.base_models import (BaseRegistro)

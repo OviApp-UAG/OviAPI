@@ -341,7 +341,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
         for child in payload["offspring"]:
             folio = normalize_folio(child["folio"])
-            if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exclude(status="ANNULLED").exists():
+            if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exists():
                 raise FolioConflictError("El folio ya está registrado en este rancho.", [{"field": "folio", "code": "ALREADY_EXISTS", "message": "Elige otro folio."}])
 
         try:

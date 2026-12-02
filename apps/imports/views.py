@@ -142,7 +142,7 @@ def _make_units(simulation, origin, contents):
                 prior_identity = ImportAppliedIdentity.objects.filter(ranch=simulation.ranch, origin=origin, unit_key=identity_key).exists()
                 if folio and folio in seen_folios:
                     errors.append(_problem(sheet, row_number, "folio", "POSSIBLE_DUPLICATE", "El folio está repetido en el libro y requiere revisión."))
-                elif folio and not prior_identity and not payload.get("id_oviapp") and FolioEstancia.objects.filter(ranch=simulation.ranch, folio_normalizado=folio).exclude(status="ANNULLED").exists():
+                elif folio and not prior_identity and not payload.get("id_oviapp") and FolioEstancia.objects.filter(ranch=simulation.ranch, folio_normalizado=folio).exists():
                     errors.append(_problem(sheet, row_number, "folio", "POSSIBLE_DUPLICATE", "El folio ya existe en el rancho y requiere revisión."))
                 if folio:
                     seen_folios.add(folio)

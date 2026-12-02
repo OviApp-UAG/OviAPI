@@ -10,6 +10,7 @@ class BirthCorrectionRequest(BaseRegistro):
     affiliation = models.ForeignKey('core.Afiliacion', on_delete=models.PROTECT, related_name='birth_corrections')
     resource_version = models.PositiveIntegerField()
     proposed_changes = models.JSONField()
+    reviewed_date_versions = models.JSONField(null=True)
     evidence_ids = models.JSONField(default=list)
     reason = models.CharField(max_length=1000)
     no_evidence_reason = models.CharField(max_length=1000, blank=True)
