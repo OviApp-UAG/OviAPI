@@ -167,6 +167,16 @@ def acknowledge_movement(actor, stay, movement, kind, values):
     return required
 
 
+def _require_reportable_missing(stay, day):
+    """Solo se extravía un animal vivo en inventario, sin otro extravío abierto ni salida posterior."""
+    from apps.animals.projections import state_input
+    if state_input(stay, day)['estado_inventario'] not in ('ACTIVE', 'TRANSFER_PENDING'):
+        raise StateConflict()
+    later = stay.facts.filter(annulled=False, effective_date__gt=day, kind__in=('DEATH', 'EXIT', 'MISSING'))
+    if later.exists() or stay.exit_date is not None:
+        raise StateConflict()
+
+
 def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolve_responsible=require_responsible):
     permission = {'DEATH': PermissionCode.MORTALITY_CAPTURE, 'MISSING': PermissionCode.MORTALITY_CAPTURE,
                   'ISOLATION': PermissionCode.ISOLATION_CAPTURE, 'REINTEGRATION': PermissionCode.ISOLATION_CAPTURE,
@@ -178,6 +188,8 @@ def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolv
         raise ValidationError({'motivo': 'Indica el motivo.'})
     if kind == 'DEATH' and stay.facts.filter(kind='DEATH', annulled=False).exists():
         raise StateConflict()
+    if kind == 'MISSING':
+        _require_reportable_missing(stay, values['fecha_efectiva'])
     row = AnimalFact.objects.create(**metadata(actor), animal_id=animal_id, stay=stay, kind=kind,
         effective_date=values['fecha_efectiva'], responsible=resolve_responsible(ranch.pk, values['responsable_id']),
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
@@ -187,6 +199,15 @@ def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolv
         on_animal_unavailable(stay, 'DEATH', actor)
     return row, {'id': str(row.pk), 'version': row.version, 'animal_id': str(animal_id), 'tipo': kind,
                  'fecha_efectiva': row.effective_date, 'motivo': row.reason}
+
+
+DESTINATION_REQUIRED = {
+    'VENTA': 'La venta externa registra el destinatario externo mínimo.',
+    'SACRIFICIO': 'El sacrificio registra su destino.',
+}
+EXIT_TYPES = {'VENTA': 'EXTERNAL_SALE', 'DONACION': 'DONATION', 'SACRIFICIO': 'SLAUGHTER'}
+EXIT_NOTICE = ('Salida registrada en OviApp. No crea cuenta ni aceptación del destinatario y no expide '
+               'certificado ni permiso de movilización.')
 
 
 def external_exit(actor, ranch, values, request_id):
@@ -200,6 +221,11 @@ def external_exit(actor, ranch, values, request_id):
     counterparty = values.get('destinatario_externo')
     if counterparty is not None and (not counterparty.get('nombre') or set(counterparty) - {'nombre', 'referencia', 'contacto'}):
         raise ValidationError({'destinatario_externo': 'Indica nombre y solo datos de contraparte admitidos.'})
+    if counterparty is None and kind in DESTINATION_REQUIRED:
+        # REGLAS 7.3: la venta registra el destinatario externo mínimo y el sacrificio su destino.
+        raise ValidationError({'destinatario_externo': DESTINATION_REQUIRED[kind]})
+    if values['fecha_efectiva'] > ranch_today(ranch):
+        raise ValidationError({'fecha_efectiva': 'La fecha no puede ser futura.'})
     from apps.commercial.availability import on_exit
     from apps.storage.services import evidence_by_animal
     purposes = ['MOVEMENT', 'SALE'] if kind == 'VENTA' else ['MOVEMENT']
@@ -222,7 +248,8 @@ def external_exit(actor, ranch, values, request_id):
             exit_reason=kind, effective_date=values['fecha_efectiva'],
             effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
             responsible=require_responsible(ranch.pk, values['responsable_id']), reason=values['motivo'],
-            group_id=group, counterparty=counterparty if not movements else None,
+            # El destino se conserva en cada salida del lote; el importe es del lote y no se reparte.
+            group_id=group, counterparty=counterparty,
             amount=values.get('importe_mxn') if not movements else None)
         row.evidence.set(files_by_animal.get(identity, []))
         needed |= acknowledge_movement(actor, stay, row, kind, values)
@@ -238,5 +265,12 @@ def external_exit(actor, ranch, values, request_id):
     if kind == 'VENTA' and values.get('importe_mxn', 0) > 0:
         from apps.finances.services import create_sale_proposal
         create_sale_proposal(actor, ranch, movements[0], values, request_id)
+    # Comprador sin cuenta: no hay rancho destino, aceptación ni firma; reconocer un aviso
+    # sanitario no equivale a un permiso de movilización (REGLAS 7.3 y 7.4).
     return movements[0], {'id': str(movements[0].pk), 'version': 1, 'movimientos': [str(m.pk) for m in movements],
-                           'animal_ids': values['animal_ids'], 'autorizacion_sanitaria': False}
+                           'animal_ids': values['animal_ids'], 'tipo': EXIT_TYPES[kind], 'status': 'CONFIRMED',
+                           'fecha_efectiva': values['fecha_efectiva'], 'responsable_id': values['responsable_id'],
+                           'origen_ranch_id': ranch.pk, 'destino_ranch_id': None, 'destinatario_externo': counterparty,
+                           'evidence_ids': sorted(str(file.pk) for files in files_by_animal.values() for file in files),
+                           'avisos_reconocidos': len(needed), 'autorizacion_sanitaria': False,
+                           'aviso': EXIT_NOTICE}

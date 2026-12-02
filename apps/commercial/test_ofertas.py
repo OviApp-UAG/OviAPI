@@ -185,7 +185,8 @@ class OfferBase:
         return self.send('post', f'{self.root}/external-exits/', {
             'animal_ids': [str(self.animal.pk)], 'versiones_origen': [{'animal_id': str(self.animal.pk), 'version': self.animal.version}],
             'fecha_efectiva': self.today, 'responsable_id': str(self.owner.public_id), 'tipo': kind,
-            'motivo': 'Salida documentada de ensayo', 'alertas_reconocidas': []}, expected)
+            'motivo': 'Salida documentada de ensayo', 'alertas_reconocidas': [],
+            'destinatario_externo': {'nombre': 'Destinatario externo QA'}}, expected)
 
 
 class OfferLifecycleTests(OfferBase, TestCase):
@@ -672,7 +673,8 @@ class LinkedAvailabilityTests(OfferBase, TestCase):
         self.send('post', f'{self.root}/external-exits/', {
             'animal_ids': [str(self.animal.pk)], 'versiones_origen': [{'animal_id': str(self.animal.pk), 'version': self.animal.version + 5}],
             'fecha_efectiva': self.today, 'responsable_id': str(self.owner.public_id), 'tipo': 'EXTERNAL_SALE',
-            'motivo': 'Salida con versión vieja', 'alertas_reconocidas': []}, 409)
+            'motivo': 'Salida con versión vieja', 'alertas_reconocidas': [],
+            'destinatario_externo': {'nombre': 'Destinatario externo QA'}}, 409)
         self.assertEqual(self.closed(), ('PUBLISHED', '', None))
         self.assertEqual(len(self.listed(self.buyer_client)), 1)
 

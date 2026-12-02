@@ -141,7 +141,8 @@ class FinancialAPITests(TestCase):
         sale = {'operation_id': str(uuid4()), 'animal_ids': [str(animal.pk) for animal in animals],
                 'versiones_origen': [{'animal_id': str(animal.pk), 'version': animal.version} for animal in animals],
                 'fecha_efectiva': today.isoformat(), 'responsable_id': str(self.owner.public_id),
-                'tipo': 'EXTERNAL_SALE', 'motivo': 'Venta externa del lote QA', 'importe_mxn': 175.50}
+                'tipo': 'EXTERNAL_SALE', 'motivo': 'Venta externa del lote QA', 'importe_mxn': 175.50,
+                'destinatario_externo': {'nombre': 'Comprador externo QA'}}
         first = self.client.post(url, sale, format='json')
         replay = self.client.post(url, sale, format='json')
         self.assertEqual((first.status_code, replay.status_code), (201, 201), first.content)
