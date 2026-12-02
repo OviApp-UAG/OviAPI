@@ -169,6 +169,8 @@ def register_account(*, nombre, telefono, email, password, privacy_notice_versio
     limit = settings.REGISTRATION_RATE_LIMIT_PER_HOUR
     with transaction.atomic():
         _advisory_lock('origen', origin_hash)
+        if _demo_email_verification_enabled():
+            _advisory_lock('destino', destination_fingerprint('EMAIL', email))
         current = now()
         RegistroOrigen.objects.filter(created_at__lte=current - HOUR).delete()
         _check_window(RegistroOrigen.objects.filter(origin_hash=origin_hash), limit=limit, window=HOUR, current=current)
@@ -294,6 +296,58 @@ def _verified_holders(channel, contact):
             email_verified=True, email_canonical=canonical_contact(channel, contact),
         )
     return User.objects.filter(phone_verified=True, phone=contact)
+
+
+def _demo_email_verification_enabled():
+    demo_database = settings.DEMO_EMAIL_VERIFICATION_DB_NAME
+    return (
+        not settings.CONTACT_VERIFICATION_REQUIRED
+        and bool(demo_database)
+        and demo_database == connection.settings_dict['NAME']
+    )
+
+
+def demo_email_verification_available(user):
+    return _demo_email_verification_enabled() and user.allows_protected_access and bool(user.email) and not user.email_verified
+
+
+@transaction.atomic
+def verify_demo_email(*, user):
+    """Confirma únicamente el correo declarado por la cuenta de la sesión."""
+    if not _demo_email_verification_enabled() or not user.allows_protected_access or not user.email:
+        raise NotFound()
+
+    _advisory_lock('destino', destination_fingerprint('EMAIL', user.email))
+    account = User.objects.select_for_update().get(pk=user.pk)
+    if not account.allows_protected_access or not same_contact('EMAIL', account.email, user.email):
+        raise NotFound()
+    if account.email_verified:
+        return
+    alternate_accounts = User.objects.annotate(email_canonical=Lower('email')).filter(
+        email_canonical=canonical_contact('EMAIL', account.email), is_active=True, status='ACTIVE',
+    ).exclude(pk=account.pk)
+    verified_holders = _verified_holders('EMAIL', account.email).exclude(pk=account.pk)
+    if alternate_accounts.exists() or verified_holders.exists():
+        raise StateConflict()
+
+    before = account.version
+    previous_verified_at = account.email_verified_at
+    account.email_verified = True
+    account.email_verified_at = now()
+    account.version += 1
+    try:
+        account.save(update_fields=['email_verified', 'email_verified_at', 'version', 'updated_at'])
+    except IntegrityError as exc:
+        if getattr(getattr(exc.__cause__, 'diag', None), 'constraint_name', None) != 'uniq_verified_email':
+            raise
+        raise StateConflict() from None
+    DesafioVerificacion.objects.filter(user=account, channel='EMAIL', status='PENDING').update(status='SUPERSEDED')
+    _audit(
+        user=account, action='DEMO_EMAIL_VERIFIED', actor=account,
+        rule='demo_email_verification', before=before, after=account.version,
+        antes={'email_verified': False, 'email_verified_at': previous_verified_at},
+        despues={'email_verified': True, 'email_verified_at': account.email_verified_at},
+    )
 
 
 def _confirm(*, user, challenge_id, code):

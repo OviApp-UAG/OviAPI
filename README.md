@@ -539,6 +539,21 @@ Para comprobar el valor cargado sin mostrar secretos:
 sudo docker exec oviapp-demo-api-1 python -c "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE','config.settings'); from django.conf import settings; print(settings.CONTACT_VERIFICATION_REQUIRED)"
 ```
 
+**Verificación de correo con un clic para la demo.** Habilítala únicamente en
+una base exclusiva de demostración, con datos sintéticos. En el entorno de esa
+API, conserva `CONTACT_VERIFICATION_REQUIRED=false` y configura
+`DEMO_EMAIL_VERIFICATION_DB_NAME` con el nombre exacto de la base aislada,
+igual al `DB_NAME` efectivo. `DEMO_EMAIL_VERIFICATION_DB_NAME` viene vacío.
+
+Una vez habilitada, una sesión WEB propia
+puede enviar `POST /api/v1/auth/demo-email-verification/` con `{}` y CSRF cuando
+su perfil indique `demo_email_verification_available`. El servidor guarda la
+verificación del correo declarado por esa cuenta, registra `DEMO_EMAIL_VERIFIED`
+y responde `204`. Una repetición devuelve `204` sin volver a guardar. Si otra
+cuenta activa declara ese correo, o cualquier otra cuenta ya lo tiene verificado,
+responde `409` y conserva ambas cuentas. La operación no envía un código y es
+exclusiva del recorrido sintético.
+
 - El login normaliza teléfono o correo. Si la cuenta todavía no tiene ningún contacto verificado,
   permite iniciar sesión con cualquiera de sus contactos declarados (200), para que la persona pueda
   verificar el primero; el negocio permanece bloqueado hasta verificarlo (si varias cuentas activas

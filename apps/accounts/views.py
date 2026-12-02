@@ -3,7 +3,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.db.models import Q
 from django.middleware.csrf import CsrfViewMiddleware
-from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
+from rest_framework.exceptions import AuthenticationFailed, NotFound, PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -396,16 +396,19 @@ class MeView(APIView):
             })
         return result
 
-    def _response_data(self, user):
+    def _response_data(self, user, session):
         current = services.now()
         return {
             **own_user_data(user, memberships=self._memberships(user, current)),
             'contact_verification_required': settings.CONTACT_VERIFICATION_REQUIRED,
+            'demo_email_verification_available': (
+                session.client_type == 'WEB' and services.demo_email_verification_available(user)
+            ),
         }
 
     def get(self, request):
         session = _session_required(request)
-        response = Response({**self._response_data(request.user), 'device_id': str(session.device_id)}, status=200)
+        response = Response({**self._response_data(request.user, session), 'device_id': str(session.device_id)}, status=200)
         response['Cache-Control'] = 'no-store'
         return response
 
@@ -426,7 +429,19 @@ class MeView(APIView):
                 ambito=ambito_cuenta(request.user), actor=request.user, accion="UPDATE",
             ),
         )
-        return Response(self._response_data(user), status=200)
+        return Response(self._response_data(user, session), status=200)
+
+
+class DemoEmailVerificationView(JWTAuthAPIView):
+    def post(self, request):
+        session = _session_required(request)
+        if session.client_type != 'WEB':
+            raise NotFound()
+        enforce_csrf(request)
+        serializer = StrictSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        services.verify_demo_email(user=request.user)
+        return Response(status=204)
 
 
 class ActivityView(JWTAuthAPIView):
