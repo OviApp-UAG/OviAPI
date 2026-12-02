@@ -68,13 +68,11 @@ class OfflineSyncApiTests(APITestCase):
 
     def payload(self, auth, **overrides):
         instant = timezone.now()
-        effective_day = timezone.localtime(instant).date()
-        elapsed_ms = max(0, int((instant - auth.server_reference_at).total_seconds() * 1000))
         payload = {"operation_id": str(uuid4()), "authorization_id": str(auth.pk), "device_id": str(self.session.device_id), "ranch_id": str(self.ranch.pk),
-            "kind": "ISOLATION_CREATE", "resource_id": str(self.animal.pk), "base_version": None, "fecha_efectiva": effective_day.isoformat(),
+            "kind": "ISOLATION_CREATE", "resource_id": str(self.animal.pk), "base_version": None, "fecha_efectiva": instant.date().isoformat(),
             "capture_context": {"declared_at": instant.isoformat(), "server_reference_at": auth.server_reference_at.isoformat(),
-                "monotonic_elapsed_ms": elapsed_ms, "boot_context_id": str(uuid4()), "time_confidence": "CONTRASTABLE"},
-            "payload": {"fecha_efectiva": effective_day.isoformat(), "motivo": "Synthetic QA isolation", "responsable_id": str(self.user.public_id)}}
+                "monotonic_elapsed_ms": 0, "boot_context_id": str(uuid4()), "time_confidence": "CONTRASTABLE"},
+            "payload": {"fecha_efectiva": instant.date().isoformat(), "motivo": "Synthetic QA isolation", "responsable_id": str(self.user.public_id)}}
         payload.update(overrides)
         return payload
 
@@ -425,6 +423,9 @@ class OfflineSyncApiTests(APITestCase):
     def test_online_result_is_recovered_through_sync_without_duplicate_fact(self):
         from apps.animals.domain_models import AnimalFact
         data = self.payload(self.issue_authorization())
+        effective_day = timezone.localdate().isoformat()
+        data['fecha_efectiva'] = effective_day
+        data['payload']['fecha_efectiva'] = effective_day
         path = f'/api/v1/ranches/{self.ranch.pk}/animals/{self.animal.pk}/isolations/'
         first = self.client.post(path, {'operation_id': data['operation_id'], **data['payload']}, format='json')
         self.assertEqual(first.status_code, 201, first.data)
@@ -487,7 +488,7 @@ class OfflineSyncApiTests(APITestCase):
         self.assertEqual(issued.status_code, 201, issued.data)
         auth = AutorizacionOffline.objects.get(pk=issued.data['data']['id'])
         return self.payload(auth, kind='BIRTH_CREATE', payload={
-            'madre_id': str(self.animal.pk), 'fecha_efectiva': timezone.localtime(self.now).date().isoformat(),
+            'madre_id': str(self.animal.pk), 'fecha_efectiva': self.now.date().isoformat(),
             'responsable_id': str(self.user.public_id), 'motivo_sin_gestacion': 'Synthetic historic birth',
             'crias': [{'client_ref': str(uuid4()), 'folio': 'QA-CROSS-BIRTH', 'sexo': 'FEMALE',
                 'raza_codigo': 'PELIBUEY', 'color_codigo': 'BLANCO', 'condicion_nacimiento': 'LIVE',
@@ -500,6 +501,9 @@ class OfflineSyncApiTests(APITestCase):
         from apps.reproduction.services import _normalized_birth_payload
         from .idempotency import parsed_payload
         data = self.birth_delivery()
+        effective_day = timezone.localdate().isoformat()
+        data['fecha_efectiva'] = effective_day
+        data['payload']['fecha_efectiva'] = effective_day
         response = self.client.post(f'/api/v1/ranches/{self.ranch.pk}/births/',
             {'operation_id': data['operation_id'], **data['payload']}, format='json')
         self.assertEqual(response.status_code, 201, response.data)
@@ -536,11 +540,27 @@ class TemporalIntegrationTests(APITestCase):
     setUp = OfflineSyncApiTests.setUp
     make_session = OfflineSyncApiTests.make_session
     issue_authorization = OfflineSyncApiTests.issue_authorization
-    payload = OfflineSyncApiTests.payload
+
+    def temporal_payload(self, auth, **overrides):
+        instant = timezone.now()
+        effective_day = timezone.localtime(instant).date()
+        elapsed_ms = max(0, int((instant - auth.server_reference_at).total_seconds() * 1000))
+        payload = {"operation_id": str(uuid4()), "authorization_id": str(auth.pk),
+            "device_id": str(self.session.device_id), "ranch_id": str(self.ranch.pk),
+            "kind": "ISOLATION_CREATE", "resource_id": str(self.animal.pk), "base_version": None,
+            "fecha_efectiva": effective_day.isoformat(),
+            "capture_context": {"declared_at": instant.isoformat(),
+                "server_reference_at": auth.server_reference_at.isoformat(),
+                "monotonic_elapsed_ms": elapsed_ms, "boot_context_id": str(uuid4()),
+                "time_confidence": "CONTRASTABLE"},
+            "payload": {"fecha_efectiva": effective_day.isoformat(),
+                "motivo": "Synthetic QA isolation", "responsable_id": str(self.user.public_id)}}
+        payload.update(overrides)
+        return payload
 
     def test_valid_capture_received_later_keeps_four_independent_moments(self):
         auth = self.issue_authorization()
-        data = self.payload(auth)
+        data = self.temporal_payload(auth)
         captured = auth.server_reference_at
         data['capture_context'].update(declared_at=captured.isoformat(), monotonic_elapsed_ms=0)
 
@@ -557,7 +577,7 @@ class TemporalIntegrationTests(APITestCase):
 
     def test_manipulated_device_clock_is_retained_for_review_without_capture_credit(self):
         auth = self.issue_authorization()
-        data = self.payload(auth)
+        data = self.temporal_payload(auth)
         data['capture_context'].update(
             declared_at=(auth.server_reference_at + timedelta(minutes=6)).isoformat(),
             monotonic_elapsed_ms=0,
@@ -587,6 +607,9 @@ class CrossRouteConcurrencyTests(TransactionTestCase):
         from django.db import connections
         from apps.animals.domain_models import AnimalFact
         data = self.payload(self.issue_authorization())
+        effective_day = timezone.localdate().isoformat()
+        data['fecha_efectiva'] = effective_day
+        data['payload']['fecha_efectiva'] = effective_day
         barrier = Barrier(2)
 
         def send(path, body):
