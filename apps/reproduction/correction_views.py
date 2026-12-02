@@ -13,6 +13,14 @@ from django.db.models import Exists, OuterRef, Prefetch
 from django.utils import timezone
 from . import birth_requests, consolidation, duplicates
 from .correction_models import AnimalConsolidationRequest, BirthCorrectionRequest
+
+DEATH_KINDS = ['DEATH_CORRECTION', 'DEATH_ANNULMENT']
+KINDS = ['ANIMAL_CONSOLIDATION', 'BIRTH_CORRECTION'] + DEATH_KINDS
+
+
+def _death_request(ranch_id, correction_id):
+    from apps.health.death_models import DeathCorrectionRequest
+    return DeathCorrectionRequest.objects.filter(pk=correction_id, fact__stay__ranch_id=ranch_id).exists()
 from .models import CriaParto
 from .reservation_models import BirthReview
 from .serializers import InstitutionalResolveInput
@@ -42,7 +50,7 @@ def visible_requests(actor, ranch_id):
 
 class ConsolidationCollectionView(DomainAPIView):
     filters = {'status': options(['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED']),
-        'kind': options(['ANIMAL_CONSOLIDATION', 'BIRTH_CORRECTION']),
+        'kind': options(KINDS),
         'animal_id': serializers.UUIDField().run_validation}
 
     def get(self, request, ranch_id):
@@ -51,9 +59,11 @@ class ConsolidationCollectionView(DomainAPIView):
         status = request.query_params.get('status')
         animal_id = request.query_params.get('animal_id')
         result, allowed, denied = [], False, None
+        from apps.health import deaths
         for kind, query, project in [('ANIMAL_CONSOLIDATION', visible_requests, consolidation.data),
-                                     ('BIRTH_CORRECTION', birth_requests.visible, birth_requests.data)]:
-            if selected and selected != kind:
+                                     ('BIRTH_CORRECTION', birth_requests.visible, birth_requests.data),
+                                     ('DEATH', deaths.visible_requests, deaths.request_data)]:
+            if selected and selected != kind and not (kind == 'DEATH' and selected in DEATH_KINDS):
                 continue
             try:
                 rows = query(request.user, ranch_id)
@@ -65,8 +75,11 @@ class ConsolidationCollectionView(DomainAPIView):
             allowed = True
             if status:
                 rows = rows.filter(status=status)
+            if kind == 'DEATH' and selected:
+                rows = rows.filter(kind=selected)
             if animal_id:
                 condition = (Q(canonical_id=animal_id) | Q(duplicate_id=animal_id) if kind == 'ANIMAL_CONSOLIDATION'
+                             else Q(fact__animal_id=animal_id) if kind == 'DEATH'
                              else Q(birth__mother_id=animal_id) | Q(birth__crias__animal_id=animal_id))
                 rows = rows.filter(condition).distinct()
             result.extend(project(row) for row in rows.select_related('created_by', 'resolved_by'))
@@ -75,6 +88,11 @@ class ConsolidationCollectionView(DomainAPIView):
         return self.list_page(result)
 
     def post(self, request, ranch_id):
+        if isinstance(request.data, dict) and request.data.get('kind') in DEATH_KINDS:
+            from apps.health import deaths
+            values = self.input(deaths.DeathRequestInput)
+            return durable_response(request.user, values,
+                deaths.create_request(request.user, ranch_id, values, request_id_for(request)), status=201)
         if isinstance(request.data, dict) and request.data.get('kind') == 'BIRTH_CORRECTION':
             values = self.input(birth_requests.RequestInput)
             return durable_response(request.user, values,
@@ -86,6 +104,12 @@ class ConsolidationCollectionView(DomainAPIView):
 
 class ConsolidationDetailView(DomainAPIView):
     def get(self, request, ranch_id, correction_id):
+        if _death_request(ranch_id, correction_id):
+            from apps.health import deaths
+            row = deaths.visible_requests(request.user, ranch_id).filter(pk=correction_id).first()
+            if row is None:
+                raise NotFound()
+            return Response(deaths.request_data(row))
         if BirthCorrectionRequest.objects.filter(pk=correction_id, birth__ranch_id=ranch_id).exists():
             row = birth_requests.visible(request.user, ranch_id).filter(pk=correction_id).first()
             if row is None:
@@ -100,6 +124,10 @@ class ConsolidationDetailView(DomainAPIView):
 class ConsolidationResolveView(DomainAPIView):
     def post(self, request, ranch_id, correction_id, association_id=None):
         values = self.input(consolidation.ConsolidationResolveInput)
+        if _death_request(ranch_id, correction_id):
+            from apps.health import deaths
+            return durable_response(request.user, values, deaths.decide_request(request.user, ranch_id, correction_id,
+                values, request_id_for(request), expected_association_id=association_id))
         if BirthCorrectionRequest.objects.filter(pk=correction_id, birth__ranch_id=ranch_id).exists():
             return durable_response(request.user, values,
                 birth_requests.decide(request.user, ranch_id, correction_id, values, request_id_for(request),
@@ -118,6 +146,10 @@ class ConsolidationCancelView(DomainAPIView):
     def post(self, request, ranch_id, correction_id):
         from apps.core.exceptions import StateConflict, VersionConflict
         values = self.input(CancelInput)
+        if _death_request(ranch_id, correction_id):
+            from apps.health import deaths
+            return durable_response(request.user, values,
+                deaths.decide_request(request.user, ranch_id, correction_id, values, request_id_for(request), cancel=True))
         if BirthCorrectionRequest.objects.filter(pk=correction_id, birth__ranch_id=ranch_id).exists():
             return durable_response(request.user, values,
                 birth_requests.decide(request.user, ranch_id, correction_id, values, request_id_for(request), cancel=True))
@@ -149,7 +181,7 @@ class ConsolidationCancelView(DomainAPIView):
 
 class AssociationCorrectionsView(DomainAPIView):
     filters = {'status': options(['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED']),
-        'kind': options(['ANIMAL_CONSOLIDATION', 'BIRTH_CORRECTION']), 'ranch_id': serializers.UUIDField().run_validation}
+        'kind': options(KINDS), 'ranch_id': serializers.UUIDField().run_validation}
 
     def get(self, request, association_id):
         affiliations = duplicates.institutional_affiliations(request.user, association_id)
@@ -170,7 +202,13 @@ class AssociationCorrectionsView(DomainAPIView):
                 if explicit_ranch or exc.status_code not in (403, 404):
                     raise
                 continue
-            if selected != 'ANIMAL_CONSOLIDATION':
+            if not selected or selected in DEATH_KINDS:
+                from apps.health import deaths
+                rows = deaths.institutional_rows(affiliation)
+                rows = rows.filter(kind=selected) if selected else rows
+                result.extend({**deaths.request_data(row), 'ranch_name': affiliation.ranch.name}
+                              for row in (rows.filter(status=status) if status else rows))
+            if selected in (None, 'BIRTH_CORRECTION'):
                 offspring = CriaParto.objects.annotate(display_folio=duplicates.display_folio(
                     'animal_id', 'birth__ranch_id', at_opening=False))
                 rows = BirthCorrectionRequest.objects.filter(affiliation=affiliation).select_related(
@@ -183,7 +221,7 @@ class AssociationCorrectionsView(DomainAPIView):
                     'child_folios': {str(child.animal_id): child.display_folio for child in row.birth.display_offspring
                         if child.display_folio},
                 } for row in (rows.filter(status=status) if status else rows))
-            if selected != 'BIRTH_CORRECTION':
+            if selected in (None, 'ANIMAL_CONSOLIDATION'):
                 rows = AnimalConsolidationRequest.objects.filter(ranch_id=affiliation.ranch_id,
                     created_at__gte=affiliation.active_from).select_related('created_by', 'resolved_by').annotate(
                     canonical_folio=duplicates.display_folio('canonical_id'),

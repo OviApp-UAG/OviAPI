@@ -1187,7 +1187,11 @@ def _remitir_tramites_productivos(afiliacion, ended_at):
     from apps.animals.domain_models import ParentageChangeRequest
     from apps.reproduction.correction_models import AnimalConsolidationRequest, BirthCorrectionRequest
     from apps.reproduction.reservation_models import BirthReview
+    from apps.health.death_models import DeathCorrectionRequest
     candidates = (
+        (DeathCorrectionRequest.objects.filter(affiliation=afiliacion, status='PENDING'),
+         {'status': 'CANCELLED', 'resolved_at': ended_at,
+          'decision_reason': EXPLICACIONES_SISTEMA[REGLA_CIERRE_SALIDA]}),
         (BirthCorrectionRequest.objects.filter(affiliation=afiliacion, status='PENDING'),
          {'status': 'CANCELLED', 'resolved_at': ended_at,
           'decision_reason': EXPLICACIONES_SISTEMA[REGLA_CIERRE_SALIDA]}),

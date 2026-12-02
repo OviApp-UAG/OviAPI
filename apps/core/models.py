@@ -22,3 +22,4 @@ from apps.reproduction.correction_models import AnimalConsolidationRequest, Anim
 from apps.commercial.models import Offer
 from apps.animals.weaning_config_models import WeaningDetail, WeaningExpectation, WeaningPreview, WeaningReference
 from apps.animals.identifier_request_models import IdentifierRequest
+from apps.health.death_models import DeathCorrectionRequest

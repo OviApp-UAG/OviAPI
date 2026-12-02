@@ -76,6 +76,12 @@ class AnimalFact(BaseRegistro):
     exit_reason = models.CharField(max_length=20, blank=True)
     resolves = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT)
     annulled = models.BooleanField(default=False)
+    # Anulación por error documentado (REGLAS 7.2): el hecho se conserva marcado, con quien
+    # la decidió, cuándo y por qué. Solo las rutas de anulación de muerte la registran.
+    annulled_at = models.DateTimeField(null=True, blank=True)
+    annulled_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+                                    related_name='annulled_facts')
+    annulment_reason = models.CharField(max_length=1000, blank=True, default='')
     counterparty = models.JSONField(null=True, blank=True)
     amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     group_id = models.UUIDField(null=True, blank=True)

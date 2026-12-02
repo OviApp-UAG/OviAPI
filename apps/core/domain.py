@@ -141,7 +141,8 @@ def evidence_for(ranch_id, ids, purposes):
 class StrictDate(serializers.DateField):
     def to_internal_value(self, value):
         if not isinstance(value, str) or re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value) is None:
-            self.fail('invalid')
+            # El mensaje de DRF interpola el formato; sin él, un número o lista daba 500 en vez de 400.
+            self.fail('invalid', format='YYYY-MM-DD')
         return super().to_internal_value(value)
 
 

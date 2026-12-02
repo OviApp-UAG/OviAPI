@@ -186,17 +186,24 @@ def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolv
         raise ValidationError({'fecha_efectiva': 'La fecha no puede ser futura.'})
     if kind not in ('DEATH',) and not values.get('motivo'):
         raise ValidationError({'motivo': 'Indica el motivo.'})
-    if kind == 'DEATH' and stay.facts.filter(kind='DEATH', annulled=False).exists():
-        raise StateConflict()
+    if kind == 'DEATH':
+        from .deaths import require_alive
+        if stay.facts.filter(kind='DEATH', annulled=False).exists():
+            raise StateConflict()
+        # REGLAS 7.2: deja de estar vivo desde su fecha efectiva, sin hechos posteriores incompatibles.
+        require_alive(stay, values['fecha_efectiva'])
     if kind == 'MISSING':
         _require_reportable_missing(stay, values['fecha_efectiva'])
     row = AnimalFact.objects.create(**metadata(actor), animal_id=animal_id, stay=stay, kind=kind,
         effective_date=values['fecha_efectiva'], responsible=resolve_responsible(ranch.pk, values['responsable_id']),
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
-        reason=values.get('motivo') or values.get('causa') or '')
+        # La causa de una muerte solo sale de `causa`; vacía significa Pendiente, nunca el motivo de captura.
+        reason=(values.get('causa') or '') if kind == 'DEATH' else (values.get('motivo') or values.get('causa') or ''))
     if kind == 'DEATH':
         from apps.commercial.availability import on_animal_unavailable
+        from .deaths import death_data
         on_animal_unavailable(stay, 'DEATH', actor)
+        return row, {**death_data(row), 'motivo': row.reason}
     return row, {'id': str(row.pk), 'version': row.version, 'animal_id': str(animal_id), 'tipo': kind,
                  'fecha_efectiva': row.effective_date, 'motivo': row.reason}
 

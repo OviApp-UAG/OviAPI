@@ -2,6 +2,7 @@ from django.urls import path
 from apps.accounts.access_policy import PermissionCode as P
 from .views import TreatmentsView, AlertsView, FactView, ExternalExitView, HealthProductsView, HealthProductDetailView, AssessmentsView
 from .views import TreatmentCorrectionView, MissingResolutionView
+from .death_views import DeathAnnulView, DeathCorrectionView, DeathsView
 from .batches import TreatmentBatchDetailView, TreatmentBatchesView
 
 urlpatterns = [
@@ -12,12 +13,15 @@ urlpatterns = [
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/treatments/', TreatmentsView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/treatments/<uuid:treatment_id>/corrections/', TreatmentCorrectionView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/missing-reports/<uuid:report_id>/resolve/', MissingResolutionView.as_view()),
+    path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/deaths/', DeathsView.as_view(kind='DEATH', permission=P.MORTALITY_CAPTURE)),
+    path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/deaths/<uuid:death_id>/corrections/', DeathCorrectionView.as_view()),
+    path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/deaths/<uuid:death_id>/annul/', DeathAnnulView.as_view()),
     path('ranches/<uuid:ranch_id>/alerts/', AlertsView.as_view()),
     path('ranches/<uuid:ranch_id>/external-exits/', ExternalExitView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/reproductive-evaluations/', AssessmentsView.as_view()),
 ]
 for route, kind, permission in [
-    ('deaths', 'DEATH', P.MORTALITY_CAPTURE), ('missing-reports', 'MISSING', P.MORTALITY_CAPTURE),
+    ('missing-reports', 'MISSING', P.MORTALITY_CAPTURE),
     ('isolations', 'ISOLATION', P.ISOLATION_CAPTURE), ('reintegrations', 'REINTEGRATION', P.ISOLATION_CAPTURE),
 ]:
     urlpatterns.append(path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/' + route + '/', FactView.as_view(kind=kind, permission=permission)))
