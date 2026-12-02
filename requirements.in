@@ -7,3 +7,8 @@ python-dotenv>=1.2,<2
 psycopg[binary]>=3.3,<4
 gunicorn>=27,<28
 phonenumbers>=9.0,<10
+openpyxl>=3.1.5,<4
+
+boto3
+Pillow
+pypdf

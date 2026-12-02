@@ -14,6 +14,7 @@ ERRORS = {
     'INVALID_REQUEST': (400, 'No se pudo interpretar la solicitud.'),
     'AUTHENTICATION_REQUIRED': (401, 'Se requieren credenciales válidas.'),
     'PERMISSION_DENIED': (403, 'No tienes permiso para realizar esta acción.'),
+    'GLOBAL_SUSPENSION_REQUIRES_SUPPORT': (403, 'La entrega requiere intervención de soporte.'),
     'NOT_FOUND': (404, 'No se encontró el recurso solicitado.'),
     'METHOD_NOT_ALLOWED': (405, 'El método HTTP no está permitido.'),
     'CONFLICT': (409, 'La solicitud no se pudo completar por un conflicto.'),
@@ -31,6 +32,7 @@ DEFAULT_CODES = {
     status: code for code, (status, _) in ERRORS.items() if status not in (400, 409)
 }
 DEFAULT_CODES[400] = 'INVALID_REQUEST'
+DEFAULT_CODES[403] = 'PERMISSION_DENIED'
 # A bare 409 does not identify a business rule.
 DEFAULT_CODES[409] = 'CONFLICT'
 
@@ -39,6 +41,7 @@ ISSUES = {
     'INVALID_FORMAT': 'El formato o tipo del dato es incorrecto.',
     'OUT_OF_RANGE': 'El dato está fuera de los límites permitidos.',
     'INVALID_VALUE': 'El valor no está permitido.',
+    'UNSAFE_WORKBOOK': 'El libro contiene contenido no admitido.',
     'ALREADY_EXISTS': 'El valor ya existe.',
 }
 ISSUE_CODES = {
@@ -54,6 +57,7 @@ ISSUE_CODES = {
     'min_length': 'OUT_OF_RANGE',
     'max_length': 'OUT_OF_RANGE',
     'unique': 'ALREADY_EXISTS',
+    'unsafe_workbook': 'UNSAFE_WORKBOOK',
 }
 
 
@@ -84,6 +88,12 @@ class ServiceUnavailable(exceptions.APIException):
     def __init__(self, wait=None):
         self.wait = wait
         super().__init__()
+
+
+class GlobalSuspensionRequiresSupport(exceptions.APIException):
+    status_code = 403
+    default_code = 'GLOBAL_SUSPENSION_REQUIRES_SUPPORT'
+    default_detail = 'La entrega requiere intervención de soporte.'
 
 
 def validation_issues(detail, field=None):
@@ -131,6 +141,8 @@ def api_exception_handler(exc, context):
         code = IdempotencyConflict.default_code
     elif isinstance(exc, (VersionConflict, StateConflict, ServiceUnavailable)):
         code = exc.default_code
+    elif isinstance(exc, GlobalSuspensionRequiresSupport):
+        code = GlobalSuspensionRequiresSupport.default_code
     else:
         code = DEFAULT_CODES.get(response.status_code)
 

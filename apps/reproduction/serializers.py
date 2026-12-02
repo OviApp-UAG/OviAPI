@@ -1,6 +1,8 @@
 from rest_framework import serializers
 from apps.accounts.serializers import NameField, StrictCharField, StrictBooleanField, StrictSerializer
 from apps.core.domain import Command, UUID4Field, StrictDate, StrictNumber
+from apps.core.domain import PositiveInteger
+from apps.ranches.serializers import BaseVersion
 from apps.animals.serializers import ParentInput, MissingInput
 
 
@@ -14,6 +16,12 @@ class OffspringInput(StrictSerializer):
     padre = ParentInput()
     peso_nacimiento_kg = StrictNumber(max_digits=6, decimal_places=2, min_value=0.01, required=False, allow_null=True)
     faltantes = serializers.ListField(child=MissingInput(), required=False, max_length=20)
+
+
+class InstitutionalResolveInput(Command):
+    base_version = PositiveInteger(min_value=1)
+    decision = serializers.ChoiceField(choices=['APPROVE', 'REJECT'])
+    motivo = NameField(min_length=10, max_length=1000)
 
 class BirthInput(Command):
     madre_id = UUID4Field()
@@ -35,3 +43,14 @@ class BirthInput(Command):
         if len(values['crias']) > 10 and (not values.get('cantidad_extra_confirmada') or not values.get('motivo')):
             raise serializers.ValidationError('Más de diez crías requieren confirmación y motivo.')
         return values
+
+
+class DuplicateResolveInput(Command):
+    """DOC-002 §1.6.6: decisión, versión revisada del primer envío y Motivo.
+
+    §1.6.1: una transición lleva además `base_version`, aquí la de la revisión que se resuelve.
+    """
+    base_version = BaseVersion()
+    decision = serializers.ChoiceField(choices=['LINK_DUPLICATE', 'ADMIT_DISTINCT'])
+    first_resource_version = BaseVersion()
+    motivo = NameField(min_length=10, max_length=1000)

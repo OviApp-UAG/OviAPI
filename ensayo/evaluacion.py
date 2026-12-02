@@ -8,6 +8,8 @@ Una respuesta normalizada es un dict con ``estado_http`` (int o None), ``x_reque
 (str o None), ``cuerpo`` (dict o None) y ``error`` (texto de transporte o None).
 """
 
+import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 
@@ -885,7 +887,278 @@ def evaluar_reparto_auth(rafagas, modo, minimo=2, concurrencia=None):
     )
 
 
+# ---------------------------------------------------------------- API-013 afiliación
+
+
+def _acciones(eventos):
+    return [e.get('action') for e in eventos]
+
+
+def evaluar_aprobaciones_simultaneas(por_rancho, concurrencia=None):
+    """(a) Dos aprobaciones simultáneas de afiliaciones distintas del mismo rancho.
+
+    ``por_rancho``: lista de {'rancho', 'respuestas': [2 respuestas], 'afiliaciones': filas de
+    /api/ensayo/conteos/?afiliaciones_rancho=…}. Por rancho se espera 1×200 y 1×409
+    STATE_CONFLICT, una sola afiliación ACTIVE, la otra REJECTED con su alta CANCELLED por el
+    sistema y los eventos exactos de cada recurso.
+    """
+    defectos, todas = [], []
+    for caso in por_rancho:
+        rancho, respuestas, filas = caso['rancho'], caso['respuestas'], caso['afiliaciones']
+        todas.extend(respuestas)
+        estados = sorted((r.get('estado_http') or 0) for r in respuestas)
+        if estados != [200, 409]:
+            defectos.append(f'rancho {rancho}: {resumen_estados(respuestas)} (se esperaba 1× HTTP 200 y 1× HTTP 409)')
+        for respuesta in respuestas:
+            if respuesta.get('estado_http') == 409 and codigo_error(respuesta) != 'STATE_CONFLICT':
+                defectos.append(f'rancho {rancho}: 409 con {codigo_error(respuesta)} (se esperaba STATE_CONFLICT)')
+        activas = [f for f in filas if f.get('status') == 'ACTIVE']
+        if len(activas) != 1 or len(filas) != 2:
+            defectos.append(f'rancho {rancho}: {len(activas)} afiliaciones ACTIVE de {len(filas)} (se esperaba 1 de 2)')
+            continue
+        ganadora = activas[0]
+        perdedora = next(f for f in filas if f is not ganadora)
+        if perdedora.get('status') != 'REJECTED':
+            defectos.append(f"rancho {rancho}: la otra afiliación quedó {perdedora.get('status')} (se esperaba REJECTED)")
+        alta_perdedora = (perdedora.get('solicitudes') or [{}])[0]
+        if (alta_perdedora.get('status'), alta_perdedora.get('resolved_by_rule')) != (
+                'CANCELLED', 'afiliacion_aprobada_en_otra_asociacion'):
+            defectos.append(f'rancho {rancho}: la alta perdedora quedó {alta_perdedora.get("status")} '
+                            f'por {alta_perdedora.get("resolved_by_rule")!r} (se esperaba CANCELLED por el sistema)')
+        esperados = (
+            ('afiliación ganadora', ganadora.get('eventos', []), ['CREATE', 'RESOLVE']),
+            ('alta ganadora', (ganadora.get('solicitudes') or [{}])[0].get('eventos', []), ['CREATE', 'RESOLVE']),
+            ('afiliación perdedora', perdedora.get('eventos', []), ['CREATE', 'CANCEL']),
+            ('alta perdedora', alta_perdedora.get('eventos', []), ['CREATE', 'CANCEL']),
+        )
+        for nombre, eventos, acciones in esperados:
+            if _acciones(eventos) != acciones:
+                defectos.append(f'rancho {rancho}: eventos de la {nombre} = {_acciones(eventos)} (se esperaba {acciones})')
+        cancelaciones = [e for e in perdedora.get('eventos', []) if e.get('action') == 'CANCEL']
+        if any(e.get('actor_type') != 'SYSTEM' for e in cancelaciones):
+            defectos.append(f'rancho {rancho}: la cancelación de la perdedora no la registró el sistema')
+    if any(es_5xx(r) or r.get('error') for r in todas):
+        defectos.append('hubo respuestas 5xx o errores de transporte')
+    defectos.extend(defectos_request_id(todas))
+    return Resultado(
+        clave='api013_aprobacion_simultanea',
+        nombre='Aprobaciones simultáneas de dos afiliaciones del mismo rancho (dos asociaciones)',
+        casos=['RF-02', 'REGLAS 2.4', 'MODELO_DE_DATOS «Afiliación»', 'API-013'],
+        estado=PASO if not defectos else FALLO,
+        esperado='Por rancho: 1× HTTP 200 y 1× HTTP 409 STATE_CONFLICT; 1 afiliación ACTIVE, la otra REJECTED con su '
+                 'alta CANCELLED por el sistema; eventos CREATE+RESOLVE de la ganadora y CREATE+CANCEL de la perdedora',
+        observado=f'{len(por_rancho)} ranchos; {resumen_estados(todas)}',
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_salida_simultanea(vencidas, vigente, respuestas_vencidas, respuesta_vigente, comandos,
+                              concurrencia=None):
+    """(b) Confirmación de baja simultánea con varias ejecuciones del comando de vencimiento.
+
+    ``vencidas``: filas (una afiliación por rancho) cuyo plazo ya venció; ``vigente``: fila de la
+    baja aún en plazo; ``respuestas_vencidas``: confirmaciones enviadas a las vencidas mientras
+    corrían los comandos; ``comandos``: [{'codigo', 'terminadas'}]. Cada vencida debe terminar
+    una sola vez, por el sistema, con ``ended_at`` igual a la fecha límite, un solo evento CLOSE y
+    un solo expediente; las confirmaciones de vencidas, 409 STATE_CONFLICT; la vigente, 200.
+    """
+    defectos = []
+    for fila in vencidas:
+        prefijo = f"afiliación {fila.get('id')}"
+        if fila.get('status') != 'ENDED':
+            defectos.append(f"{prefijo}: quedó {fila.get('status')} (se esperaba ENDED)")
+        if fila.get('ended_at') != fila.get('withdrawal_due_at'):
+            defectos.append(f"{prefijo}: ended_at={fila.get('ended_at')} distinto de la fecha límite {fila.get('withdrawal_due_at')}")
+        cierres = [e for e in fila.get('eventos', []) if e.get('action') == 'CLOSE']
+        if len(cierres) != 1:
+            defectos.append(f'{prefijo}: {len(cierres)} eventos CLOSE (se esperaba 1)')
+        elif (cierres[0].get('actor_type'), cierres[0].get('system_rule')) != ('SYSTEM', 'vencimiento_baja_afiliacion'):
+            defectos.append(f'{prefijo}: el cierre no fue del sistema por vencimiento')
+        if fila.get('archivos') != 1 or fila.get('archivo_snapshot_at') != fila.get('ended_at'):
+            defectos.append(f"{prefijo}: {fila.get('archivos')} expedientes, instantánea {fila.get('archivo_snapshot_at')} "
+                            '(se esperaba 1 con snapshot_at = ended_at)')
+        if _acciones(fila.get('eventos_archivo', [])) != ['CREATE']:
+            defectos.append(f"{prefijo}: eventos del expediente = {_acciones(fila.get('eventos_archivo', []))}")
+        baja = next((s for s in fila.get('solicitudes', []) if s.get('kind') == 'WITHDRAWAL'), {})
+        if baja.get('status') != 'APPROVED' or _acciones(baja.get('eventos', [])) != ['RESOLVE']:
+            defectos.append(f"{prefijo}: la baja quedó {baja.get('status')} con eventos {_acciones(baja.get('eventos', []))}")
+    for indice, respuesta in enumerate(respuestas_vencidas):
+        if respuesta.get('estado_http') != 409 or codigo_error(respuesta) != 'STATE_CONFLICT':
+            defectos.append(f'confirmación {indice} de una vencida: {describir(respuesta)} (se esperaba 409 STATE_CONFLICT)')
+    if respuesta_vigente.get('estado_http') != 200:
+        defectos.append(f'confirmación de la baja vigente: {describir(respuesta_vigente)} (se esperaba 200)')
+    cierres_vigente = [e for e in vigente.get('eventos', []) if e.get('action') == 'CLOSE']
+    if vigente.get('status') != 'ENDED' or len(cierres_vigente) != 1 or cierres_vigente[0].get('actor_type') != 'USER':
+        defectos.append(f"baja vigente: {vigente.get('status')} con {len(cierres_vigente)} cierres "
+                        '(se esperaba ENDED con 1 cierre de la administradora)')
+    if vigente.get('archivos') != 1:
+        defectos.append(f"baja vigente: {vigente.get('archivos')} expedientes (se esperaba 1)")
+    for indice, comando in enumerate(comandos):
+        if comando.get('codigo') != 0 or comando.get('terminadas') is None:
+            defectos.append(f"comando {indice}: código {comando.get('codigo')}, salida no reconocida")
+    por_comando = sum(c.get('terminadas') or 0 for c in comandos)
+    if por_comando > len(vencidas):
+        defectos.append(f'los comandos informan {por_comando} terminaciones para {len(vencidas)} bajas vencidas')
+    todas = [*respuestas_vencidas, respuesta_vigente]
+    defectos.extend(defectos_request_id(todas))
+    return Resultado(
+        clave='api013_salida_simultanea',
+        nombre='Confirmación de baja simultánea con el comando de vencimiento (varias ejecuciones)',
+        casos=['RF-02', 'REGLAS 2.4', 'REGLAS 7.1', 'A-03/A-23 desafiliación y archivo', 'API-013'],
+        estado=PASO if not defectos else FALLO,
+        esperado='Cada baja vencida: ENDED una sola vez con ended_at = fecha límite, 1 CLOSE del sistema, 1 expediente; '
+                 'confirmaciones de vencidas 409 STATE_CONFLICT; la vigente 200; comandos con código 0',
+        observado=(f'{len(vencidas)} vencidas terminadas: {por_comando} por los comandos y '
+                   f'{len(vencidas) - por_comando} al tratarlas por la API; {resumen_estados(respuestas_vencidas)} en '
+                   f'confirmaciones de vencidas; vigente {describir(respuesta_vigente)}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
 # ---------------------------------------------------------------- pendientes y salida
+
+
+# ---------------------------------------------------------------- API-021: parto por la ruta del producto
+
+INSTANTE_UTC = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$')
+CAMPOS_ACUSE = {'operation_id', 'status', 'received_at', 'resource_id', 'resource_version'}
+
+
+def acuse_de(respuesta):
+    cuerpo = respuesta.get('cuerpo')
+    if isinstance(cuerpo, dict) and isinstance(cuerpo.get('meta'), dict):
+        return cuerpo['meta'].get('receipt')
+    return None
+
+
+def defectos_mismo_resultado(respuestas, estado):
+    """Todas con el mismo estado HTTP, el mismo `data` y el mismo acuse; `request_id` propio."""
+    defectos = []
+    for indice, respuesta in enumerate(respuestas):
+        if respuesta.get('error') or respuesta.get('estado_http') != estado:
+            defectos.append(f'envío {indice}: {describir(respuesta)} (se esperaba HTTP {estado})')
+    correctas = [r for r in respuestas if r.get('estado_http') == estado]
+    for nombre, lectura in (('resultados', datos_de), ('acuses', acuse_de)):
+        distintos = {json.dumps(lectura(r), sort_keys=True) for r in correctas}
+        if len(distintos) > 1:
+            defectos.append(f'{len(distintos)} {nombre} distintos para la misma operación (se esperaba 1)')
+    defectos.extend(defectos_request_id(respuestas))
+    return defectos
+
+
+def defectos_acuse(acuse, operation_id, estados, recurso, version):
+    if not isinstance(acuse, dict):
+        return ['la respuesta no trae meta.receipt']
+    defectos = []
+    if set(acuse) != CAMPOS_ACUSE:
+        defectos.append(f'el acuse trae los campos {sorted(acuse)}')
+    if acuse.get('operation_id') != operation_id:
+        defectos.append(f'el acuse es de la operación {acuse.get("operation_id")}, no de {operation_id}')
+    if acuse.get('status') not in estados:
+        defectos.append(f'estado del acuse {acuse.get("status")!r}; se esperaba {" o ".join(estados)}')
+    if not isinstance(acuse.get('received_at'), str) or not INSTANTE_UTC.match(acuse['received_at']):
+        defectos.append(f'received_at no es un instante UTC con Z: {acuse.get("received_at")!r}')
+    if recurso is None or (acuse.get('resource_id'), acuse.get('resource_version')) != (recurso, version):
+        defectos.append(f'el acuse apunta a {acuse.get("resource_id")} v{acuse.get("resource_version")}; '
+                        f'el resultado es {recurso} v{version}')
+    return defectos
+
+
+def evaluar_parto_producto(rondas, conteos, esperados_conteos, operation_id, crias_esperadas=2, concurrencia=None):
+    todas = [r for ronda in rondas for r in ronda]
+    defectos = defectos_mismo_resultado(todas, 201)
+    primera = next((r for r in todas if r.get('estado_http') == 201), {})
+    parto, acuse = datos_de(primera) or {}, acuse_de(primera)
+    crias, mapa = parto.get('crias') or [], parto.get('client_refs') or []
+    if (parto.get('nacidos_vivos'), parto.get('mortinatos')) != (crias_esperadas, 0):
+        defectos.append(f'conteos del parto: {parto.get("nacidos_vivos")} vivos y {parto.get("mortinatos")} mortinatos; '
+                        f'se esperaban {crias_esperadas} y 0')
+    identidades = [c.get('id') for c in crias]
+    if len(set(identidades)) != crias_esperadas or [m.get('animal_id') for m in mapa] != identidades:
+        defectos.append(f'{len(crias)} crías y {len(mapa)} client_refs; se esperaban {crias_esperadas} identidades '
+                        'distintas y el mismo orden en ambos')
+    defectos.extend(defectos_acuse(acuse, operation_id, ('EVIDENCE_PENDING',), parto.get('id'), parto.get('version')))
+    defectos.extend(defectos_conteos(conteos, esperados_conteos, 'conteo en base'))
+    return Resultado(
+        clave='api021_reintentos', nombre='API-021: parto de dos crías por la ruta del producto, con reserva, reenviado',
+        casos=['A-06', 'RF-06', 'RNF-07', 'ADR-005'], estado=PASO if not defectos else FALLO,
+        esperado=(f'{len(todas)} respuestas HTTP 201 con el mismo Parto y el mismo acuse EVIDENCE_PENDING; 1 parto, '
+                  f'{crias_esperadas} crías, 1 operación, 1 evento de auditoría y la reserva consumida una vez'),
+        observado=(f'{resumen_estados(todas)}; parto {parto.get("id")} v{parto.get("version")}, acuse '
+                   f'{(acuse or {}).get("status")}; conteos {conteos}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+        detalle={'procesos': procesos_de(todas)},
+    )
+
+
+def evaluar_parto_producto_otro_contenido(conflictos, conteos_antes, conteos_despues, primera, reenvio, concurrencia=None):
+    defectos = defectos_todos_con_error(conflictos, 409, 'IDEMPOTENCY_CONFLICT')
+    defectos.extend(f'envío {i}: un conflicto no lleva acuse' for i, r in enumerate(conflictos) if acuse_de(r) is not None)
+    if conteos_antes != conteos_despues:
+        defectos.append(f'cambiaron filas: antes {conteos_antes}, después {conteos_despues}')
+    if (reenvio.get('estado_http') != 201 or datos_de(primera) is None or datos_de(reenvio) != datos_de(primera)
+            or acuse_de(reenvio) != acuse_de(primera)):
+        defectos.append(f'el reenvío del contenido original ya no devuelve el primer resultado: {describir(reenvio)}')
+    return Resultado(
+        clave='api021_otro_contenido', nombre='API-021: misma operación con otro contenido por la ruta del producto',
+        casos=['A-06', 'ADR-005'], estado=PASO if not defectos else FALLO,
+        esperado=('Todas HTTP 409 IDEMPOTENCY_CONFLICT sin acuse ni filas nuevas; el contenido original sigue '
+                  'devolviendo el primer resultado'),
+        observado=(f'{resumen_estados(conflictos)}; totales sin cambio = {conteos_antes == conteos_despues}; '
+                   f'reenvío del original: {describir(reenvio)}'),
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_parto_producto_rollback(respuestas, conteos_antes, conteos_despues, conteos_operacion, concurrencia=None):
+    defectos = defectos_todos_con_error(respuestas, 404, 'NOT_FOUND')
+    # Límite actual declarado frente a ADR-005: el rechazo revierte la operación, así que un
+    # acuse en esta respuesta no correspondería a nada guardado.
+    defectos.extend(f'envío {i}: trae acuse, pero el rechazo no deja operación guardada'
+                    for i, r in enumerate(respuestas) if acuse_de(r) is not None)
+    if conteos_antes != conteos_despues:
+        defectos.append(f'quedaron filas de un parto rechazado: antes {conteos_antes}, después {conteos_despues}')
+    defectos.extend(defectos_conteos(
+        conteos_operacion, {'operaciones_con_id': 0, 'partos_madre': 0, 'crias_madre': 0, 'revisiones_madre': 0},
+        'parto rechazado'))
+    return Resultado(
+        clave='api021_rollback', nombre='API-021: segunda cría inválida a media transacción por la ruta del producto',
+        casos=['A-06', 'RF-06', 'RNF-07'], estado=PASO if not defectos else FALLO,
+        esperado='Todas HTTP 404 NOT_FOUND; cero filas nuevas (ni parto, ni primera cría, ni operación)',
+        observado=f'{resumen_estados(respuestas)}; totales sin cambio = {conteos_antes == conteos_despues}; {conteos_operacion}',
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
+
+
+def evaluar_parto_producto_duplicado(pares, conteos, concurrencia=None):
+    """`pares` son (operation_id, respuesta) de capturas distintas del mismo parto, enviadas a la vez."""
+    respuestas = [r for _, r in pares]
+    defectos = defectos_request_id(respuestas)
+    confirmadas = [o for o, r in pares if r.get('estado_http') == 201]
+    for operacion, respuesta in pares:
+        datos, acuse = datos_de(respuesta) or {}, acuse_de(respuesta)
+        if respuesta.get('estado_http') == 201:
+            defectos.extend(defectos_acuse(acuse, operacion, ('EVIDENCE_PENDING',), datos.get('id'), datos.get('version')))
+        elif respuesta.get('estado_http') == 202:
+            if datos.get('status') != 'UNDER_REVIEW' or 'crias' in datos:
+                defectos.append(f'operación {operacion}: una revisión no declara animales ni otro estado ({datos})')
+            defectos.extend(defectos_acuse(acuse, operacion, ('UNDER_REVIEW',), datos.get('id'), datos.get('version')))
+        else:
+            defectos.append(f'operación {operacion}: {describir(respuesta)} (se esperaba HTTP 201 o 202)')
+    if len(confirmadas) != 1:
+        defectos.append(f'{len(confirmadas)} capturas confirmadas (HTTP 201); se esperaba exactamente 1')
+    defectos.extend(defectos_conteos(conteos, {
+        'partos_madre': 1, 'crias_madre': 1, 'revisiones_madre': len(pares) - 1, 'nuevas_animales': 1,
+        'nuevas_operaciones': len(pares),
+    }, 'conteo en base'))
+    return Resultado(
+        clave='api021_duplicado', nombre='API-021: capturas distintas del mismo parto enviadas a la vez',
+        casos=['RF-06', 'RNF-07', 'ADR-005', 'Regla 3.5'], estado=PASO if not defectos else FALLO,
+        esperado=(f'Exactamente 1 HTTP 201 y {len(pares) - 1} HTTP 202 UNDER_REVIEW con su acuse; 1 parto y 1 cría: '
+                  'las capturas en revisión no agregan animales'),
+        observado=f'{resumen_estados(respuestas)}; conteos {conteos}',
+        concurrencia=concurrencia or {}, defectos=defectos[:50],
+    )
 
 
 def pendiente(clave, nombre, casos, motivo):

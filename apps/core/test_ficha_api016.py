@@ -1,21 +1,26 @@
-"""API-016: ficha completa, compra con edad aproximada y padres desconocidos, foto fallida (RF-05, RF-15, RF-20; A-12, A-28)."""
+"""API-016: ficha completa, compra con edad aproximada y padres desconocidos, foto fallida (RF-05, RF-15, RF-20; A-12, A-28).
 
-from datetime import date, datetime, timedelta, timezone as dt_timezone
+La foto se sube por `POST files/` (API-020) contra un almacén en memoria; ninguna prueba toca S3."""
+
+from datetime import date, timedelta
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.accounts.access_policy import PROFILE_CATALOG
 from apps.accounts.test_helpers import authenticate_client
 from apps.animals.domain_models import AnimalCatalogValue, ExternalAncestor, Parentage
-from apps.animals.models import Animal, EstanciaAnimal, Faltante, FolioEstancia, Medicion
-from apps.core.models import Auditoria
+from apps.animals.models import Animal, EstanciaAnimal, Faltante, Medicion
 from apps.core.test_integrated_domains import seed_owner
 from apps.ranches.models import Vinculo
-from apps.storage.models import EvidenceFile
+from apps.storage import almacen_memoria
+from apps.storage.almacen_memoria import AlmacenMemoria
+from apps.storage.models import EvidenceFile, EvidenceLink
+from apps.storage.test_evidencias import RUTA_ARCHIVOS, huella, jpeg
 
 ENTRY = date(2026, 11, 1)
 
@@ -31,8 +36,9 @@ class FichaCase(TestCase):
 
     def evidence(self, purpose='PURCHASE', ranch=None):
         return EvidenceFile.objects.create(
-            ranch=ranch or self.ranch, uploader=self.owner, purpose=purpose, status='CONFIRMED',
-            content_type='image/jpeg', size_bytes=1, sha256='0' * 64, object_key=f'qa/{uuid4()}',
+            ranch=ranch or self.ranch, uploader=self.owner, purpose=purpose, status='AVAILABLE',
+            content_type='image/jpeg', size_bytes=1, input_sha256='0' * 64, stored_sha256='1' * 64,
+            confirmed_at=timezone.now(), object_key=f'qa/{uuid4()}',
         )
 
     def worker(self):
@@ -124,11 +130,25 @@ class CompraTests(FichaCase):
         self.assertTrue(data['evidencia_pendiente'])
 
 
+@override_settings(EVIDENCE_STORAGE_BACKEND=almacen_memoria.RUTA)
 class FotoFallidaTests(FichaCase):
-    """A-12: la foto fallida deja la misma ficha Pendiente de evidencia; adjuntarla no duplica inventario."""
+    """A-12: la foto fallida deja la misma ficha Pendiente de evidencia; subirla después
+    por `POST files/` (API-020) la completa sin otra alta ni cambio de inventario."""
 
-    def pending_purchase(self):
-        return self.buy(evidence_ids=[], faltantes=[self.missing('evidence_ids')])['data']
+    def setUp(self):
+        super().setUp()
+        AlmacenMemoria.reiniciar()
+
+    def pending_purchase(self, **overrides):
+        return self.buy(evidence_ids=[], faltantes=[self.missing('evidence_ids')], **overrides)['data']
+
+    def upload(self, animal_id, client=None, purpose='PURCHASE', operation_id=None, file_id=None, content=None):
+        content = content or jpeg()
+        return (client or self.client).post(RUTA_ARCHIVOS, {
+            'file_id': str(file_id or uuid4()), 'operation_id': str(operation_id or uuid4()),
+            'resource_id': str(animal_id), 'purpose': purpose, 'sha256': huella(content),
+            'file': SimpleUploadedFile('foto.jpg', content, content_type='image/jpeg'),
+        }, format='multipart')
 
     def test_failed_photo_leaves_evidence_pending_and_is_visible_in_the_detail(self):
         data = self.pending_purchase()
@@ -137,55 +157,49 @@ class FotoFallidaTests(FichaCase):
         self.assertTrue(detail['evidencia_pendiente'])
         self.assertEqual(detail['faltantes'][0]['campo'], 'evidence_ids')
         self.assertEqual(detail['evidence_ids'], [])
+        listed = self.call('get', f'{self.root}/animals/?estado_registro=EVIDENCE_PENDING', 200)['data']
+        self.assertEqual([row['id'] for row in listed], [data['id']])
 
-    def test_worker_attaches_photo_to_the_same_record_without_a_new_registration(self):
+    def test_worker_uploads_photo_to_the_same_record_without_a_new_registration(self):
         data = self.pending_purchase()
         inventory = self.call('get', f'{self.root}/inventory/', 200)['data']['vivos']
-        photo = self.evidence()
-        operation_id = str(uuid4())
         worker = self.worker()
-        result = self.complete(data['id'], {'evidence_ids': [str(photo.pk)]}, client=worker, operation_id=operation_id)['data']
-        self.assertEqual((result['id'], result['version'], result['estado_registro']), (data['id'], 2, 'COMPLETE'))
-        self.assertEqual(result['evidence_ids'], [str(photo.pk)])
-        self.assertEqual(Animal.objects.count(), 1)
-        self.assertEqual(EstanciaAnimal.objects.count(), 1)
+        file_id, operation_id, content = uuid4(), uuid4(), jpeg()
+        response = self.upload(data['id'], client=worker, file_id=file_id, operation_id=operation_id, content=content)
+        self.assertEqual(response.status_code, 201, response.content)
+        detail = self.call('get', f"{self.root}/animals/{data['id']}/", 200)['data']
+        self.assertEqual((detail['id'], detail['version'], detail['estado_registro']), (data['id'], 2, 'COMPLETE'))
+        self.assertEqual((detail['evidence_ids'], detail['faltantes'], detail['evidencia_pendiente']), ([str(file_id)], [], False))
+        self.assertEqual((Animal.objects.count(), EstanciaAnimal.objects.count()), (1, 1))
         self.assertEqual(self.call('get', f'{self.root}/inventory/', 200)['data']['vivos'], inventory)
         self.assertEqual(Faltante.objects.get(field='evidence_ids').status, 'RESOLVED')
-        self.assertEqual(Auditoria.objects.filter(operation__operation_id=operation_id, action='LINK_EVIDENCE').count(), 1)
-        # Reintento con la misma operación: mismo resultado, sin otro vínculo.
-        again = self.complete(data['id'], {'evidence_ids': [str(photo.pk)]}, client=worker,
-                              operation_id=operation_id, base_version=1)['data']
-        self.assertEqual(again, result)
-        self.assertEqual(Animal.objects.get(pk=data['id']).evidence.count(), 1)
+        # Reintento de la misma carga: mismo archivo, sin otro vínculo ni otra versión.
+        again = self.upload(data['id'], client=worker, file_id=file_id, operation_id=operation_id, content=content)
+        self.assertEqual(again.status_code, 201, again.content)
+        self.assertEqual((EvidenceLink.objects.count(), Animal.objects.get(pk=data['id']).version), (1, 2))
 
-    def test_photo_cannot_be_completed_twice_or_with_foreign_evidence(self):
-        data = self.pending_purchase()
-        _, foreign_ranch = seed_owner()
-        self.complete(data['id'], {'evidence_ids': [str(self.evidence(ranch=foreign_ranch).pk)]}, 400)
-        self.complete(data['id'], {'evidence_ids': [str(self.evidence(purpose='GENETIC').pk)]}, 400)
-        self.complete(data['id'], {'evidence_ids': [str(self.evidence().pk)]})
-        self.complete(data['id'], {'evidence_ids': [str(self.evidence().pk)]}, 400)
-        self.assertEqual(Animal.objects.get(pk=data['id']).evidence.count(), 1)
-
-    def test_photo_completion_keeps_provisional_while_other_data_is_missing(self):
+    def test_photo_keeps_provisional_while_other_data_is_missing_until_completed(self):
         data = self.buy(evidence_ids=[], peso_actual_kg=..., fecha_peso=...,
                         faltantes=[self.missing('evidence_ids'), self.missing('peso_actual_kg')])['data']
-        result = self.complete(data['id'], {'evidence_ids': [str(self.evidence().pk)]})['data']
-        self.assertEqual(result['estado_registro'], 'PROVISIONAL')
-        self.assertEqual([item['campo'] for item in result['faltantes']], ['peso_actual_kg'])
+        self.assertEqual(self.upload(data['id']).status_code, 201)
+        detail = self.call('get', f"{self.root}/animals/{data['id']}/", 200)['data']
+        self.assertEqual(detail['estado_registro'], 'PROVISIONAL')
+        self.assertEqual([item['campo'] for item in detail['faltantes']], ['peso_actual_kg'])
         result = self.complete(data['id'], {'peso_actual_kg': 40.25, 'fecha_peso': ENTRY.isoformat()})['data']
         self.assertEqual((result['estado_registro'], result['faltantes']), ('COMPLETE', []))
         self.assertEqual(str(Medicion.objects.get(animal_id=data['id']).value), '40.25')
 
-    def test_birth_with_pending_photo_is_completed_by_a_worker_on_the_same_record(self):
-        animal = Animal.objects.create(sex='FEMALE', breed_code='PELIBUEY', color_code='BLANCO', registered_at=timezone.now(),
-                                       birth_date=ENTRY, registry_status='EVIDENCE_PENDING')
-        stay = EstanciaAnimal.objects.create(animal=animal, ranch=self.ranch, custodian=self.owner, entry_date=ENTRY, entry_reason='NACIMIENTO')
-        FolioEstancia.objects.create(estancia=stay, ranch=self.ranch, folio='CR-1', folio_normalizado='CR-1',
-                                     valid_from=datetime.combine(ENTRY, datetime.min.time(), dt_timezone.utc))
-        result = self.complete(animal.pk, {'evidence_ids': [str(self.evidence(purpose='BIRTH').pk)]}, client=self.worker())['data']
-        self.assertEqual((result['id'], result['estado_registro']), (str(animal.pk), 'COMPLETE'))
-        self.assertEqual(Animal.objects.count(), 1)
+    def test_weight_completed_first_leaves_only_the_photo_pending(self):
+        data = self.buy(evidence_ids=[], peso_actual_kg=..., fecha_peso=...,
+                        faltantes=[self.missing('evidence_ids'), self.missing('peso_actual_kg')])['data']
+        result = self.complete(data['id'], {'peso_actual_kg': 39, 'fecha_peso': ENTRY.isoformat()})['data']
+        self.assertEqual(result['estado_registro'], 'EVIDENCE_PENDING')
+        self.assertTrue(result['evidencia_pendiente'])
+
+    def test_completions_does_not_accept_photos(self):
+        data = self.pending_purchase()
+        self.complete(data['id'], {'evidence_ids': [str(self.evidence().pk)]}, 400)
+        self.assertEqual(Animal.objects.get(pk=data['id']).evidence.count(), 0)
 
     def test_worker_cannot_complete_data_that_needs_direct_edit(self):
         data = self.buy(peso_actual_kg=..., fecha_peso=..., faltantes=[self.missing('peso_actual_kg')])['data']
@@ -197,14 +211,14 @@ class FotoFallidaTests(FichaCase):
         self.complete(data['id'], {'sexo': 'MALE'}, 400)
         self.complete(data['id'], {'peso_actual_kg': 50, 'fecha_peso': ENTRY.isoformat()}, 400)
         self.assertEqual(Animal.objects.get(pk=data['id']).sex, 'FEMALE')
-        pending = self.buy(folio='C-2', evidence_ids=[], faltantes=[self.missing('evidence_ids')])['data']
+        pending = self.buy(folio='C-2', sexo='UNDETERMINED', faltantes=[self.missing('sexo')])['data']
         Animal.objects.filter(pk=pending['id']).update(registry_status='ANNULLED')
-        self.complete(pending['id'], {'evidence_ids': [str(self.evidence().pk)]}, 409)
+        self.complete(pending['id'], {'sexo': 'MALE'}, 409)
 
     def test_stale_version_is_rejected(self):
-        data = self.buy(evidence_ids=[], faltantes=[self.missing('evidence_ids')])['data']
-        self.complete(data['id'], {'evidence_ids': [str(self.evidence().pk)]}, 409, base_version=7)
-        self.assertEqual(Animal.objects.get(pk=data['id']).registry_status, 'EVIDENCE_PENDING')
+        data = self.buy(folio='C-3', sexo='UNDETERMINED', faltantes=[self.missing('sexo')])['data']
+        self.complete(data['id'], {'sexo': 'MALE'}, 409, base_version=7)
+        self.assertEqual(Animal.objects.get(pk=data['id']).sex, 'UNKNOWN')
 
 
 class EdadTests(FichaCase):

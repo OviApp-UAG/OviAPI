@@ -394,8 +394,10 @@ class MeView(APIView):
         }
 
     def get(self, request):
-        _session_required(request)
-        return Response(self._response_data(request.user), status=200)
+        session = _session_required(request)
+        response = Response({**self._response_data(request.user), 'device_id': str(session.device_id)}, status=200)
+        response['Cache-Control'] = 'no-store'
+        return response
 
     def patch(self, request):
         session = _session_required(request)

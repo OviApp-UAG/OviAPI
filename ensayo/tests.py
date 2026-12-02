@@ -38,6 +38,8 @@ RUTAS_ENSAYO = (
     '/api/ensayo/canario/alta-unica/', '/api/ensayo/verificacion/', '/api/ensayo/auditoria/inmutable/',
 )
 CLASE_AUTH_VERIFICACION = 'ensayo.autenticacion.AutenticacionEnsayoVerificacion'
+CLASE_AUTH_PARTOS = 'ensayo.autenticacion.AutenticacionEnsayoPartos'
+CLASE_AUTH_AFILIACION = 'ensayo.autenticacion.AutenticacionEnsayoAfiliacion'
 MIDDLEWARE_ENSAYO = 'ensayo.middleware.ProcesoEnsayoMiddleware'
 ENTREGA_ENSAYO = 'ensayo.entrega.EntregaEnsayo'
 RUTA_TELEFONO = '/api/v1/auth/phone-verifications/'
@@ -71,7 +73,7 @@ class ConfiguracionNormalSinEnsayoTests(SimpleTestCase):
 
     def test_la_autenticacion_de_ensayo_no_existe_fuera_de_settings_ensayo(self):
         clases = settings.REST_FRAMEWORK.get('DEFAULT_AUTHENTICATION_CLASSES', [])
-        for ruta_clase in ('ensayo.autenticacion.AutenticacionEnsayo', CLASE_AUTH_VERIFICACION):
+        for ruta_clase in ('ensayo.autenticacion.AutenticacionEnsayo', CLASE_AUTH_VERIFICACION, CLASE_AUTH_PARTOS, CLASE_AUTH_AFILIACION):
             self.assertNotIn(ruta_clase, clases)
         self.assertFalse(any(c.startswith('ensayo.') for c in clases))
         for vista in vistas(rutas_normales):
@@ -120,7 +122,8 @@ class SalvaguardasSettingsEnsayoTests(SimpleTestCase):
         modulo = self.cargar({'OVIAPI_ENSAYO': '1'}, 'oviapp_ensayo')
         clases = modulo.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES']
         # La sesión sigue primero; la de ensayo se agrega al final.
-        self.assertEqual(clases, [*config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'], CLASE_AUTH_VERIFICACION])
+        self.assertEqual(clases, [*config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'],
+                                  CLASE_AUTH_VERIFICACION, CLASE_AUTH_PARTOS, CLASE_AUTH_AFILIACION])
         self.assertEqual(modulo.MIDDLEWARE[0], MIDDLEWARE_ENSAYO)
         self.assertEqual(modulo.MIDDLEWARE[1:], list(config.settings.MIDDLEWARE))
         self.assertNotIn(CLASE_AUTH_VERIFICACION, config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'])
@@ -165,6 +168,7 @@ def rest_framework_de_ensayo():
         **config.settings.REST_FRAMEWORK,
         'DEFAULT_AUTHENTICATION_CLASSES': [
             *config.settings.REST_FRAMEWORK['DEFAULT_AUTHENTICATION_CLASSES'], CLASE_AUTH_VERIFICACION,
+            CLASE_AUTH_AFILIACION, CLASE_AUTH_PARTOS,
         ],
     }
 
@@ -930,3 +934,428 @@ class EvaluacionApi005Tests(SimpleTestCase):
         self.assertEqual(E.evaluar_reparto_auth({'r': ['1', '2'], 's': ['1', '1']}, E.MODO_GTHREAD).estado, E.FALLO)
         self.assertEqual(E.evaluar_reparto_auth({}, E.MODO_GTHREAD).estado, E.FALLO)
         self.assertEqual(E.evaluar_reparto_auth({'r': ['1']}, E.MODO_HILOS).estado, E.NO_EJECUTADA)
+
+
+# ------------------------------------------------------------------ API-021: parto por la ruta del producto
+
+
+def cuerpo_parto_producto(**extra):
+    conductor = cargar_modulo('ensayo_concurrencia_api021', RAIZ / 'tools' / 'ensayo_concurrencia.py')
+    return conductor.cuerpo_parto_producto(
+        D.MADRE_PARTO_REINTENTOS, D.OPERACION_PARTO_REINTENTOS, [dict(c) for c in D.CRIAS_PARTO_REINTENTOS], **extra)
+
+
+RAIZ_PARTOS = f'/api/v1/ranches/{D.RANCHO_PARTOS}'
+RUTA_PARTOS = f'{RAIZ_PARTOS}/births/'
+RUTA_RESERVA = f'{RAIZ_PARTOS}/animals/{D.MADRE_PARTO_REINTENTOS}/birth-reservations/'
+
+
+class BaseSinteticaPartosTests(TestCase):
+    def test_carga_repetible_con_lo_que_exige_la_ruta_real(self):
+        from apps.animals.domain_models import AnimalCatalogValue
+        from apps.core.models import Animal, EstanciaAnimal, Ranch, Vinculo
+        from django.contrib.auth import get_user_model
+
+        from .sintetico import cargar_base_sintetica
+
+        def filas():
+            return (get_user_model().objects.count(), Ranch.objects.count(), Vinculo.objects.count(),
+                    Animal.objects.count(), EstanciaAnimal.objects.count(), AnimalCatalogValue.objects.count())
+
+        primera = cargar_base_sintetica()
+        self.assertEqual((primera['cuentas_partos'], primera['animales_partos']), (1, len(D.ANIMALES_PARTOS)))
+        antes = filas()
+        self.assertEqual(cargar_base_sintetica(), primera)
+        self.assertEqual(filas(), antes)
+        duena = get_user_model().objects.get(username=D.CUENTA_P)
+        self.assertEqual(str(duena.public_id), D.CUENTAS_PARTOS[D.CUENTA_P]['public_id'])
+        self.assertFalse(duena.has_usable_password())
+        vinculo = Vinculo.objects.get(user=duena)
+        self.assertEqual((str(vinculo.ranch_id), vinculo.profile, vinculo.status), (D.RANCHO_PARTOS, 'OWNER', 'ACTIVE'))
+        self.assertIn('birth.capture', vinculo.permissions)
+        # La base común de API-004 no cambia: sus vínculos siguen sin concesiones.
+        vinculos_base = Vinculo.objects.filter(user__username__in=D.CUENTAS)
+        self.assertEqual(set(map(tuple, vinculos_base.values_list('permissions', flat=True))), {()})
+        self.assertEqual(set(AnimalCatalogValue.objects.filter(active=True).values_list('kind', 'code')), set(D.CATALOGO_PARTOS))
+        self.assertEqual(EstanciaAnimal.objects.filter(ranch_id=D.RANCHO_PARTOS, status='OPEN').count(), len(D.ANIMALES_PARTOS))
+
+    def test_el_cuerpo_del_conductor_cumple_el_contrato_de_entrada(self):
+        from apps.reproduction.serializers import BirthInput
+
+        entrada = BirthInput(data=cuerpo_parto_producto(reservation_id=D.U(9098)))
+        self.assertTrue(entrada.is_valid(), entrada.errors)
+        self.assertEqual(len(entrada.validated_data['crias']), 2)
+
+
+class RutaPartosConConfiguracionNormalTests(APIAssertions, TestCase):
+    """Con config.settings, el encabezado de ensayo no autentica la ruta real de partos."""
+
+    def test_el_encabezado_de_ensayo_no_autentica(self):
+        from apps.core.models import Parto
+
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+        for activo in (False, True):
+            with self.subTest(OVIAPI_ENSAYO_ACTIVO=activo), override_settings(OVIAPI_ENSAYO_ACTIVO=activo):
+                respuesta = self.client.post(RUTA_PARTOS, cuerpo_parto_producto(), content_type='application/json',
+                                             HTTP_X_ENSAYO_CUENTA=D.CUENTA_P)
+                self.assert_api_error(respuesta, 401, 'AUTHENTICATION_REQUIRED')
+        self.assertFalse(Parto.objects.exists())
+
+
+@override_settings(ROOT_URLCONF='ensayo.urls_raiz', OVIAPI_ENSAYO_ACTIVO=True)
+class AutenticacionEnsayoPartosTests(APIAssertions, TestCase):
+    """La clase que settings_ensayo agrega solo actúa en las rutas de partos y reservas."""
+
+    def setUp(self):
+        from apps.ranches.views import RanchAPIView
+
+        from .autenticacion import AutenticacionEnsayoPartos
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+        self.api = APIClient()
+        self.factory = APIRequestFactory()
+        # La cadena real del producto (JWT primero) con la clase de ensayo al final, como la arma
+        # settings_ensayo; DRF fija authentication_classes al importar las vistas.
+        parche = mock.patch.object(RanchAPIView, 'authentication_classes',
+                                   [*RanchAPIView.authentication_classes, AutenticacionEnsayoPartos])
+        parche.start()
+        self.addCleanup(parche.stop)
+
+    def pedir(self, metodo, ruta, cuenta=None, datos=None):
+        encabezados = {'HTTP_X_ENSAYO_CUENTA': cuenta} if cuenta else {}
+        return getattr(self.api, metodo)(ruta, datos, format='json', **encabezados)
+
+    def test_reserva_y_parto_por_las_rutas_reales_con_el_dispositivo_sintetico(self):
+        from apps.core.models import Operacion, Parto
+
+        reserva = self.pedir('post', RUTA_RESERVA, D.CUENTA_P, {})
+        self.assertEqual(reserva.status_code, 201, reserva.content)
+        cuerpo = cuerpo_parto_producto(reservation_id=reserva.json()['data']['id'])
+        primera = self.pedir('post', RUTA_PARTOS, D.CUENTA_P, cuerpo)
+        segunda = self.pedir('post', RUTA_PARTOS, D.CUENTA_P, cuerpo)
+        self.assertEqual((primera.status_code, segunda.status_code), (201, 201), primera.content)
+        self.assertEqual(primera.json()['data'], segunda.json()['data'])
+        self.assertEqual(primera.json()['meta']['receipt'], segunda.json()['meta']['receipt'])
+        self.assertEqual(Parto.objects.count(), 1)
+        self.assertEqual(str(Operacion.objects.get().device_id), D.CUENTAS_PARTOS[D.CUENTA_P]['dispositivo'])
+        # La lectura de ensayo que usa el conductor para comprobar la reserva y las revisiones.
+        consulta = f"/api/ensayo/conteos/?madre={D.MADRE_PARTO_REINTENTOS}&reserva={reserva.json()['data']['id']}"
+        leido = self.pedir('get', consulta, D.CUENTA_A).json()['data']
+        self.assertEqual((leido['reserva_estado'], leido['partos_madre'], leido['crias_madre'], leido['revisiones_madre']),
+                         ('CONSUMED', 1, 2, 0))
+        normalizadas = [{'estado_http': r.status_code, 'x_request_id': r['X-Request-ID'], 'cuerpo': r.json(), 'error': None}
+                        for r in (primera, segunda)]
+        resultado = E.evaluar_parto_producto([normalizadas], {}, {}, D.OPERACION_PARTO_REINTENTOS)
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+
+    def test_solo_acepta_la_cuenta_de_partos(self):
+        from django.contrib.auth import get_user_model
+
+        get_user_model().objects.create_user(username='otra-cuenta')
+        for cuenta in (None, D.CUENTA_A, D.VF_INTERVALO, 'otra-cuenta', 'qa-ensayo-us-x'):
+            with self.subTest(cuenta=cuenta):
+                self.assert_api_error(self.pedir('post', RUTA_PARTOS, cuenta, cuerpo_parto_producto()),
+                                      401, 'AUTHENTICATION_REQUIRED')
+
+    def test_no_actua_fuera_de_las_rutas_de_partos(self):
+        from .autenticacion import AutenticacionEnsayoPartos
+
+        reserva = str(uuid.uuid4())
+        otras = (f'{RAIZ_PARTOS}/inventory/', f'{RAIZ_PARTOS}/animals/', f'{RUTA_RESERVA}{reserva}/heartbeat/',
+                 f'{RUTA_RESERVA}{reserva}/', '/api/v1/ranches/', '/api/v1/health/', '/api/ensayo/conteos/')
+        for ruta in otras:
+            with self.subTest(ruta=ruta):
+                peticion = self.factory.get(ruta, HTTP_X_ENSAYO_CUENTA=D.CUENTA_P)
+                peticion.resolver_match = resolve(ruta)
+                self.assertIsNone(AutenticacionEnsayoPartos().authenticate(Request(peticion)))
+        sin_ruta = self.factory.post(RUTA_PARTOS, HTTP_X_ENSAYO_CUENTA=D.CUENTA_P)
+        self.assertIsNone(AutenticacionEnsayoPartos().authenticate(Request(sin_ruta)))
+        for ruta in (RUTA_PARTOS, RUTA_RESERVA):
+            with self.subTest(ruta=ruta):
+                peticion = self.factory.post(ruta, HTTP_X_ENSAYO_CUENTA=D.CUENTA_P)
+                peticion.resolver_match = resolve(ruta)
+                cuenta, sesion = AutenticacionEnsayoPartos().authenticate(Request(peticion))
+                self.assertEqual((cuenta.username, str(sesion.device_id)),
+                                 (D.CUENTA_P, D.CUENTAS_PARTOS[D.CUENTA_P]['dispositivo']))
+        # Por HTTP, las demás rutas del rancho siguen exigiendo la sesión del producto.
+        self.assert_api_error(self.pedir('get', f'{RAIZ_PARTOS}/inventory/', D.CUENTA_P), 401, 'AUTHENTICATION_REQUIRED')
+
+    @override_settings(OVIAPI_ENSAYO_ACTIVO=False)
+    def test_bloqueada_sin_settings_ensayo(self):
+        self.assert_api_error(self.pedir('post', RUTA_PARTOS, D.CUENTA_P, cuerpo_parto_producto()),
+                              401, 'AUTHENTICATION_REQUIRED')
+
+
+def acuse(operacion='o1', estado='EVIDENCE_PENDING', recurso='p1', version=1, **cambios):
+    return {'operation_id': operacion, 'status': estado, 'received_at': '2026-11-30T18:00:00.123456Z',
+            'resource_id': recurso, 'resource_version': version, **cambios}
+
+
+def entrega(estado=201, datos=None, recibo=None, codigo=None):
+    respuesta = resp(estado, datos, codigo)
+    if recibo is not None:
+        respuesta['cuerpo']['meta']['receipt'] = recibo
+    return respuesta
+
+
+class EvaluacionApi021Tests(SimpleTestCase):
+    parto = {'id': 'p1', 'version': 1, 'nacidos_vivos': 2, 'mortinatos': 0,
+             'crias': [{'id': 'c1'}, {'id': 'c2'}],
+             'client_refs': [{'client_ref': 'r1', 'animal_id': 'c1'}, {'client_ref': 'r2', 'animal_id': 'c2'}]}
+    conteos = {'partos_madre': 1, 'crias_madre': 2, 'reserva_estado': 'CONSUMED'}
+
+    def evaluar(self, respuestas, conteos=None):
+        return E.evaluar_parto_producto([respuestas], conteos or self.conteos, self.conteos, 'o1')
+
+    def test_reintentos_iguales_pasan(self):
+        resultado = self.evaluar([entrega(201, dict(self.parto), acuse()) for _ in range(4)])
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+
+    def test_reintentos_detectan_cada_defecto(self):
+        def bien():
+            return [entrega(201, dict(self.parto), acuse()) for _ in range(3)]
+        casos = {
+            'otro parto en un reintento': [*bien(), entrega(201, {**self.parto, 'id': 'p2'}, acuse())],
+            'otro acuse en un reintento': [*bien(), entrega(201, dict(self.parto), acuse(received_at='2026-11-30T18:00:01Z'))],
+            'un reintento respondió 200': [*bien(), entrega(200, dict(self.parto), acuse())],
+            'un reintento falló': [*bien(), entrega(500, codigo='INTERNAL_ERROR')],
+            'sin acuse': [entrega(201, dict(self.parto))],
+            'acuse de otra operación': [entrega(201, dict(self.parto), acuse('o2'))],
+            'acuse confirmado sin evidencia': [entrega(201, dict(self.parto), acuse(estado='CONFIRMED'))],
+            'acuse que apunta a otro recurso': [entrega(201, dict(self.parto), acuse(recurso='p9'))],
+            'acuse con otra versión': [entrega(201, dict(self.parto), acuse(version=2))],
+            'acuse con hora sin zona': [entrega(201, dict(self.parto), acuse(received_at='2026-11-30T18:00:00'))],
+            'acuse con el expediente': [entrega(201, dict(self.parto), acuse(crias=[]))],
+            'una sola cría': [entrega(201, {**self.parto, 'crias': [{'id': 'c1'}]}, acuse())],
+            'la misma identidad dos veces': [entrega(201, {**self.parto, 'crias': [{'id': 'c1'}, {'id': 'c1'}]}, acuse())],
+            'client_refs en otro orden': [entrega(201, {**self.parto, 'client_refs': self.parto['client_refs'][::-1]}, acuse())],
+            'conteo contradictorio': [entrega(201, {**self.parto, 'nacidos_vivos': 3}, acuse())],
+            'mortinato inesperado': [entrega(201, {**self.parto, 'nacidos_vivos': 1, 'mortinatos': 1}, acuse())],
+        }
+        for nombre, respuestas in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(self.evaluar(respuestas).estado, E.FALLO)
+        for nombre, conteos in {'dos partos': {**self.conteos, 'partos_madre': 2},
+                                'cuatro crías': {**self.conteos, 'crias_madre': 4},
+                                'reserva sin consumir': {**self.conteos, 'reserva_estado': 'ACTIVE'}}.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(self.evaluar(bien(), conteos).estado, E.FALLO)
+        repetido = entrega(201, dict(self.parto), acuse())
+        self.assertEqual(self.evaluar([repetido, dict(repetido)]).estado, E.FALLO)  # mismo request_id
+
+    def test_otro_contenido(self):
+        primera = entrega(201, dict(self.parto), acuse())
+        reenvio = entrega(201, dict(self.parto), acuse())
+        conflictos = [resp(409, codigo='IDEMPOTENCY_CONFLICT') for _ in range(3)]
+
+        def evaluar(conflictos=conflictos, antes={'a': 1}, despues={'a': 1}, primera=primera, reenvio=reenvio):
+            return E.evaluar_parto_producto_otro_contenido(conflictos, antes, despues, primera, reenvio).estado
+        self.assertEqual(evaluar(), E.PASO)
+        self.assertEqual(evaluar(despues={'a': 2}), E.FALLO)
+        self.assertEqual(evaluar(conflictos=[*conflictos, entrega(201, dict(self.parto), acuse())]), E.FALLO)
+        self.assertEqual(evaluar(conflictos=[entrega(409, recibo=acuse(), codigo='IDEMPOTENCY_CONFLICT')]), E.FALLO)
+        self.assertEqual(evaluar(conflictos=[resp(409, codigo='VERSION_CONFLICT')]), E.FALLO)
+        self.assertEqual(evaluar(reenvio=resp(409, codigo='IDEMPOTENCY_CONFLICT')), E.FALLO)
+        self.assertEqual(evaluar(reenvio=entrega(201, {**self.parto, 'id': 'p2'}, acuse())), E.FALLO)
+        self.assertEqual(evaluar(reenvio=entrega(201, dict(self.parto), acuse(estado='CONFIRMED'))), E.FALLO)
+        self.assertEqual(evaluar(primera={'cuerpo': None}, reenvio=entrega(201, None, None)), E.FALLO)
+
+    def test_rollback(self):
+        cero = {'operaciones_con_id': 0, 'partos_madre': 0, 'crias_madre': 0, 'revisiones_madre': 0}
+
+        def rechazos():
+            return [resp(404, codigo='NOT_FOUND') for _ in range(3)]
+
+        def evaluar(respuestas=None, antes={'a': 1}, despues={'a': 1}, operacion=cero):
+            return E.evaluar_parto_producto_rollback(respuestas or rechazos(), antes, despues, operacion).estado
+        self.assertEqual(evaluar(), E.PASO)
+        self.assertEqual(evaluar(despues={'a': 2}), E.FALLO)
+        for campo in cero:
+            with self.subTest(campo=campo):
+                self.assertEqual(evaluar(operacion={**cero, campo: 1}), E.FALLO)
+        self.assertEqual(evaluar([*rechazos(), entrega(201, dict(self.parto), acuse())]), E.FALLO)
+        self.assertEqual(evaluar([resp(500, codigo='INTERNAL_ERROR')]), E.FALLO)
+        self.assertEqual(evaluar([resp(400, codigo='VALIDATION_ERROR')]), E.FALLO)
+        self.assertEqual(evaluar([entrega(404, recibo=acuse(estado='REJECTED'), codigo='NOT_FOUND')]), E.FALLO)
+
+    def test_capturas_distintas_del_mismo_parto(self):
+        conteos = {'partos_madre': 1, 'crias_madre': 1, 'revisiones_madre': 2, 'nuevas_animales': 1, 'nuevas_operaciones': 3}
+
+        def revision(operacion, recurso, **cambios):
+            return operacion, entrega(202, {'id': recurso, 'version': 1, 'status': 'UNDER_REVIEW', **cambios},
+                                      acuse(operacion, 'UNDER_REVIEW', recurso))
+
+        def confirmada(operacion='o1', recurso='p1'):
+            return operacion, entrega(201, {'id': recurso, 'version': 1}, acuse(operacion, recurso=recurso))
+
+        def bien():
+            return [confirmada(), revision('o2', 'r2'), revision('o3', 'r3')]
+        resultado = E.evaluar_parto_producto_duplicado(bien(), conteos)
+        self.assertEqual(resultado.estado, E.PASO, resultado.defectos)
+        casos = {
+            'dos confirmadas': ([confirmada(), confirmada('o2', 'p2'), revision('o3', 'r3')], conteos),
+            'ninguna confirmada': ([revision('o1', 'r1'), revision('o2', 'r2'), revision('o3', 'r3')], conteos),
+            'una falló': ([confirmada(), revision('o2', 'r2'), ('o3', resp(500, codigo='INTERNAL_ERROR'))], conteos),
+            'revisión con animales': ([confirmada(), revision('o2', 'r2'), revision('o3', 'r3', crias=[{'id': 'c9'}])], conteos),
+            'revisión con acuse confirmado': ([confirmada(), revision('o2', 'r2'), ('o3', entrega(
+                202, {'id': 'r3', 'version': 1, 'status': 'UNDER_REVIEW'}, acuse('o3', 'CONFIRMED', 'r3')))], conteos),
+            'acuse de otra operación': ([confirmada(), revision('o2', 'r2'), ('o3', revision('o2', 'r3')[1])], conteos),
+            'dos animales': (bien(), {**conteos, 'nuevas_animales': 2, 'crias_madre': 2}),
+            'dos partos': (bien(), {**conteos, 'partos_madre': 2}),
+            'una captura sin guardar': (bien(), {**conteos, 'revisiones_madre': 1, 'nuevas_operaciones': 2}),
+        }
+        for nombre, (pares, observados) in casos.items():
+            with self.subTest(caso=nombre):
+                self.assertEqual(E.evaluar_parto_producto_duplicado(pares, observados).estado, E.FALLO)
+# --- API-013: autenticación de ensayo, base sintética y evaluadores --------------------------
+
+
+@override_settings(OVIAPI_ENSAYO_ACTIVO=True, REST_FRAMEWORK=rest_framework_de_ensayo(),
+                   AFFILIATION_TERMS_VERSION=D.TERMINOS_AFILIACION)
+class AutenticacionEnsayoAfiliacionTests(APIAssertions, TestCase):
+    """La clase que settings_ensayo agrega solo actúa en las rutas de afiliación de API-013."""
+
+    def setUp(self):
+        from apps.accounts.authentication import OviJWTAuthentication
+        from apps.associations.views import VistaAfiliacion
+
+        from .autenticacion import AutenticacionEnsayoAfiliacion
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+        # Como en settings_ensayo: el autenticador JWT del producto va primero y la clase de
+        # ensayo al final, así que una cuenta no admitida recibe el 401 del contrato.
+        parche = mock.patch.object(VistaAfiliacion, 'authentication_classes',
+                                   [OviJWTAuthentication, AutenticacionEnsayoAfiliacion])
+        parche.start()
+        self.addCleanup(parche.stop)
+        self.ruta = f'/api/v1/associations/{D.ASOCIACION_1}/affiliation-requests/'
+
+    def test_autentica_al_administrador_de_ensayo_en_la_ruta_real(self):
+        respuesta = self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1)
+        self.assertEqual(respuesta.status_code, 200, respuesta.content)
+        self.assertEqual(respuesta.json()['meta']['pagination']['total_items'], 2 * (len(D.RANCHOS_VENCIDOS) + 1))
+        # El otro administrador no ve la asociación ajena: 404 sin datos.
+        self.assert_api_error(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_2), 404, 'NOT_FOUND')
+
+    def test_rechaza_cuentas_que_no_son_de_afiliacion(self):
+        for cuenta in (D.CUENTA_A, D.VF_INTERVALO, 'qa-ensayo-as-9'):
+            with self.subTest(cuenta=cuenta):
+                self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=cuenta).status_code, 401)
+        with override_settings(OVIAPI_ENSAYO_ACTIVO=False):
+            self.assertEqual(self.client.get(self.ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1).status_code, 401)
+
+    def test_no_actua_fuera_de_las_rutas_de_afiliacion(self):
+        from .autenticacion import AutenticacionEnsayoAfiliacion
+
+        factory = APIRequestFactory()
+        for ruta in ('/api/v1/auth/phone-verifications/', '/api/v1/health/'):
+            with self.subTest(ruta=ruta):
+                peticion = factory.get(ruta, HTTP_X_ENSAYO_CUENTA=D.ADMIN_1)
+                peticion.resolver_match = resolve(ruta)
+                self.assertIsNone(AutenticacionEnsayoAfiliacion().authenticate(Request(peticion)))
+
+    def test_las_rutas_autenticables_son_las_de_afiliacion(self):
+        from apps.associations.routes import RUTAS_AFILIACION
+        from apps.associations.urls import urlpatterns
+
+        self.assertTrue(RUTAS_AFILIACION <= {p.name for p in urlpatterns})
+        self.assertTrue(RUTAS_AFILIACION.isdisjoint({
+            'association-members', 'institutional-invitations',
+            'institutional-assignments', 'institutional-revoke',
+        }))
+        from .autenticacion import AutenticacionEnsayoAfiliacion
+        factory = APIRequestFactory()
+        for pattern in urlpatterns:
+            if pattern.name in RUTAS_AFILIACION:
+                continue
+            # Adding member management never broadens the affiliation authenticator.
+            request = factory.get('/api/v1/associations/')
+            from types import SimpleNamespace
+            request.resolver_match = SimpleNamespace(namespace='v1', url_name=pattern.name)
+            self.assertIsNone(AutenticacionEnsayoAfiliacion().authenticate(Request(request)))
+
+
+class BaseSinteticaApi013Tests(TestCase):
+    def test_las_bajas_preparadas_son_coherentes_con_el_servicio(self):
+        from apps.associations.services import vencer_bajas_pendientes
+        from apps.core.models import Afiliacion, ArchivoAfiliacion, Auditoria
+
+        from .sintetico import cargar_base_sintetica
+
+        cargar_base_sintetica()
+        cargar_base_sintetica()  # Repetible: no duplica.
+        self.assertEqual(Afiliacion.objects.filter(status='WITHDRAWAL_PENDING').count(), len(D.RANCHOS_VENCIDOS) + 1)
+        self.assertEqual(vencer_bajas_pendientes(), {'revisadas': len(D.RANCHOS_VENCIDOS),
+                                                     'terminadas': len(D.RANCHOS_VENCIDOS)})
+        self.assertEqual(ArchivoAfiliacion.objects.count(), len(D.RANCHOS_VENCIDOS))
+        self.assertEqual(Auditoria.objects.filter(action='CLOSE', system_rule='vencimiento_baja_afiliacion').count(),
+                         len(D.RANCHOS_VENCIDOS))
+        self.assertEqual(Afiliacion.objects.get(pk=D.AFILIACION_VIGENTE).status, 'WITHDRAWAL_PENDING')
+
+
+def fila_afiliacion(status, asociacion=D.ASOCIACION_1, eventos=(), solicitudes=(), **extra):
+    return {'id': str(uuid.uuid4()), 'association_id': asociacion, 'status': status,
+            'eventos': [{'action': a, 'actor_type': t, 'system_rule': r} for a, t, r in eventos],
+            'solicitudes': list(solicitudes), **extra}
+
+
+def solicitud_fila(kind, status, eventos=(), regla=''):
+    return {'kind': kind, 'status': status, 'resolved_by_rule': regla,
+            'eventos': [{'action': a, 'actor_type': t, 'system_rule': r} for a, t, r in eventos]}
+
+
+class EvaluacionApi013Tests(SimpleTestCase):
+    def caso_aprobacion(self, estados=(200, 409), perdedora='REJECTED', eventos_perdedora=None):
+        usuario, sistema = 'USER', 'SYSTEM'
+        regla = 'afiliacion_aprobada_en_otra_asociacion'
+        ganadora = fila_afiliacion('ACTIVE', eventos=[('CREATE', usuario, ''), ('RESOLVE', usuario, '')], solicitudes=[
+            solicitud_fila('AFFILIATION', 'APPROVED', [('CREATE', usuario, ''), ('RESOLVE', usuario, '')])])
+        otra = fila_afiliacion(perdedora, D.ASOCIACION_2,
+                               eventos=eventos_perdedora or [('CREATE', usuario, ''), ('CANCEL', sistema, regla)],
+                               solicitudes=[solicitud_fila('AFFILIATION', 'CANCELLED',
+                                                           [('CREATE', usuario, ''), ('CANCEL', sistema, regla)], regla)])
+        respuestas = [resp(e, {}) if e == 200 else resp(e, codigo='STATE_CONFLICT') for e in estados]
+        return [{'rancho': D.RANCHOS_APROBACION[0], 'respuestas': respuestas, 'afiliaciones': [ganadora, otra]}]
+
+    def test_aprobaciones_simultaneas(self):
+        self.assertEqual(E.evaluar_aprobaciones_simultaneas(self.caso_aprobacion()).estado, E.PASO)
+        for caso in (self.caso_aprobacion((200, 200)), self.caso_aprobacion((409, 409)),
+                     self.caso_aprobacion(perdedora='ACTIVE'),
+                     self.caso_aprobacion(eventos_perdedora=[('CREATE', 'USER', ''), ('RESOLVE', 'USER', '')])):
+            with self.subTest(caso=caso):
+                self.assertEqual(E.evaluar_aprobaciones_simultaneas(caso).estado, E.FALLO)
+        con_500 = self.caso_aprobacion()
+        con_500[0]['respuestas'][1] = resp(500, codigo='INTERNAL_ERROR')
+        self.assertEqual(E.evaluar_aprobaciones_simultaneas(con_500).estado, E.FALLO)
+
+    def vencida(self, cierres=1, archivos=1, ended_at='2026-11-26T05:00:00Z'):
+        return fila_afiliacion(
+            'ENDED', ended_at=ended_at, withdrawal_due_at='2026-11-26T05:00:00Z', archivos=archivos,
+            archivo_snapshot_at=ended_at, eventos_archivo=[{'action': 'CREATE'}],
+            eventos=[('CLOSE', 'SYSTEM', 'vencimiento_baja_afiliacion')] * cierres,
+            solicitudes=[solicitud_fila('AFFILIATION', 'APPROVED'),
+                         solicitud_fila('WITHDRAWAL', 'APPROVED', [('RESOLVE', 'SYSTEM', 'vencimiento_baja_afiliacion')])],
+        )
+
+    def test_salida_simultanea(self):
+        vigente = fila_afiliacion('ENDED', archivos=1, eventos=[('CLOSE', 'USER', '')])
+        conflictos = [resp(409, codigo='STATE_CONFLICT') for _ in range(3)]
+        comandos = [{'codigo': 0, 'terminadas': 1}, {'codigo': 0, 'terminadas': 0}]
+        bien = E.evaluar_salida_simultanea([self.vencida(), self.vencida()], vigente, conflictos, resp(200, {}), comandos)
+        self.assertEqual(bien.estado, E.PASO, bien.defectos)
+        malos = (
+            ([self.vencida(cierres=2)], vigente, conflictos, resp(200, {}), comandos),
+            ([self.vencida(archivos=2)], vigente, conflictos, resp(200, {}), comandos),
+            ([self.vencida(ended_at='2026-11-26T06:00:00Z')], vigente, conflictos, resp(200, {}), comandos),
+            ([self.vencida()], vigente, [resp(200, {})], resp(200, {}), comandos),
+            ([self.vencida()], vigente, conflictos, resp(409, codigo='STATE_CONFLICT'), comandos),
+            ([self.vencida()], vigente, conflictos, resp(200, {}), [{'codigo': 1, 'terminadas': None}]),
+            ([self.vencida()], vigente, conflictos, resp(200, {}), [{'codigo': 0, 'terminadas': 2}]),
+        )
+        for argumentos in malos:
+            with self.subTest(argumentos=argumentos[0][0].get('ended_at')):
+                self.assertEqual(E.evaluar_salida_simultanea(*argumentos).estado, E.FALLO)

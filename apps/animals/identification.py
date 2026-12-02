@@ -4,6 +4,9 @@ El folio capturado cambia sin cambiar la identidad del animal (su UUID). El foli
 queda retirado y reservado: no vuelve a quedar libre para otro animal del rancho.
 """
 
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -75,8 +78,12 @@ def correct_folio(actor, ranch_id, animal_id, values, request_id):
 
 
 def identifier_rows(actor, ranch_id, animal_id, filters):
-    actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section=SECTION)
+    stay = actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ, section=SECTION)
     rows = IdentificadorAnimal.objects.filter(animal_id=animal_id, ranch_id=ranch_id)
+    if stay.status == 'CLOSED' and stay.exit_date is not None:
+        next_day = datetime.combine(stay.exit_date + timedelta(days=1), time.min, ZoneInfo(stay.ranch.timezone))
+        rows = rows.filter(created_at__lt=next_day, valid_from__lt=next_day,
+                           created_at__lte=stay.updated_at, valid_from__lte=stay.updated_at)
     for name in ('tipo', 'status'):
         if filters.get(name):
             rows = rows.filter(**{name: filters[name]})

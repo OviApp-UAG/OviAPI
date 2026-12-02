@@ -2,15 +2,16 @@
 
 API REST compartida de OviApp para el móvil y el portal de asociación. Base inicial con **Python 3.12, Django 5.2 LTS, Django REST Framework y PostgreSQL 17**.
 
+La validación temporal de capturas offline de nacimientos (API-024) y sus sellos
+persistidos se documentan en [docs/API-024.md](docs/API-024.md).
+
 ## Qué incluye
 
-- Proyecto Django en config y aplicación core con GET /api/health/.
-- Modelo de usuario extensible en accounts y su migración inicial; administrador de Django.
-- Configuración mediante .env, zona America/Mexico_City y español de México.
-- CORS limitado a los orígenes locales del portal. La autenticación JWT consulta cuenta y sesión en línea; los endpoints nuevos requieren autenticación por defecto.
-- Dependencias fijadas en requirements.txt y configuración local con Docker Compose.
+API compartida para cuentas/permisos, ranchos y asociaciones, animales, reproducción, sanidad, nutrición, sincronización, finanzas, indicadores, Excel, evidencias y privacidad.
 
-Es una base de desarrollo. El registro y la verificación de contactos se describen en «API-005: registro y verificación»; las sesiones del producto se implementan en «API-006: sesiones por dispositivo». El RBAC, los módulos del rancho, S3 y la sincronización siguen pendientes según el SRS. La sesión del administrador no representa el flujo de acceso del móvil.
+La rama local `integration/api-17-prs-20261201` reúne los PR84 a100 con sus correcciones. El [informe por PR](docs/REVISION_17_PRS.md) detalla los cambios, la conciliación de migraciones, los contratos ajustados y el comando de validación. Las escrituras financieras y las confirmaciones de importación usan `operation_id`; las ediciones y cierres requieren `base_version`.
+
+El informe de integración registra la revisión de requisitos, los resultados de la suite para esta rama y las funcionalidades que siguen pendientes.
 
 ## Arranque con Docker Desktop
 
@@ -26,7 +27,7 @@ Completa `DJANGO_SECRET_KEY` y `DB_PASSWORD` en `.env` con valores de desarrollo
 docker compose up --build
 ```
 
-Compose ejecuta las migraciones y arranca el servidor de desarrollo con recarga automática. API y PostgreSQL están en **contenedores separados**; la DB no publica puertos y conserva datos en un volumen. Solo la API se publica en 127.0.0.1:8000.
+Compose espera a que PostgreSQL esté saludable y el contenedor API confirma también que `DB_HOST:DB_PORT` acepte conexiones antes de ejecutar migraciones. Esa espera acotada absorbe retrasos breves de DNS/red; si no hay conexión en 60 segundos, el log indica el host y puerto fallidos. Después arranca el servidor de desarrollo con recarga automática. API y PostgreSQL están en **contenedores separados**; la DB no publica puertos y conserva datos en un volumen. Solo la API se publica en 127.0.0.1:8000.
 
 - Estado del proceso: http://127.0.0.1:8000/api/health/
 - Administrador: http://127.0.0.1:8000/admin/
@@ -861,6 +862,237 @@ informe de privilegios (ver `docs/VERIFICACIONES.md`).
   quita el servicio pero la `CHECK` de la base depende de la configuración de
   caracteres de PostgreSQL.
 
+## API-020: evidencias privadas y archivos pendientes
+
+Implementa la carga, la consulta y el acceso temporal a archivos de evidencia
+([OviAPI #25](https://github.com/OviApp-UAG/OviAPI/issues/25); RF-05, RF-06, RF-07, RNF-02,
+RNF-07; ADR-006 v1.0, DOC-002 §1.6.12, DOC-003 §1.7.6, REGLAS 3.5 y 6.2; A-12). Usa los
+permisos por vínculo de API-009 y las fichas y partos de API-015 que ya están en `testing`.
+El código vive en `apps/storage/`; los modelos conservan la etiqueta `core`.
+
+Regla central: **el registro y su evidencia tienen identidades separadas**. Una foto que
+falla no repite el alta ni cambia la ficha: el parto o la compra siguen siendo el mismo
+registro, pendiente de evidencia, y al llegar la foto se completa ese mismo registro.
+
+### Rutas
+
+Todas exigen Bearer de API-006, usan el envoltorio común y rechazan campos, parámetros y
+valores repetidos que no estén enumerados.
+
+| Ruta bajo `/api/v1/` | Permiso | Entrada | Resultado |
+|---|---|---|---|
+| `POST files/` | El de adjuntar del propósito, sobre el rancho del registro | `multipart/form-data`: `file_id`, `operation_id`, `resource_id`, `purpose`, `sha256`, `file` | 201 con el Archivo `AVAILABLE` |
+| `GET files/{file_id}/` | El de consulta del registro asociado, hoy | Sin filtros | 200 Archivo |
+| `POST files/{file_id}/download/` | El de consulta del registro asociado, hoy | `{}` | 200 `url`, `expires_at`, `file_id`, `version`; `Cache-Control: no-store` |
+
+Para sustituir evidencia directa, `POST files/` recibe un `file_id` nuevo y los tres campos
+multipart `replaces_file_id`, `base_version` (versión del vínculo vigente) y `motivo`
+(10 a 1,000 caracteres). Se necesita permiso de edición directa además del permiso de carga.
+El archivo anterior y su vínculo histórico se conservan. El vínculo anterior se cierra cuando
+los bytes del archivo nuevo y su asociación se han confirmado. Los partos protegidos por
+afiliación requieren corrección institucional.
+
+Archivo es el tipo de DOC-002 §1.6.2.F: `id`, `status` (`UPLOADING`, `AVAILABLE`, `REJECTED`),
+`content_type`, `size_bytes`, `sha256` (huella del objeto almacenado, `null` mientras no hay
+objeto confirmado) y `version`. La carga y la consulta no incluyen la clave del objeto, la
+versión de S3 ni un enlace. La única salida que lleva la ubicación es la URL temporal de
+`download`, que la contiene por construcción; por eso la clave no lleva el rancho ni datos del
+cliente. La auditoría tampoco guarda la clave.
+
+| `purpose` | `resource_id` | Adjuntar | Consultar | Efecto al quedar disponible |
+|---|---|---|---|---|
+| `BIRTH` | Parto | `birth.attach_evidence` | `birth.read` | Vínculo con el parto; la foto queda en las fichas de todas sus crías |
+| `PURCHASE` | Animal | `animal.capture` | `animal.read` | Vínculo con el animal; resuelve su faltante `evidence_ids` |
+| `ANIMAL` | Animal | `animal.capture` | `animal.read` | Igual que `PURCHASE` (foto de ficha) |
+
+`PURCHASE` y `ANIMAL` resuelven el mismo faltante porque el alta de compra ya admite ambos
+propósitos como evidencia (`apps/animals/registration.py`). Para un animal, el rancho es el
+de su estancia más reciente no anulada: la evidencia nueva se adjunta donde está el animal.
+
+El servidor obtiene el rancho del registro, nunca de la petición. Un `resource_id` de otro
+rancho responde el mismo `404 NOT_FOUND` que uno que no existe, y lo mismo al consultar o
+pedir el enlace de un `file_id` ajeno. Con vínculo vigente en el rancho pero sin el permiso,
+la respuesta es `403 PERMISSION_DENIED` (ADR-002). Cargar con un `file_id` que ya existe con
+otro contenido, registro o autor responde `409 IDEMPOTENCY_CONFLICT`, también si el archivo
+es de otro rancho: ADR-006 pide ese código para «otra huella con el mismo identificador».
+
+### Qué se valida
+
+1. **Tamaño.** Hasta 5,000,000 bytes por imagen y 10,000,000 por PDF, inclusivos.
+   Una petición mayor que el máximo de 10 MB más 64 KiB de margen del multipart se
+   rechaza por su `Content-Length` antes de leer el cuerpo. `413 PAYLOAD_TOO_LARGE`.
+2. **Huella.** El servidor calcula SHA-256 sobre los bytes recibidos y la compara con
+   `sha256`. `400 VALIDATION_ERROR` en `sha256`.
+3. **Tipo real.** Se admiten JPEG, PNG, WebP y PDF pasivo. El servidor identifica el
+   formato por su contenido. Los formatos ajenos reciben `415 UNSUPPORTED_MEDIA_TYPE`.
+4. **Lectura.** Pillow debe decodificar la imagen completa, solo con los decodificadores de
+   esos tres formatos. Un PDF debe poder leerse y carecer de acciones, contenido activo
+   o adjuntos. Un archivo ilegible recibe `400 VALIDATION_ERROR` en `file` (`INVALID_FORMAT`).
+5. **Dimensiones.** El límite de píxeles de Pillow contra imágenes descomprimidas excesivas
+   (`Image.MAX_IMAGE_PIXELS`) no se desactiva y se aplica de forma explícita, también en el
+   tramo en que Pillow solo advierte. `400 VALIDATION_ERROR` en `file` (`OUT_OF_RANGE`).
+
+Después la imagen se **reescribe** en su mismo formato: se aplica la orientación EXIF a los
+píxeles y se guarda sin EXIF, GPS, XMP ni textos; solo se conservan el perfil de color y la
+transparencia. Un JPEG se reescribe con sus mismas tablas de cuantización, para no inflarlo
+(si el codificador no las acepta, con calidad 90).
+De un JPEG de varias tomas o una imagen animada se conserva la imagen principal. Por eso hay
+dos huellas: `input_sha256` (lo recibido) y `stored_sha256` (lo guardado, que es la `sha256`
+de las respuestas). El límite de 5 MB se aplica a los bytes recibidos; el objeto reescrito
+puede medir algo distinto.
+
+Un rechazo por huella, tipo, lectura o dimensiones es **durable**: el archivo queda
+`REJECTED` y la operación queda rechazada en el registro central con su código, mensaje e
+incidencias; repetirla devuelve el mismo error, y otra operación sobre esa misma carga
+recibe el mismo resultado y su propio acuse. Corregir los bytes exige otro `file_id` y otra
+`operation_id`. No son rechazos: el 413 (se decide antes de registrar nada; el diagrama de
+estados de DOC-003 solo lleva a `REJECTED` por tipo, contenido o huella) y un fallo del
+servidor al procesar (falta de memoria o error al reescribir), que responde 500 sin
+consumir la identidad.
+
+### Cómo se guarda sin transacción común con S3
+
+PostgreSQL y S3 no comparten transacción. `apps.storage.services.cargar_evidencia` separa
+tres pasos:
+
+1. **Carga en curso** (transacción corta): autoriza bajo bloqueo del rancho, consulta el
+   registro central de operaciones (ADR-005) y crea el archivo `UPLOADING` con su clave
+   `evidencias/{file_id}/{aleatorio}`, generada por el servidor.
+2. **Bytes** (sin transacción abierta): los escribe con `If-None-Match: *` y
+   `ChecksumSHA256`, de modo que S3 verifica la huella y nunca sobrescribe. Si la clave ya
+   tenía bytes, los consulta, comprueba que provienen de la misma entrada y traen huella y
+   versión, y los adopta; si no puede comprobarlos, no confirma (503).
+3. **Confirmación** (una transacción): vuelve a autorizar, marca `AVAILABLE` con huella,
+   tamaño y versión del objeto, crea el vínculo, actualiza las fichas, registra el acuse
+   `FILE_UPLOAD` y escribe la auditoría (API-055): `CREATE` del archivo y `LINK_EVIDENCE` del
+   parto y de cada ficha, con su cambio de `estado_registro` y de versión.
+
+| Fallo | Qué queda | Qué hace el reintento |
+|---|---|---|
+| S3 no responde o no hay almacén configurado | Archivo `UPLOADING`, sin objeto; ficha intacta; `503` con `Retry-After` | Escribe y confirma |
+| S3 guardó pero la respuesta se perdió | Archivo `UPLOADING`, objeto guardado; ficha intacta; `503` | Adopta el objeto sin reescribirlo y confirma |
+| La base falla al confirmar | Lo mismo: la transacción del paso 3 se revierte entera | Igual |
+| Dos envíos simultáneos de la misma carga | Un objeto, un archivo, un vínculo, un acuse | Todos reciben el mismo 201 |
+
+La misma identidad y contenido con otra `operation_id` devuelve el mismo archivo sin crear
+otro vínculo. El mismo `file_id` con otros bytes, otro registro, otro propósito u otra cuenta
+es `409 IDEMPOTENCY_CONFLICT`, igual que una `operation_id` repetida con otro contenido.
+
+### Qué pasa con la ficha
+
+- **Parto.** Las crías sin evidencia nacen `EVIDENCE_PENDING` (o `PROVISIONAL` si además
+  falta un dato). Al quedar disponible una foto `BIRTH`, cada cría `EVIDENCE_PENDING` pasa a
+  `COMPLETE` y sube su `version`. No se crean partos, crías ni estancias.
+- **Compra.** La ficha sin foto es `PROVISIONAL` con un faltante `evidence_ids`. Al quedar
+  disponible una foto `PURCHASE` o `ANIMAL`, ese faltante se resuelve; la ficha pasa a
+  `COMPLETE` solo si no queda otro faltante pendiente.
+- Nunca se fuerza `COMPLETE`: una ficha provisional por otra causa sigue provisional aunque
+  reciba la foto, y una foto de ficha (`ANIMAL`) no sustituye la evidencia del parto.
+- `evidence_ids` de las altas existentes (`apps.core.domain.evidence_for`) ahora exige
+  archivos `AVAILABLE` del mismo rancho y propósito; antes buscaba un estado `CONFIRMED` que
+  ningún servicio producía.
+
+### Acceso y enlaces temporales
+
+Cada consulta y cada enlace vuelven a evaluar, con `evaluate_access` de API-009, el permiso
+**actual** del actor sobre el rancho donde el registro quedó respaldado, y comprueban que el
+registro siga siendo de ese rancho: el parto ocurrió ahí, o el animal conserva ahí una
+estancia no anulada (la misma regla con que se consulta su ficha). Una cuenta cuyo vínculo
+con el rancho se retiró deja de obtener enlaces. Una carga sin vínculo de evidencia durable
+(`UPLOADING` o `REJECTED`) solo la ve su autor, y pedir su enlace responde
+`409 STATE_CONFLICT`. Un registro anulado conserva su evidencia consultable.
+
+El enlace es una URL prefirmada de S3 (SigV4) de solo lectura, con el `VersionId` del objeto
+confirmado y vigencia de `EVIDENCE_URL_TTL_SECONDS`, que no puede superar 300: el servidor
+no arranca con un valor mayor y el almacén vuelve a acotarlo al firmar. `expires_at` se
+calcula antes de firmar. Con las credenciales temporales de un rol, el enlace puede vencer
+antes si vence la sesión del rol; nunca dura más de lo configurado. Un enlace ya emitido
+funciona hasta vencer aunque después se retire el permiso (ADR-006 no promete revocación
+instantánea). El enlace no se guarda ni se escribe en registros.
+
+### Base de datos
+
+Migración `core.0013_evidencias_privadas`:
+
+- `EvidenceFile` («Archivo»): huellas de entrada y almacenada, versión del objeto, huella de
+  la carga, confirmación y motivo de rechazo; estados de DOC-002; clave única.
+- `EvidenceLink` («VinculoEvidencia»): un archivo, un propósito y **exactamente un** destino
+  con llave foránea (`animal` o `birth`), más los campos de sustitución de DOC-003 §1.7.6.
+- Disparador `core_evidencefile_inmutable`, activo también en modo réplica: la identidad de
+  la carga y la clave del objeto no cambian nunca; un archivo `AVAILABLE` o `REJECTED` no
+  cambia de estado, tipo, tamaño ni huellas; un archivo `AVAILABLE` no se borra.
+- Filas previas: ningún servicio anterior creaba archivos. Si existieran, `PENDING` pasa a
+  `UPLOADING` y `CONFIRMED` a `AVAILABLE`.
+
+`testing` terminaba en `0012` al preparar esta rama. API-013 y API-021 también agregan una
+migración `0013`: la que se integre después debe renumerarse y apuntar su dependencia a la
+anterior.
+
+### Configuración
+
+| Variable | Valor |
+|---|---|
+| `EVIDENCE_STORAGE_BACKEND` | Vacío: sin almacén, `files/` responde 503 y ninguna ficha cambia. `apps.storage.backends.AlmacenS3` para S3 |
+| `EVIDENCE_S3_BUCKET`, `EVIDENCE_S3_REGION` | Bucket privado y su región; ambos obligatorios con `AlmacenS3` (sin región no se firma) |
+| `EVIDENCE_S3_ENDPOINT_URL` | Solo para un servicio compatible con S3 en desarrollo |
+| `EVIDENCE_URL_TTL_SECONDS` | 1 a 300; por omisión 300 |
+
+Las credenciales de AWS no se declaran en `.env.example` ni en el repositorio: boto3 usa el
+rol de la instancia o las variables estándar de AWS del proceso. El bucket debe tener
+**versionado** (sin `VersionId` la carga no se confirma) y **bloqueo de acceso público**. El
+rol necesita `s3:PutObject`, `s3:GetObject` y `s3:GetObjectVersion` sobre los objetos; no
+necesita listar el bucket. Crear el bucket, su política y el rol es tarea de OPS y no se hizo
+ni se probó aquí.
+`apps.storage.almacen_memoria.AlmacenMemoria` existe solo para las pruebas y no puede
+elegirse por configuración. Dependencias nuevas: Pillow y boto3.
+
+### Cómo se prueba
+
+```powershell
+python manage.py test apps.storage
+```
+
+`apps/storage/test_evidencias.py` usa PostgreSQL, las vistas reales y sesiones JWT de
+API-006. Cubre A-12 para parto y compra (foto fallida, respuesta perdida, fallo de la base
+al confirmar, reintento sin duplicar), el límite exacto de bytes, tipo falso, contenido
+ilegible, huella incorrecta, dimensiones excesivas, ubicación eliminada, fallo técnico que
+no consume la identidad, identidad repetida con otro contenido, envíos simultáneos (la misma
+carga y fotos distintas del mismo parto), otro rancho, traslado y anulación de la estancia,
+permiso insuficiente y retirado, enlace de 300 segundos con versión fijada, restricciones y
+disparador, y la configuración. `AlmacenS3` se
+comprueba contra el modelo de servicio de botocore (parámetros de `put_object` y
+`head_object`, errores y URL firmada), sin red.
+
+### Límites y pendientes
+
+- **No se probó contra un bucket real.** No hay bucket ni credenciales en este entorno. La
+  escritura condicional, la huella que devuelve `head_object` y la descarga con el enlace
+  quedan por comprobar en AWS (o en un servicio compatible) antes de aceptar información real.
+- **Propósitos.** Solo `BIRTH`, `PURCHASE` y `ANIMAL`. Corrección, filiación, evaluación
+  clínica y foto comercial no tienen todavía destino tipado: sus altas siguen aceptando
+  `evidence_ids` de archivos disponibles, pero no hay cómo subir un archivo con ese propósito.
+- **«Acuse propio».** `resource_id` admite también el `operation_id` del alta propia de parto
+  o compra aplicada. El archivo se vincula al registro de ese acuse con los permisos actuales.
+  Las capturas sin registro aplicado y las entregas históricas requieren su flujo específico.
+- **Evidencia tras un traslado.** El archivo pertenece al rancho donde se cargó. Si el
+  animal se traslada, el rancho de origen conserva la consulta mientras exista su estancia y
+  el rancho destino **no** ve la evidencia cargada en el origen. Decidir si la evidencia de
+  ficha viaja con el animal corresponde al contrato de transferencias (RF-16).
+- **`evidence_ids` en las altas.** Las altas de otros módulos que reciben `evidence_ids`
+  (compra, filiación, sanidad) guardan la relación en su campo `evidence` y **no** crean
+  `EvidenceLink`; además permiten reutilizar un archivo disponible del mismo rancho y
+  propósito en otro registro. Llevar esas relaciones al vínculo tipado es trabajo de cada
+  módulo. La consulta y el enlace solo consideran los vínculos tipados.
+- **Limpieza de huérfanos.** `manage.py purge_evidence_orphans` revisa cargas sin vínculo ni
+  actividad durante más de 24 horas. Su programación y sus permisos en S3 requieren
+  validación operativa.
+- **Ficha.** `GET animals/{id}/` muestra `estado_registro`, pero no `evidence_ids` ni
+  `faltantes`; exponerlos corresponde a la proyección de animales. Tampoco se implementaron
+  la lista de pendientes, el recordatorio del día siguiente ni la escalación a 7 días (REGLAS 3.5).
+- **Análisis de contenido.** Decodificar y reescribir la imagen no es un antimalware.
+- **Concurrencia bajo `gthread`.** Los envíos simultáneos se probaron con hilos y conexiones
+  reales en `TransactionTestCase`, no dentro de `tools/ensayo_concurrencia.py`.
+
 ## Estructura
 
 ```text
@@ -872,10 +1104,11 @@ apps/
   animals/                  Inventario, folios, mediciones y estancias
   reproduction/             Gestación, parto y crías
   health/, nutrition/       Paquetes reservados para sanidad y nutrición
-  finances/, reports/       Paquetes reservados para finanzas y reportes
+  finances/                 Paquete reservado para finanzas
+  reports/                  Exportación XLSX autorizada (API-053)
   synchronization/          Operaciones e idempotencia
   auditing/                 Eventos y escritura de auditoría
-  storage/                  Paquete reservado para almacenamiento
+  storage/                  Evidencias privadas: carga, consulta y enlaces temporales
   core/                     Infraestructura HTTP, migraciones y registro de modelos
 .env.example       Plantilla de configuración local
 requirements.in    Dependencias directas y rangos compatibles
@@ -904,11 +1137,8 @@ El modelo `accounts.User` se configura desde la primera migración para permitir
 El flujo de alta de ranchos independientes y administración de codueños se
 describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-codueños).
 
-La corrección de folio, los identificadores oficiales (SINIIGA único y declarada/verificada) y el
-catálogo inicial de animales se describen en [API-015](docs/VERIFICACIONES.md#api-015--identidad-folio-e-identificación-oficial).
-
 La ficha completa con faltantes explícitos, la compra con edad aproximada y padres desconocidos, y la foto
-fallida que se adjunta después a la misma ficha se describen en [API-016](docs/VERIFICACIONES.md#api-016--ficha-completa-compra-y-foto-fallida).
+fallida que se sube después a la misma ficha se describen en [API-016](docs/VERIFICACIONES.md#api-016--ficha-completa-compra-y-foto-fallida).
 
 ### API-009: perfiles versionados y permisos por ámbito
 
@@ -993,6 +1223,153 @@ API-010 sigue siendo una implementación parcial. El issue #14 permanece abierto
   rollback y conflictos de versión. La validación multiproceso con Gunicorn
   `gthread` sigue pendiente de GitHub Actions.
 
+### API-027 · Posibles duplicados de parto
+
+[OviAPI #57](https://github.com/OviApp-UAG/OviAPI/issues/57) aplica REGLAS 3.5
+(RF-06, RF-16, RF-19, RNF-07; escenario A-11): dos teléfonos sin red pueden
+guardar el mismo parto con operaciones distintas. El primero que llega se
+conserva; el segundo queda en revisión con su contenido, sin crías en el
+inventario, hasta que lo decide quien tiene autoridad.
+
+**Detección** (`apps.reproduction.duplicates.find_first`, dentro de
+`POST ranches/{ranch_id}/births/`, con el rancho bloqueado):
+
+- Otra operación de la misma madre y rancho con la **misma gestación** es un
+  posible duplicado aunque diga otra fecha. Antes respondía `409 STATE_CONFLICT`.
+- Sin gestación, o si ningún envío anterior usó esa gestación, se compara la
+  **fecha efectiva**: una hembra no pare dos veces el mismo día.
+- El primer envío es el parto guardado más antiguo que coincide. Si todavía no
+  hay parto (rancho afiliado sin gestación o fuera del mes: las dos capturas
+  esperan a la asociación), el primer envío es la captura en revisión más antigua.
+- Un parto anulado no cuenta. Folios, horas y evidencia no deciden: se muestran
+  a quien revisa.
+- La respuesta sigue siendo `202` con `status: UNDER_REVIEW` y
+  `motivo_revision: POSSIBLE_DUPLICATE`. Cambio respecto de `testing`: en un
+  rancho afiliado el posible duplicado tiene prioridad sobre
+  `INSTITUTIONAL_REVIEW`; la necesidad institucional se guarda aparte
+  (`revision_institucional`) y no se pierde.
+
+**Rutas** (DOC-002 §1.6.6), bajo `/api/v1/`:
+
+| Ruta | Comportamiento |
+|---|---|
+| GET `ranches/{ranch_id}/duplicate-reviews/` | Capturas que coinciden con un envío anterior. Filtro `status`: `UNDER_REVIEW`, `LINKED_DUPLICATE` o `ADMITTED_DISTINCT`; paginación y `ordering` (`created_at`) de ADR-003. No escribe nada |
+| POST `ranches/{ranch_id}/duplicate-reviews/{id}/resolve/` | `operation_id`, `base_version` (la de la revisión, DOC-002 §1.6.1), `decision` (`LINK_DUPLICATE` o `ADMIT_DISTINCT`), `first_resource_version` (la del primer envío) y `motivo` (10 a 1,000 caracteres). Responde 200 con la revisión resuelta |
+| GET `associations/{association_id}/duplicate-reviews/` | Bandeja paginada para revisores institucionales. Admite `status` y `ranch_id`. Devuelve `association_id`, `ranch_name`, `madre_folio` y los nombres de quienes capturaron o resolvieron en el ámbito vigente |
+| POST `associations/{association_id}/ranches/{ranch_id}/duplicate-reviews/{id}/resolve/` | Mismo cuerpo de resolución. Comprueba la afiliación vigente del rancho con la asociación de la ruta dentro de la transacción |
+| POST `associations/{association_id}/ranches/{ranch_id}/correction-requests/{id}/resolve/` | Mismo cuerpo de resolución de correcciones por rancho. Comprueba la afiliación vigente con la asociación de la ruta antes de aplicar o devolver una resolución repetida |
+| GET `associations/{association_id}/birth-reviews/` | Bandeja paginada de capturas pendientes de revisión institucional de los ranchos asignados. Incluye `madre_folio` y `captura.actor_name` para identificar el parto |
+| POST `associations/{association_id}/ranches/{ranch_id}/birth-reviews/{id}/resolve/` | Resolución de captura institucional con motivo y versión, bajo la afiliación vigente indicada en la ruta |
+
+Cada revisión trae lo que RF-19 pide ver: `captura` (la propuesta: fecha,
+instante, gestación, responsable, evidencias y crías con folio, sexo, condición,
+raza, color y peso), `primer_envio` (`tipo: BIRTH` con sus crías guardadas, o
+`tipo: REVIEW`), `coincidencia` (`PREGNANCY` o `MOTHER_DATE`), el instante de
+registro de ambos (`created_at`), `resolucion` (decisión, motivo, quién, cuándo
+y versión revisada) y `captura.receipt`, el acuse vigente de la captura con la
+forma de ADR-005 (`operation_id`, `status`, `received_at`, `resource_id`,
+`resource_version` y, si se rechazó, `error`).
+
+**Quién resuelve** (`duplicates.authorize`, dentro de la transacción y con el
+rancho bloqueado; ADR-004):
+
+- Rancho afiliado (afiliación `ACTIVE` o `WITHDRAWAL_PENDING`): quien tiene
+  `correction.resolve` por la asociación, nunca quien hizo la captura. El dueño
+  recibe 403; otra asociación, 404.
+- Rancho independiente: un dueño (perfil `OWNER`) con `animal.edit_direct`. Un
+  trabajador recibe 403.
+- Cuenta la afiliación del día en que se resuelve.
+
+**Qué hace cada decisión.** Todo ocurre en una transacción: decisión, alta (si
+la hay), acuse de la captura, operación de quien resuelve y auditoría `RESOLVE`
+con su motivo. Si algo falla, no queda nada.
+
+| Decisión | Efecto | Captura | Repetir el `POST births/` original |
+|---|---|---|---|
+| `LINK_DUPLICATE` | La captura queda enlazada al primer envío. No se crea ni se borra nada; el primer parto conserva su versión | `REJECTED`; el acuse apunta al primer parto | `400 VALIDATION_ERROR` con la incidencia `ALREADY_EXISTS` |
+| `ADMIT_DISTINCT` | Se guarda el parto de la captura, con sus crías, por el mismo paso que la ruta (`births.register_birth`). El autor del parto es quien lo capturó; la decisión es de quien resolvió | `CONFIRMED`, o `EVIDENCE_PENDING` si falta la foto; el acuse apunta al parto nuevo | `201` con el parto guardado, sin otra alta |
+| `ADMIT_DISTINCT` cuando además falta la revisión institucional | No se crea el parto: decidir sobre duplicidad no aprueba la excepción de 3.2/3.3. La captura pasa a `motivo_revision: INSTITUTIONAL_REVIEW` | Sigue `UNDER_REVIEW` | `202` con el motivo actualizado |
+
+Errores: `409 VERSION_CONFLICT` si la revisión o el primer envío ya no tienen
+la versión enviada; `409 STATE_CONFLICT` si la revisión ya se resolvió (no se reabre), si
+la gestación ya tiene parto confirmado o si la captura ya no puede guardarse
+como se recibió, porque al admitir se repiten hoy las comprobaciones de la
+captura (catálogo, responsable vigente, evidencia y estancia de la madre);
+`409 ANIMAL_FOLIO_CONFLICT` si un folio de la captura ya está ocupado;
+`409 IDEMPOTENCY_CONFLICT` si se reutiliza el `operation_id` con otro contenido.
+Repetir la misma resolución devuelve el mismo resultado y no la aplica otra vez.
+
+**Migración.** `core.0013_revision_duplicados_parto` agrega a `BirthReview` el
+primer envío, la base de la coincidencia, la marca institucional, la resolución
+y el parto admitido, con restricciones que impiden estados incoherentes (una
+decisión sin responsable, motivo y versión; una captura confirmada sin parto; un
+duplicado enlazado con parto propio). Su paso de datos anota las revisiones que
+ya existían: la marca institucional y, si lo hay, el primer parto recibido. No
+cambia su motivo, estado ni versión.
+
+**Cómo se prueba.** `apps/reproduction/test_duplicados.py` usa las vistas
+reales, sesiones reales y PostgreSQL:
+
+```powershell
+python manage.py test apps.reproduction.test_duplicados --noinput
+```
+
+Cubre A-11 (el segundo envío no agrega animales ni cambia `inventory/`), las
+dos bases de coincidencia, la lista y su número fijo de consultas, las dos
+decisiones con su acuse y su auditoría, repetición, versión cambiada, folio
+ocupado, autoridad en ranchos independientes y afiliados, entrada estricta,
+reversión completa si falla la auditoría, las restricciones de la base, el paso
+de datos de la migración y, con una conexión real por petición, seis capturas
+simultáneas del mismo parto (un parto y cinco revisiones) y resoluciones
+simultáneas (se aplica una). Las cifras de cada corrida están en
+[docs/VERIFICACIONES.md](docs/VERIFICACIONES.md#api-027--posibles-duplicados-de-parto).
+
+**Límites y pendientes.**
+
+- **Consolidación de dos fichas del mismo animal (A-14, tercer criterio del
+  issue): no está en esta entrega.** DOC-002 la define como solicitud
+  `ANIMAL_CONSOLIDATION` de `correction-requests`, que pertenece a API-025 y
+  API-026; no existen en `testing`. Esta entrega no crea fichas repetidas (un
+  duplicado enlazado nunca crea animales), pero tampoco las remedia: si alguien
+  admite como distinto un parto que era el mismo, las fichas sobrantes solo
+  podrán anularse o consolidarse cuando existan esas rutas.
+- `LINK_DUPLICATE` enlaza los dos envíos a nivel de parto. No declara qué cría
+  de la captura corresponde a cuál del primer parto.
+- El técnico evaluador no puede resolver todavía: el catálogo 1.0 de API-009 no
+  le da `correction.resolve` y su ámbito delegado no llega a estas rutas. Hoy
+  resuelve la administración de la asociación.
+- Las capturas que solo esperan la revisión institucional siguen sin ruta de
+  resolución (API-024 a API-026). `find_first` queda disponible para que esa
+  ruta vuelva a comprobar duplicados al admitir.
+- `meta.receipt` en `births/` y `GET sync/operations/{operation_id}/` no existen
+  en `testing` (API-021 y API-028). El resultado guardado de la captura sí cambia
+  con la decisión y se ve en `captura.receipt` y al repetir el envío, pero su
+  estado se lee de la revisión: `Operacion.status` no tiene `UNDER_REVIEW` ni
+  `EVIDENCE_PENDING` (una captura recibida para revisión ya se guardaba como
+  `CONFIRMED`) y solo cambia a `REJECTED`, con su error, al enlazarla. Esa
+  operación conserva `resource_id` = la revisión. Al integrar API-021, su
+  `receipt_for` y su `_replay` deben leer el estado de la revisión
+  (`duplicates.capture_result`), y su versión del alta va dentro de
+  `births.register_birth`.
+- El parto admitido se guarda con una `Operacion` `BIRTH_CREATE` propia, con
+  identificador generado por el servidor, a nombre de quien capturó y con el
+  dispositivo de quien resolvió. La de la captura ya tiene su recepción y su
+  resultado, y `create_birth_atomic` necesita una operación para el alta. La
+  auditoría `BIRTH_CREATED` nombra a quien capturó (autor del hecho) y la
+  `RESOLVE`, a quien decidió.
+- El acuse de un duplicado enlazado se guarda como `REJECTED` con un error de
+  validación (ADR-005: `REJECTED` ↔ 400). La alternativa `CONFLICT` con 409 es
+  una decisión de contrato pendiente.
+- No se agregaron comprobaciones al ensayo de concurrencia bajo el servidor: la
+  autenticación y los datos de ensayo para la ruta real de partos llegan con
+  API-021. La concurrencia se prueba con conexiones reales en la suite.
+- El estado `ADMITTED_DISTINCT` describe la decisión sobre duplicidad; la
+  captura puede seguir `UNDER_REVIEW` por la revisión institucional
+  (`captura.status`).
+- Una revisión anterior a la migración cuyo primer parto ya esté anulado queda
+  sin primer envío y no aparece en la lista.
+- No hay avisos ni plazos de atención para quien revisa (RF-19, 3.4).
+
 [OviWeb](https://github.com/OviApp-UAG/OviWeb) usa un proxy local de /api a este servidor. [OviMobile](https://github.com/OviApp-UAG/OviMobile) consumirá sus contratos por HTTPS. Los clientes no se conectan directamente a PostgreSQL.
 
 En el diseño de producción, API/Gunicorn y DB compartirán una EC2 Linux en contenedores distintos; S3 estará separado. Este Compose es **solo para desarrollo**: no configura AWS, TLS, respaldos, firma de secretos ni una liberación de producción. No publiques el servidor de desarrollo en internet.
@@ -1004,3 +1381,39 @@ Estado actual: el `Dockerfile` especifica dos workers sin activar explícitament
 Antes de compartir un entorno, genera una clave con python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())", guárdala en DJANGO_SECRET_KEY y configura las credenciales y los hosts de ese entorno. .env queda excluido de Git; nunca lo publiques.
 
 Las reglas de producto están en el [SRS de OviDocs](https://github.com/OviApp-UAG/OviDocs/blob/main/requerimientos/REQUERIMIENTOS.md). Trabaja en una rama por cambio y abre un PR hacia testing conforme al flujo del equipo.
+
+
+### Revisión conjunta API-021 / API-027 (2026-12-01)
+
+Los rechazos de negocio interpretables del alta de parto conservan una operación
+rechazada/en conflicto y su auditoría, después de revertir el parto completo.
+El reintento mantiene su acuse y su error; corregir contenido requiere otra identidad.
+La ruta de nacimiento conserva el retorno interno `(body, http_status, receipt)`
+compartido por las entregas offline y las importaciones.
+
+La revisión institucional pendiente se consulta en `R/birth-reviews/` y se resuelve
+en `R/birth-reviews/{id}/resolve/` con `operation_id`, `base_version`, `decision`
+(`APPROVE`/`REJECT`) y `motivo`. Una admisión de posible duplicado no sustituye esta
+revisión. Si terminó la afiliación, resuelve el dueño con facultad de edición directa.
+La resolución actualiza el parto y el acuse de la captura en una transacción.
+
+La consolidación usa `R/correction-requests/` con `kind: ANIMAL_CONSOLIDATION`,
+`resource_id`/`resource_version` de la ficha duplicada, `proposed_changes` tipado
+(`canonical_animal_id`, `duplicate_animal_id`, `canonical_version`, `duplicate_version`),
+`operation_id`, `motivo` y evidencia o `sin_evidencia_motivo`. La solicitud no fusiona.
+El revisor resuelve en `R/correction-requests/{id}/resolve/` mediante `operation_id`,
+`base_version`, `resource_version`, `decision` y `motivo`. También hay consulta y
+cancelación de la solicitud pendiente. Se revalidan ambas versiones e identidades;
+sexo/fechas/identificación oficial o filiaciones incompatibles y ciclos se rechazan.
+
+La resolución conserva una identidad canónica y alias inmutable en PostgreSQL.
+No se borran animales, eventos, pagos, descendientes ni sus referencias originales.
+La ficha explica la identidad canónica y las identidades históricas; la genealogía
+resuelve los alias conservando `historical_parent_id`. Las nuevas capturas no pueden
+modificar el alias retirado. El historial consulta la familia de identidades solo
+dentro del rancho autorizado. Migración nueva `0014_animal_consolidation`; renumerar
+en la integración según el grafo final de migraciones.
+
+Se escribieron regresiones para acuses rechazados, alias/descendencia, ciclos,
+repetición de resolución y admisión/rechazo institucional. No fueron ejecutadas
+por el asistente; la ejecución de la suite corresponde al usuario.

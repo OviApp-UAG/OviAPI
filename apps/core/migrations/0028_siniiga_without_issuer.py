@@ -1,7 +1,4 @@
-"""API-015: la reserva de SINIIGA no depende del emisor.
-
-Requiere que 0013_verificacion_identificadores (generada con makemigrations) ya exista.
-"""
+"""API-015: la reserva de SINIIGA no depende del emisor."""
 
 from django.db import migrations
 
@@ -54,6 +51,6 @@ $$ LANGUAGE plpgsql;
 
 
 class Migration(migrations.Migration):
-    dependencies = [("core", "0013_verificacion_identificadores")]
+    dependencies = [("core", "0027_identifier_verification")]
 
     operations = [migrations.RunSQL(sql=GUARD_SINIIGA_SIN_EMISOR, reverse_sql=GUARD_ORIGINAL_CON_EMISOR)]

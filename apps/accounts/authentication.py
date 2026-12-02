@@ -78,8 +78,19 @@ class OviJWTAuthentication(BaseAuthentication):
         except (TokenError, TypeError, ValueError, KeyError):
             raise AuthenticationFailed(AUTHENTICATION_ERROR) from None
 
-        user = User.objects.filter(public_id=user_id, status="ACTIVE", is_active=True).first()
+        route = request.path_info
+        restricted_sync_route = (
+            route in {"/api/v1/sync/operations/", "/api/v1/sync/batches/"}
+            or re.fullmatch(r"/api/v1/sync/operations/[^/]+/(?:evidence/)?", route) is not None
+        )
+        user = User.objects.filter(public_id=user_id, status__in=("ACTIVE", "SUSPENDED")).first()
         if user is None:
+            raise AuthenticationFailed(AUTHENTICATION_ERROR)
+        globally_suspended = user.status == "SUSPENDED" or not user.is_active
+        if globally_suspended and restricted_sync_route:
+            from apps.core.exceptions import GlobalSuspensionRequiresSupport
+            raise GlobalSuspensionRequiresSupport()
+        if globally_suspended and not (restricted_sync_route and user.status == "SUSPENDED"):
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
         session = SesionDispositivo.objects.select_related("user").filter(
             pk=session_id, user=user, status="ACTIVE",
@@ -116,6 +127,17 @@ class OviJWTAuthentication(BaseAuthentication):
         )
         if blocked and not allowed_while_blocked:
             raise AuthenticationFailed(AUTHENTICATION_ERROR)
+
+        # Resolve the current database-backed session once more into the policy
+        # type consumed by ScopedActionPermission. Authentication runs before
+        # DRF assigns request.user/request.auth, so pass the validated records
+        # explicitly rather than relying on those attributes being populated.
+        from .session_adapters import acting_session_for_sensitive_policy
+
+        request.acting_session = acting_session_for_sensitive_policy(
+            request, user=user, session=session,
+        )
+        request.global_account_suspension = globally_suspended
 
         # Authenticate requests without treating polling or refresh as human
         # activity. WEB activity is reported explicitly through auth/activity/.

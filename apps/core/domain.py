@@ -25,12 +25,13 @@ from apps.ranches.views import RanchAPIView
 from apps.ranches.serializers import OperationId
 
 
-def require_access(actor, ranch_id, permission, *, section=None, professional=False):
+def require_access(actor, ranch_id, permission, *, section=None, professional=False, institutional_association_id=None):
     current = get_user_model().objects.filter(pk=actor.pk).values('is_active', 'status').first()
     if current is None or not current['is_active'] or current['status'] != 'ACTIVE':
         raise NotAuthenticated()
     scope = Scope(ScopeKind.RANCH, ranch_id)
-    decision = evaluate_access(actor, scope, permission, section=section, accreditation_reader=DatabaseAccreditationReader())
+    decision = evaluate_access(actor, scope, permission, section=section, accreditation_reader=DatabaseAccreditationReader(),
+        institutional_association_id=institutional_association_id)
     if not decision.allowed:
         if decision.http_status == 404:
             raise NotFound()
@@ -64,6 +65,9 @@ def actor_stay(actor, ranch_id, animal_id, permission, *, on=None, lock=False, s
         Animal.objects.select_for_update().get(pk=animal_id)
         require_access(actor, ranch_id, permission, section=section)
         stay.refresh_from_db()
+        from apps.animals.identities import canonical_id
+        if canonical_id(stay.animal_id) != stay.animal_id:
+            raise StateConflict()
     return stay
 
 
@@ -94,7 +98,7 @@ def write_operation(actor, ranch_id, permission, values, kind, target, request_i
     """Autoriza otra vez bajo locks y confirma resultado/auditoría en la misma TX."""
     with transaction.atomic():
         require_access(actor, ranch_id, permission, section=section)
-        fingerprint, replay = operation_replay(actor, kind, values, target)
+        fingerprint, replay = operation_replay(actor, kind, values, target, ranch_id=ranch_id)
         ranch = lock_ranch(ranch_id)
         require_access(actor, ranch_id, permission, section=section)
         if replay is not None:
@@ -105,7 +109,7 @@ def write_operation(actor, ranch_id, permission, values, kind, target, request_i
         result = json_data(result)
         operation = confirm_operation(actor, ranch, kind, values, fingerprint, resource, result)
         if not audit.get('skip'):
-            audit_snapshot(resource, audit.get('action', 'CREATE'), actor, ranch, operation, request_id,
+            audit_snapshot(audit.get('resource', resource), audit.get('action', 'CREATE'), actor, ranch, operation, request_id,
                            audit.get('after', result), before=audit.get('before'), motivo=values.get('motivo', ''))
         return result
 
@@ -128,9 +132,9 @@ def evidence_for(ranch_id, ids, purposes):
     from apps.storage.models import EvidenceFile
     if len(set(ids)) != len(ids):
         raise ValidationError({'evidence_ids': 'No repitas evidencias.'})
-    files = list(EvidenceFile.objects.filter(pk__in=ids, ranch_id=ranch_id, status='CONFIRMED', purpose__in=purposes))
+    files = list(EvidenceFile.objects.filter(pk__in=ids, ranch_id=ranch_id, status='AVAILABLE', purpose__in=purposes))
     if len(files) != len(ids):
-        raise ValidationError({'evidence_ids': 'La evidencia no está confirmada o no corresponde al ámbito/propósito.'})
+        raise ValidationError({'evidence_ids': 'La evidencia no está disponible o no corresponde al ámbito/propósito.'})
     return files
 
 
@@ -189,6 +193,23 @@ class Command(StrictSerializer):
 
 
 class DomainAPIView(RanchAPIView):
+    def finalize_response(self, request, response, *args, **kwargs):
+        # An offline operation already received for review is a durable replay,
+        # not a new successful online write. Keep its HTTP/result semantics.
+        from apps.synchronization.idempotency import PendingReplay, public_receipt, delivery_status
+        if isinstance(getattr(response, 'data', None), PendingReplay):
+            operation = response.data.operation
+            receipt = public_receipt(operation, request.user, getattr(request, 'acting_session', None))
+            response.status_code = delivery_status(operation)
+            if 'error' in receipt:
+                from apps.core.responses import request_id_for
+                response.data = {'success': False, 'error': receipt['error'],
+                    'meta': {'request_id': request_id_for(request), 'receipt': receipt}}
+                response._ovi_normalized_error = True
+            else:
+                response.data = {'success': True, 'data': receipt, 'meta': {'receipt': receipt}}
+        return super().finalize_response(request, response, *args, **kwargs)
+
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         for key, values in request.query_params.lists():
@@ -202,7 +223,10 @@ class DomainAPIView(RanchAPIView):
         paginator = StrictPageNumberPagination()
         ordering = self.request.query_params.get('ordering', '-created_at')
         field = self.ordering.get(ordering.lstrip('-'), 'created_at')
-        rows = sorted(rows, key=lambda row: (row.get(field) is None, str(row.get(field) or ''), str(row.get('id', ''))), reverse=ordering.startswith('-'))
+        rows = sorted(rows, key=lambda row: str(row.get('id', '')))
+        present = [row for row in rows if row.get(field) is not None]
+        present.sort(key=lambda row: str(row[field]), reverse=ordering.startswith('-'))
+        rows = present + [row for row in rows if row.get(field) is None]
         page = paginator.paginate_queryset(rows, self.request, view=self)
         return paginator.get_paginated_response(page)
 

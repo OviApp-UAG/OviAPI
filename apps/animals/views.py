@@ -1,6 +1,6 @@
 from datetime import date
 from django.db import transaction
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from apps.accounts.access_policy import PermissionCode
 from apps.core.domain import DomainAPIView, actor_stay, metadata, ranch_today, require_access, write_operation, evidence_for
@@ -9,6 +9,7 @@ from apps.ranches.models import Ranch
 from apps.ranches.services import audit_snapshot
 from . import serializers as inputs
 from .domain_models import ExternalAncestor
+from .movement_models import TransferProposalMember
 from .parentage import genealogy
 from .projections import inventory_rows, permitted_detail, detail_visibility
 from .inventario import reconcile
@@ -114,4 +115,6 @@ class AnimalDetailView(DomainAPIView):
     def get(self, request, ranch_id, animal_id):
         from .completion import ficha_detail
         stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ)
+        if TransferProposalMember.objects.filter(origin_stay=stay, destination_folio__isnull=False).exists():
+            raise NotFound()
         return Response(ficha_detail(request.user, ranch_id, stay))

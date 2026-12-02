@@ -56,6 +56,9 @@ INSTALLED_APPS = [
     'rest_framework',
     'apps.accounts.apps.AccountsConfig',
     'apps.core.apps.CoreConfig',
+    'apps.privacy.apps.PrivacyConfig',
+    'apps.reports.apps.ReportsConfig',
+    'apps.auditing.apps.AuditingConfig',
 ]
 
 MIDDLEWARE = [
@@ -219,3 +222,21 @@ TRUSTED_PROXY_COUNT = non_negative_int('TRUSTED_PROXY_COUNT', os.getenv('TRUSTED
 
 CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')
 CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')
+
+from apps.associations.settings_checks import check_affiliation_terms_version, parse_non_working_days
+
+AFFILIATION_TERMS_VERSION = check_affiliation_terms_version(os.getenv('AFFILIATION_TERMS_VERSION', '').strip(), DEBUG)
+
+AFFILIATION_NON_WORKING_DAYS = parse_non_working_days(os.getenv('AFFILIATION_NON_WORKING_DAYS', ''))
+
+from apps.storage.settings_checks import check_evidence_backend, check_evidence_url_ttl
+
+EVIDENCE_STORAGE_BACKEND = check_evidence_backend(os.getenv('EVIDENCE_STORAGE_BACKEND', ''))
+
+EVIDENCE_S3_BUCKET = os.getenv('EVIDENCE_S3_BUCKET', '').strip()
+
+EVIDENCE_S3_REGION = os.getenv('EVIDENCE_S3_REGION', '').strip()
+
+EVIDENCE_S3_ENDPOINT_URL = os.getenv('EVIDENCE_S3_ENDPOINT_URL', '').strip()
+
+EVIDENCE_URL_TTL_SECONDS = check_evidence_url_ttl(os.getenv('EVIDENCE_URL_TTL_SECONDS', '300'))

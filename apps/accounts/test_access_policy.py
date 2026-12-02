@@ -293,6 +293,7 @@ class AccessPolicyIntegrationTests(TestCase):
                                    accreditation_reader=AccreditedReader(), now=self.now)
         self.assertEqual(decision.http_status, 404)
 
+        inst_vet.delegated_ranches.add(self.ranch_a)
         direct = self.ranch_link(self.vet, self.ranch_a, profile="ASSOCIATION_VET", permissions=[
             PermissionCode.RANCH_READ, PermissionCode.HEALTH_CAPTURE,
         ])
@@ -303,6 +304,7 @@ class AccessPolicyIntegrationTests(TestCase):
         inst_eval = self.association_link(self.evaluator, "EVALUATOR_TECH", [
             PermissionCode.RANCH_READ, PermissionCode.AFFILIATION_READ_SHARED,
         ])
+        inst_eval.delegated_ranches.add(self.ranch_a)
         decision = evaluate_access(self.evaluator, ranch_scope, PermissionCode.RANCH_READ,
                                    section="CLINICAL", delegated_ranch_ids={self.ranch_a.id},
                                    accreditation_reader=AccreditedReader(), now=self.now)
@@ -349,6 +351,29 @@ class AccessPolicyIntegrationTests(TestCase):
                                       section="INVENTORY", now=self.now)
             self.assertEqual(decision.http_status, 409)
             self.assertEqual(decision.error_code, "STATE_CONFLICT")
+
+    def test_institutional_finance_read_requires_grant_and_current_sharing(self):
+        affiliation = self.affiliation(shared_sections=["INVENTORY"])
+        link = self.association_link(self.admin, "ASSOCIATION_ADMIN", [PermissionCode.ANIMAL_READ],
+                                     profile_version="1.1")
+        scope = Scope(ScopeKind.RANCH, self.ranch_a.id)
+        self.assertTrue(evaluate_access(self.admin, scope, PermissionCode.ANIMAL_READ,
+                                        section="INVENTORY", now=self.now).allowed)
+        self.assertEqual(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW,
+                                         now=self.now).http_status, 403)
+        link.permissions.append(PermissionCode.FINANCE_VIEW.value)
+        link.save(update_fields=["permissions"])
+        self.assertEqual(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW,
+                                         now=self.now).http_status, 404)
+        affiliation.shared_sections.append("FINANCE")
+        affiliation.save(update_fields=["shared_sections"])
+        self.assertTrue(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW, now=self.now).allowed)
+        Afiliacion.objects.filter(pk=affiliation.pk).update(
+            status="WITHDRAWAL_PENDING", withdrawal_requested_at=self.now,
+            withdrawal_due_at=self.now + timedelta(days=7),
+        )
+        self.assertEqual(evaluate_access(self.admin, scope, PermissionCode.FINANCE_VIEW,
+                                         now=self.now).http_status, 404)
 
     def test_active_affiliation_controls_corrections_and_ended_remains_archivable(self):
         ended_at = self.now - timedelta(days=2)
@@ -529,11 +554,12 @@ class AccessPolicyIntegrationTests(TestCase):
             shared_sections=["CLINICAL"],
             ended_at=self.now,
         )
-        self.association_link(self.vet, "ASSOCIATION_VET", [
+        institution = self.association_link(self.vet, "ASSOCIATION_VET", [
             PermissionCode.RANCH_READ,
             PermissionCode.HEALTH_CAPTURE,
             PermissionCode.AFFILIATION_READ_SHARED,
         ])
+        institution.delegated_ranches.add(self.ranch_a)
         self.ranch_link(self.vet, self.ranch_a, profile="ASSOCIATION_VET", permissions=[
             PermissionCode.RANCH_READ,
             PermissionCode.HEALTH_CAPTURE,

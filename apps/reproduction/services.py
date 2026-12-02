@@ -226,18 +226,26 @@ def _raise_integrity_error(exc):
     logger.exception("Error de integridad no clasificado en API-002", exc_info=exc)
     raise PersistenceError("No fue posible confirmar la operación.") from exc
 
-def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None, reservation_id=None):
-    """Confirma parto, crías, estancias, folios y mediciones como una sola unidad."""
+def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_id, base_version=None, reservation_id=None,
+                        fingerprint=None, pending_operation=None, authority=None):
+    """Confirma parto, crías, estancias, folios y mediciones como una sola unidad.
+
+    ``fingerprint`` es la huella del contenido que envió el cliente, cuando quien llama ya la
+    calculó (API-021). Sin ella se usa la huella de ``payload``; ese ``payload`` puede traer
+    datos que resolvió el servidor (responsable, custodio), que cambian sin que cambie la
+    captura, así que una ruta del producto debe pasar la suya.
+    """
     payload = _normalized_birth_payload(payload)
     _validate_birth_payload(payload)
-    complete_intent = {
-        "payload": payload,
-        "mother_id": str(mother.pk),
-        "ranch_id": str(ranch.pk),
-    }
-    if reservation_id is not None:
-        complete_intent['reservation_id'] = str(reservation_id)
-    fingerprint = fingerprint_payload(complete_intent)
+    if fingerprint is None:
+        complete_intent = {
+            "payload": payload,
+            "mother_id": str(mother.pk),
+            "ranch_id": str(ranch.pk),
+        }
+        if reservation_id is not None:
+            complete_intent['reservation_id'] = str(reservation_id)
+        fingerprint = fingerprint_payload(complete_intent)
 
     with transaction.atomic():
         operation, created = Operacion.objects.get_or_create(
@@ -259,17 +267,25 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             },
         )
         existing = Operacion.objects.select_for_update().get(pk=operation.pk)
+        resuming = pending_operation is not None and pending_operation.pk == existing.pk
+        if pending_operation is not None and (not resuming or existing.status != 'UNDER_REVIEW'
+                or existing.kind != 'BIRTH_CREATE' or existing.ranch_id != ranch.pk
+                or existing.resource_id != mother.pk or existing.offline_authorization_id is None):
+            raise StateConflictError('La captura no está pendiente de adjudicación.')
         if not created:
             if existing.author_id != author.pk:
                 raise IdempotencyConflictError("La operación pertenece a otra cuenta.")
-            if existing.normalized_fingerprint != fingerprint:
+            if not resuming and existing.normalized_fingerprint != fingerprint:
                 raise IdempotencyConflictError("La operación fue reutilizada con contenido diferente.", [{"field": None, "code": "ALREADY_EXISTS", "message": "La operación conserva su primer resultado."}])
-            if existing.resource_id is not None:
+            if existing.resource_id is not None and not resuming:
                 return existing.resource_id, existing.resource_version, existing
 
         from apps.accounts.services import _advisory_lock
         _advisory_lock('parentage-graph', 'global')
         mother = Animal.objects.select_for_update().select_related().get(pk=mother.pk)
+        from apps.animals.identities import canonical_id
+        if canonical_id(mother.pk) != mother.pk:
+            raise StateConflictError('La madre tiene una identidad canónica consolidada.')
 
         effective_date = payload.get("effective_date")
         if effective_date is not None:
@@ -293,7 +309,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
         # La segunda comprobación ocurre después de esperar el lock de la madre.
         existing.refresh_from_db()
-        if existing.resource_id is not None:
+        if existing.resource_id is not None and not resuming:
             return existing.resource_id, existing.resource_version, existing
 
         if reservation_id is not None:
@@ -325,7 +341,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
 
         for child in payload["offspring"]:
             folio = normalize_folio(child["folio"])
-            if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exclude(status="ANNULLED").exists():
+            if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exists():
                 raise FolioConflictError("El folio ya está registrado en este rancho.", [{"field": "folio", "code": "ALREADY_EXISTS", "message": "Elige otro folio."}])
 
         try:
@@ -428,7 +444,7 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
                 )
                 if child.get('father'):
                     from apps.animals.parentage import store_parentage
-                    store_parentage(author, ranch, animal, 'FATHER', child['father'], initial=True)
+                    store_parentage(author, ranch, animal, 'FATHER', child['father'], initial=True, authority=authority)
 
                 if child.get("birth_condition") == "LIVE" and child.get("birth_weight") is None:
                     weight_missing = next(
@@ -472,7 +488,8 @@ def create_birth_atomic(*, author, device_id, ranch, mother, payload, operation_
             operation.resource_id = birth.id
             operation.resource_version = birth.version
             operation.status = "CONFIRMED"
-            operation.save(update_fields=["resource_id", "resource_version", "status", "updated_at"])
+            operation.accepted_at = timezone.now()
+            operation.save(update_fields=["resource_id", "resource_version", "status", "accepted_at", "updated_at"])
 
             # API-055: el servicio único escribe el evento en esta misma transacción. Un alta
             # factual no lleva motivo inventado: solo el que haya escrito la persona. La hora

@@ -6,8 +6,9 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotAuthenticated, NotFound, PermissionDenied, ValidationError
 
-from apps.accounts.access_policy import PROFILE_CATALOG, PermissionCode, evaluate_access
+from apps.accounts.access_policy import PROFILE_CATALOG, PermissionCode, evaluate_access, vinculo_is_active
 from apps.accounts.credentials import DatabaseAccreditationReader
+from apps.accounts.delivery import mask_destination
 from apps.associations.models import Afiliacion
 from apps.accounts.sensitive_action_policy import Scope, ScopeKind
 from apps.accounts.serializers import instant
@@ -57,7 +58,11 @@ def require_ranch_access(actor, ranch_id, permission, *, owner=False):
 
 
 PROFILE_ALIASES = {'PRIVATE_VETERINARIAN': 'PRIVATE_VET', 'ASSOCIATION_VETERINARIAN': 'ASSOCIATION_VET'}
-PROFILE_PUBLIC = {'PRIVATE_VET': 'PRIVATE_VETERINARIAN', 'ASSOCIATION_VET': 'ASSOCIATION_VETERINARIAN'}
+PROFILE_PUBLIC = {
+    'PRIVATE_VET': 'PRIVATE_VETERINARIAN',
+    'ASSOCIATION_VET': 'ASSOCIATION_VETERINARIAN',
+    'EVALUATOR_TECH': 'EVALUATOR',
+}
 INVITE_PERMISSIONS = {
     'OWNER': PermissionCode.VINCULO_INVITE_CO_OWNER,
     'WORKER': PermissionCode.VINCULO_MANAGE_WORKERS,
@@ -66,12 +71,15 @@ INVITE_PERMISSIONS = {
 }
 
 
-def require_grant(actor, ranch_id, permissions, profile='OWNER'):
+def require_grant(actor, ranch_id, permissions, profile='OWNER', *, profile_version=OWNER_VERSION):
     profile = PROFILE_ALIASES.get(profile, profile)
     if profile not in INVITE_PERMISSIONS:
         raise ValidationError({'profile': 'Perfil de rancho inválido.'})
     decision = require_ranch_access(actor, ranch_id, INVITE_PERMISSIONS[profile], owner=True)
-    limits = PROFILE_CATALOG[OWNER_VERSION][profile].max_permissions
+    definition = PROFILE_CATALOG.get(profile_version, {}).get(profile)
+    if definition is None:
+        raise PermissionDenied()
+    limits = definition.max_permissions
     # Administrar veterinarios habilita conceder su perfil profesional a una
     # persona acreditada; no convierte al dueño en veterinario (API-009).
     ceiling = limits if profile in ('PRIVATE_VET', 'ASSOCIATION_VET') else (limits & decision.effective_permissions)
@@ -83,7 +91,7 @@ def metadata(actor):
     return {'created_by': actor, 'created_by_type': 'USER', 'updated_by': actor}
 
 
-def operation_replay(actor, kind, values, target=None):
+def operation_replay(actor, kind, values, target=None, *, ranch_id=None):
     operation_id = values['operation_id']
     _advisory_lock('business-operation', f'{actor.pk}:{operation_id}')
     fingerprint = fingerprint_payload({
@@ -93,6 +101,12 @@ def operation_replay(actor, kind, values, target=None):
     previous = Operacion.objects.filter(author=actor, operation_id=operation_id).first()
     if previous is None:
         return fingerprint, None
+    if ranch_id is not None and str(previous.ranch_id) != str(ranch_id):
+        raise IdempotencyConflict()
+    from apps.synchronization.idempotency import pending_online_replay
+    pending = pending_online_replay(previous, kind, target, values)
+    if pending is not None:
+        return fingerprint, pending
     if previous.kind != kind or previous.normalized_fingerprint != fingerprint or previous.response_data is None:
         raise IdempotencyConflict()
     return fingerprint, previous.response_data
@@ -111,7 +125,7 @@ def confirm_operation(actor, ranch, kind, values, fingerprint, resource, body):
                 **metadata(actor), author=actor, ranch=ranch, kind=kind,
                 operation_id=values['operation_id'], normalized_fingerprint=fingerprint,
                 received_at=timezone.now(), status='CONFIRMED', base_version=values.get('base_version'),
-                resource_id=resource.pk, resource_version=resource.version, response_data=body,
+                resource_id=resource.pk, resource_version=getattr(resource, 'version', 1), response_data=body,
             )
     except IntegrityError as exc:
         if getattr(getattr(exc.__cause__, 'diag', None), 'constraint_name', None) != 'uniq_operation_author_operation_id':
@@ -134,7 +148,7 @@ def base_data(record):
 def ranch_data(ranch, *, private=False):
     current = getattr(ranch, 'current_affiliations', None)
     affiliation = (
-        ranch.afiliaciones.filter(status__in=CURRENT_AFFILIATIONS).first()
+        ranch.afiliaciones.filter(q_current_affiliation(timezone.now())).first()
         if current is None else next(iter(current), None)
     )
     result = {
@@ -188,6 +202,22 @@ def invitation_data(invitation, at, viewer):
     }, invitation, viewer)
 
 
+def member_display_name(link, at):
+    user = link.user
+    if vinculo_is_active(link, at) and user.is_active and user.status == 'ACTIVE':
+        return user.nombre
+    return None
+
+
+def invitation_list_data(invitation, at, viewer, *, inbox=False):
+    data = invitation_data(invitation, at, viewer)
+    if inbox:
+        data['ranch_name'] = invitation.ranch.name
+    elif 'telefono' in data:
+        data['phone_hint'] = mask_destination('PHONE', invitation.phone)
+    return data
+
+
 def audit_snapshot(resource, action, actor, ranch, operation, request_id, after, *, before=None, motivo=''):
     context = ContextoAuditoria(
         ambito=ambito_rancho(ranch), actor=actor, accion=action, motivo=motivo,
@@ -200,10 +230,10 @@ def audit_snapshot(resource, action, actor, ranch, operation, request_id, after,
     )
 
 
-def owner_link(actor, ranch, permissions, at, *, official=False, profile='OWNER'):
+def owner_link(actor, ranch, permissions, at, *, official=False, profile='OWNER', profile_version=OWNER_VERSION):
     return Vinculo.objects.create(
         **metadata(actor), user=actor, ranch=ranch, scope_type='RANCH',
-        profile=profile, profile_version=OWNER_VERSION, permissions=permissions,
+        profile=profile, profile_version=profile_version, permissions=permissions,
         valid_from=at, principal=official,
     )
 
@@ -295,10 +325,11 @@ def edit_ranch(actor, ranch_id, values, request_id):
 def invite_owner(actor, ranch_id, values, request_id):
     kind = 'OWNER_INVITE'
     profile = PROFILE_ALIASES.get(values['profile'], values['profile'])
-    require_grant(actor, ranch_id, values['permissions'], profile)
+    profile_version = '1.1' if profile == 'WORKER' else OWNER_VERSION
+    require_grant(actor, ranch_id, values['permissions'], profile, profile_version=profile_version)
     fingerprint, replay = operation_replay(actor, kind, values, ranch_id)
     ranch = lock_ranch(ranch_id)
-    require_grant(actor, ranch_id, values['permissions'], profile)
+    require_grant(actor, ranch_id, values['permissions'], profile, profile_version=profile_version)
     if replay is not None:
         return {**replay, 'telefono': values['phone']}
     now = timezone.now()
@@ -307,7 +338,7 @@ def invite_owner(actor, ranch_id, values, request_id):
     recipient = get_user_model().objects.filter(phone=values['phone'], phone_verified=True).first()
     invitation = RanchOwnerInvitation.objects.create(
         **metadata(actor), invited_by=actor, ranch=ranch, phone=values['phone'], permissions=values['permissions'],
-        expires_at=now + INVITATION_LIFETIME, recipient=recipient, profile=profile,
+        expires_at=now + INVITATION_LIFETIME, recipient=recipient, profile=profile, profile_version=profile_version,
     )
     body = invitation_data(invitation, now, actor)
     operation = confirm_operation(actor, ranch, kind, values, fingerprint, invitation, body)
@@ -344,7 +375,7 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
     if invitation is None:
         raise NotFound()
     if ranch_id is not None:
-        require_grant(actor, ranch_id, invitation.permissions, invitation.profile)
+        require_grant(actor, ranch_id, invitation.permissions, invitation.profile, profile_version=invitation.profile_version)
     kind = f'OWNER_INVITE_{action}'
     fingerprint, replay = operation_replay(actor, kind, values, invitation_id)
     ranch = lock_ranch(invitation.ranch_id)
@@ -354,7 +385,7 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
             raise NotAuthenticated()
         candidates = inbox(actor)
     else:
-        require_grant(actor, ranch_id, invitation.permissions, invitation.profile)
+        require_grant(actor, ranch_id, invitation.permissions, invitation.profile, profile_version=invitation.profile_version)
     invitation = candidates.select_for_update().filter(pk=invitation_id).first()
     if invitation is None:
         raise NotFound()
@@ -373,7 +404,7 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
     before = invitation_audit_data(invitation, now)
     link = None
     if action == 'ACCEPT':
-        require_grant(invitation.invited_by, ranch.pk, invitation.permissions, invitation.profile)
+        require_grant(invitation.invited_by, ranch.pk, invitation.permissions, invitation.profile, profile_version=invitation.profile_version)
         if invitation.profile in ('PRIVATE_VET', 'ASSOCIATION_VET'):
             if not DatabaseAccreditationReader().is_verified(actor, Scope(ScopeKind.RANCH, ranch.pk)):
                 raise PermissionDenied()
@@ -381,12 +412,13 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
             user=actor, scope_type='ASSOCIATION', profile='ASSOCIATION_VET', status='ACTIVE',
             valid_from__lte=now,
             association_id__in=Afiliacion.objects.filter(
-                ranch=ranch, status__in=CURRENT_AFFILIATIONS).values('association_id'),
+                ranch=ranch).filter(q_current_affiliation(now)).values('association_id'),
         ).filter(Q(valid_until__isnull=True) | Q(valid_until__gt=now)).exists():
             raise PermissionDenied()
         if Vinculo.objects.filter(ranch=ranch, user=actor, status='ACTIVE').exists():
             raise StateConflict()
-        link = owner_link(actor, ranch, invitation.permissions, now, profile=invitation.profile)
+        link = owner_link(actor, ranch, invitation.permissions, now, profile=invitation.profile,
+                          profile_version=invitation.profile_version)
         invitation.accepted_link = link
         invitation.status = Status.ACCEPTED
         invitation.recipient = actor
@@ -398,7 +430,7 @@ def change_invitation(actor, invitation_id, action, values, request_id, *, ranch
         invitation.status = Status.CANCELLED
         invitation.cancelled_at = now
     else:
-        require_grant(actor, ranch.pk, invitation.permissions, invitation.profile)
+        require_grant(actor, ranch.pk, invitation.permissions, invitation.profile, profile_version=invitation.profile_version)
         if RanchOwnerInvitation.objects.filter(ranch=ranch, phone=invitation.phone, status=Status.PENDING, expires_at__gt=now).exclude(pk=invitation.pk).exists():
             raise StateConflict()
         invitation.status = Status.PENDING
@@ -453,3 +485,8 @@ def revoke_member(actor, ranch_id, member_id, values, request_id, *, authorizati
         record_operation=record, request_id=request_id,
     )
     return member_data(revoked)
+
+
+def q_current_affiliation(now):
+    from apps.associations.services import q_viva
+    return q_viva(now)

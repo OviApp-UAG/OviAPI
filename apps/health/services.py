@@ -6,7 +6,7 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError, NotFound
 from apps.accounts.access_policy import PermissionCode
-from apps.core.domain import actor_stay, require_access, metadata, json_data, ranch_today, require_responsible, evidence_for
+from apps.core.domain import actor_stay, require_access, metadata, json_data, ranch_today, require_responsible
 from apps.core.domain import effective_time
 from apps.core.exceptions import StateConflict, VersionConflict
 from apps.synchronization.services import fingerprint_payload
@@ -39,14 +39,14 @@ def alerts(stay, cut, movement='VENTA'):
     return result
 
 
-def create_treatment(actor, ranch, animal_id, values):
-    stay = actor_stay(actor, ranch.pk, animal_id, PermissionCode.HEALTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='HEALTH')
+def create_treatment(actor, ranch, animal_id, values, *, authority=None, resolve_responsible=require_responsible):
+    stay = actor_stay(authority or actor, ranch.pk, animal_id, PermissionCode.HEALTH_CAPTURE, on=values['fecha_efectiva'], lock=True, section='HEALTH')
     if values['fecha_efectiva'] > ranch_today(ranch):
         raise ValidationError({'fecha_efectiva': 'No declares una aplicación futura como realizada.'})
     if stay.animal.facts.filter(kind='DEATH', annulled=False, effective_date__lt=values['fecha_efectiva']).exists():
         raise StateConflict()
     if 'retiro_carne_dias' in values or 'retiro_leche_dias' in values:
-        require_access(actor, ranch.pk, PermissionCode.HEALTH_VALIDATE_CLINICAL, professional=True, section='HEALTH')
+        require_access(authority or actor, ranch.pk, PermissionCode.HEALTH_VALIDATE_CLINICAL, professional=True, section='HEALTH')
     product = HealthProduct.objects.filter(identity=values['producto_id'], revision=values['producto_version'], active=True).first()
     if product is None:
         raise ValidationError({'producto_id': 'Producto/versión no disponible.'})
@@ -57,7 +57,7 @@ def create_treatment(actor, ranch, animal_id, values):
         raise ValidationError({'unidad': 'La unidad no corresponde a la versión del producto; no se convierte la dosis implícitamente.'})
     if product.details.get('via') and values['via'] != product.details['via']:
         raise ValidationError({'via': 'La vía no corresponde a la versión del producto.'})
-    responsible = require_responsible(ranch.pk, values['responsable_id'])
+    responsible = resolve_responsible(ranch.pk, values['responsable_id'])
     row = HealthApplication.objects.create(
         **metadata(actor), animal_id=animal_id, stay=stay, product=product,
         effective_date=values['fecha_efectiva'], responsible=responsible, amount=values['cantidad'],
@@ -140,6 +140,9 @@ def resolve_missing(actor, ranch, animal_id, report_id, values):
         kind='RECOVERED' if values['decision'] == 'RECOVERED' else 'MISSING_CLOSED', resolves=report,
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
         effective_date=values['fecha_efectiva'], responsible=require_responsible(ranch.pk, values['responsable_id']), reason=values['motivo'])
+    if row.kind == 'MISSING_CLOSED':
+        from apps.commercial.availability import on_missing_closed
+        on_missing_closed(stay, actor)
     return row, {'id': str(row.pk), 'version': row.version, 'decision': values['decision'], 'fecha_efectiva': row.effective_date, 'report_id': str(report.pk)}
 
 
@@ -164,11 +167,11 @@ def acknowledge_movement(actor, stay, movement, kind, values):
     return required
 
 
-def create_fact(actor, ranch, animal_id, kind, values):
+def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolve_responsible=require_responsible):
     permission = {'DEATH': PermissionCode.MORTALITY_CAPTURE, 'MISSING': PermissionCode.MORTALITY_CAPTURE,
                   'ISOLATION': PermissionCode.ISOLATION_CAPTURE, 'REINTEGRATION': PermissionCode.ISOLATION_CAPTURE,
                   'WEANING': PermissionCode.ANIMAL_CAPTURE, 'RECOVERED': PermissionCode.ANIMAL_EDIT_DIRECT}[kind]
-    stay = actor_stay(actor, ranch.pk, animal_id, permission, on=values['fecha_efectiva'], lock=True)
+    stay = actor_stay(authority or actor, ranch.pk, animal_id, permission, on=values['fecha_efectiva'], lock=True)
     if values['fecha_efectiva'] > ranch_today(ranch):
         raise ValidationError({'fecha_efectiva': 'La fecha no puede ser futura.'})
     if kind not in ('DEATH',) and not values.get('motivo'):
@@ -176,29 +179,39 @@ def create_fact(actor, ranch, animal_id, kind, values):
     if kind == 'DEATH' and stay.facts.filter(kind='DEATH', annulled=False).exists():
         raise StateConflict()
     row = AnimalFact.objects.create(**metadata(actor), animal_id=animal_id, stay=stay, kind=kind,
-        effective_date=values['fecha_efectiva'], responsible=require_responsible(ranch.pk, values['responsable_id']),
+        effective_date=values['fecha_efectiva'], responsible=resolve_responsible(ranch.pk, values['responsable_id']),
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
         reason=values.get('motivo') or values.get('causa') or '')
+    if kind == 'DEATH':
+        from apps.commercial.availability import on_animal_unavailable
+        on_animal_unavailable(stay, 'DEATH', actor)
     return row, {'id': str(row.pk), 'version': row.version, 'animal_id': str(animal_id), 'tipo': kind,
                  'fecha_efectiva': row.effective_date, 'motivo': row.reason}
 
 
-def external_exit(actor, ranch, values):
+def external_exit(actor, ranch, values, request_id):
     if len(set(values['animal_ids'])) != len(values['animal_ids']):
         raise ValidationError({'animal_ids': 'No repitas animales.'})
     kind = {'EXTERNAL_SALE': 'VENTA', 'DONATION': 'DONACION', 'SLAUGHTER': 'SACRIFICIO'}.get(values['tipo'], values['tipo'])
     if not values.get('motivo'):
         raise ValidationError({'motivo': 'Indica el motivo del movimiento.'})
+    if 'importe_mxn' in values:
+        require_access(actor, ranch.pk, PermissionCode.FINANCE_CAPTURE, section='FINANCE')
     counterparty = values.get('destinatario_externo')
     if counterparty is not None and (not counterparty.get('nombre') or set(counterparty) - {'nombre', 'referencia', 'contacto'}):
         raise ValidationError({'destinatario_externo': 'Indica nombre y solo datos de contraparte admitidos.'})
-    files = evidence_for(ranch.pk, values.get('evidence_ids', []), ['MOVEMENT', 'SALE'])
+    from apps.commercial.availability import on_exit
+    from apps.storage.services import evidence_by_animal
+    purposes = ['MOVEMENT', 'SALE'] if kind == 'VENTA' else ['MOVEMENT']
+    files_by_animal = evidence_by_animal(ranch.pk, values.get('evidence_ids', []), purposes, values['animal_ids'])
     needed, movements, group = set(), [], uuid4()
     versions = {str(item['animal_id']): item['version'] for item in values['versiones_origen']}
     permission = PermissionCode.MORTALITY_CAPTURE if kind == 'SACRIFICIO' else PermissionCode.MOVEMENT_CONFIRM
+    from apps.animals.transfers import reserved_animals
     for identity in sorted(values['animal_ids'], key=str):
         stay = actor_stay(actor, ranch.pk, identity, permission, on=values['fecha_efectiva'], lock=True)
-        if stay.status != 'OPEN' or values['fecha_efectiva'] > ranch_today(ranch):
+        if (stay.status != 'OPEN' or values['fecha_efectiva'] > ranch_today(ranch)
+                or reserved_animals([identity], timezone.now())):
             raise StateConflict()
         from apps.animals.projections import state_input
         if state_input(stay, values['fecha_efectiva'])['estado_inventario'] not in ('ACTIVE', 'TRANSFER_PENDING'):
@@ -211,15 +224,19 @@ def external_exit(actor, ranch, values):
             responsible=require_responsible(ranch.pk, values['responsable_id']), reason=values['motivo'],
             group_id=group, counterparty=counterparty if not movements else None,
             amount=values.get('importe_mxn') if not movements else None)
-        row.evidence.set(files)
+        row.evidence.set(files_by_animal.get(identity, []))
         needed |= acknowledge_movement(actor, stay, row, kind, values)
         stay.status, stay.exit_date = 'CLOSED', values['fecha_efectiva']
         stay.version += 1
         stay.save(update_fields=['status', 'exit_date', 'version', 'updated_at'])
         stay.animal.version += 1
         stay.animal.save(update_fields=['version', 'updated_at'])
+        on_exit(stay, kind, actor, row)
         movements.append(row)
     if set((str(x['alerta_id']), x['version']) for x in values.get('alertas_reconocidas', [])) != needed:
         raise ValidationError({'alertas_reconocidas': 'Hay avisos ajenos o versiones desactualizadas.'})
+    if kind == 'VENTA' and values.get('importe_mxn', 0) > 0:
+        from apps.finances.services import create_sale_proposal
+        create_sale_proposal(actor, ranch, movements[0], values, request_id)
     return movements[0], {'id': str(movements[0].pk), 'version': 1, 'movimientos': [str(m.pk) for m in movements],
                            'animal_ids': values['animal_ids'], 'autorizacion_sanitaria': False}

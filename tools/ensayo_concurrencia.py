@@ -234,6 +234,17 @@ ENTORNO_ENSAYO = {
     'VERIFICATION_DESTINATION_SENDS_PER_HOUR': '5',
     'VERIFICATION_DESTINATION_SENDS_PER_DAY': '10',
     'TRUSTED_PROXY_COUNT': str(D.PROXIES_CONFIANZA),
+    # API-020: el ensayo no usa almacén de evidencias. Se fijan sus variables para no heredar
+    # las del equipo: sin almacén, las rutas files/ responden 503.
+    'EVIDENCE_STORAGE_BACKEND': '',
+    'EVIDENCE_S3_BUCKET': '',
+    'EVIDENCE_S3_REGION': '',
+    'EVIDENCE_S3_ENDPOINT_URL': '',
+    'EVIDENCE_URL_TTL_SECONDS': '300',
+    # API-013: versión de las condiciones de afiliación propia del ensayo y sin días inhábiles
+    # adicionales (el plazo de las bajas preparadas ya venció).
+    'AFFILIATION_TERMS_VERSION': D.TERMINOS_AFILIACION,
+    'AFFILIATION_NON_WORKING_DAYS': '',
     # Ningún proceso del ensayo lee .env (python-dotenv respeta esta variable).
     'PYTHON_DOTENV_DISABLED': '1',
     'PYTHONUNBUFFERED': '1',
@@ -462,6 +473,30 @@ def cuerpo_parto(madre, rancho, operacion, crias, dispositivo=D.DISPOSITIVO_A06)
     }
 
 
+# API-021: la ruta real de partos, con la cuenta, el rancho y las madres de ensayo.datos.
+RAIZ_PARTOS = f'/api/v1/ranches/{D.RANCHO_PARTOS}'
+RUTA_PARTOS = f'{RAIZ_PARTOS}/births/'
+
+
+def cuerpo_parto_producto(madre, operacion, crias, **extra):
+    """Parto de DOC-002 §1.6.2: sin gestación previa (D4-PARTO), con su motivo y hora conocida."""
+    return {
+        'operation_id': operacion,
+        'madre_id': madre,
+        'fecha_efectiva': '2026-11-10',
+        'hora_efectiva': '18:00:00Z',
+        'responsable_id': D.CUENTAS_PARTOS[D.CUENTA_P]['public_id'],
+        'motivo_sin_gestacion': 'Gestación previa no documentada en el ensayo',
+        'crias': [
+            {'raza_codigo': 'PELIBUEY', 'color_codigo': 'BLANCO', 'condicion_nacimiento': 'LIVE',
+             'padre': {'tipo': 'UNKNOWN', 'certeza': 'DECLARED', 'motivo': 'Sin información paterna en el ensayo'},
+             **cria}
+            for cria in crias
+        ],
+        **extra,
+    }
+
+
 RUTA_REGISTRO = '/api/v1/auth/register/'
 RUTA_TELEFONO = '/api/v1/auth/phone-verifications/'
 RUTA_CORREO = '/api/v1/auth/email-verifications/'
@@ -495,6 +530,8 @@ class Ensayo:
         self.api005_configuracion = None
         self.reciclado_inicio = None
         self.reciclado_primero = None
+        self.env = None
+        self.operaciones_api013 = itertools.count(9001)
 
     def registrar(self, resultado):
         self.resultados.append(resultado)
@@ -770,6 +807,95 @@ class Ensayo:
         filas = conteos(self.cliente, folio=folio)['folio_por_rancho']
         self.registrar(E.evaluar_folio_otro_rancho(respuesta_b, filas.get(D.RANCHO_B, 0), {'envios': 1}))
 
+    # --- API-021: parto y crías por la ruta real del producto
+
+    def api021(self, envios=20):
+        def enviar(cuerpo):
+            return self.cliente.pedir('POST', RUTA_PARTOS, D.CUENTA_P, cuerpo)
+
+        # (1) Reserva vigente por su ruta real y el mismo parto reenviado: 20 + 20 simultáneos.
+        reserva = self.cliente.pedir(
+            'POST', f'{RAIZ_PARTOS}/animals/{D.MADRE_PARTO_REINTENTOS}/birth-reservations/', D.CUENTA_P, {})
+        if reserva['estado_http'] != 201:
+            raise FalloPreparacion(f'No se obtuvo la reserva de la madre de API-021: {E.describir(reserva)}')
+        crias = [dict(c) for c in D.CRIAS_PARTO_REINTENTOS]
+        cuerpo = cuerpo_parto_producto(D.MADRE_PARTO_REINTENTOS, D.OPERACION_PARTO_REINTENTOS, crias,
+                                       reservation_id=E.datos_de(reserva)['id'])
+        antes = conteos(self.cliente)['totales']
+        ronda1 = simultaneas([lambda: enviar(cuerpo)] * envios)
+        ronda2 = simultaneas([lambda: enviar(cuerpo)] * envios)
+        self.latencias['api021'] = [r['duracion_ms'] for r in ronda1 + ronda2]
+
+        otro = {**cuerpo, 'crias': [{**cuerpo['crias'][0], 'peso_nacimiento_kg': 3.6}, cuerpo['crias'][1]]}
+        antes_conflicto = conteos(self.cliente)['totales']
+        conflictos = simultaneas([lambda: enviar(otro)] * 10)
+        despues_conflicto = conteos(self.cliente)['totales']
+        reenvio = enviar(cuerpo)
+
+        primera = next((r for r in ronda1 if r['estado_http'] == 201), {'cuerpo': None})
+        parto_id = (E.datos_de(primera) or {}).get('id')
+        despues = conteos(self.cliente, operation_id=D.OPERACION_PARTO_REINTENTOS, madre=D.MADRE_PARTO_REINTENTOS,
+                          reserva=E.datos_de(reserva)['id'], auditoria_recurso=parto_id)
+        observados = {
+            'partos_madre': despues['partos_madre'], 'crias_madre': despues['crias_madre'],
+            'revisiones_madre': despues['revisiones_madre'], 'operaciones_con_id': despues['operaciones_con_id'],
+            'reserva_estado': despues['reserva_estado'],
+            'eventos_auditoria': len([e for e in despues.get('auditoria', []) if e['action'] == 'BIRTH_CREATED']),
+            **{f'nuevas_{k}': despues['totales'][k] - antes[k] for k in antes},
+        }
+        esperados = {
+            'partos_madre': 1, 'crias_madre': 2, 'revisiones_madre': 0, 'operaciones_con_id': 1,
+            'reserva_estado': 'CONSUMED', 'eventos_auditoria': 1,
+            'nuevas_animales': 2, 'nuevas_partos': 1, 'nuevas_crias': 2, 'nuevas_folios': 2,
+            'nuevas_operaciones': 1, 'nuevas_mediciones': 2,
+        }
+        self.registrar(E.evaluar_parto_producto(
+            [ronda1, ronda2], observados, esperados, D.OPERACION_PARTO_REINTENTOS, 2,
+            {'envios': f'{envios} simultáneos + {envios} simultáneos', 'ruta': 'POST ' + RUTA_PARTOS,
+             'cuenta': D.CUENTA_P, 'operation_id': D.OPERACION_PARTO_REINTENTOS, 'reserva': 'vigente, por su ruta real'},
+        ))
+        self.registrar(E.evaluar_parto_producto_otro_contenido(
+            conflictos, antes_conflicto, despues_conflicto, primera, reenvio,
+            {'envios': '10 simultáneos + 1 con el contenido original', 'cambio': 'peso de la primera cría 3.5 → 3.6'},
+        ))
+
+        # (2) La segunda cría falla cuando la primera ya está escrita: su padre interno no existe.
+        operacion_rb = D.U(9201)
+        cuerpo_rb = cuerpo_parto_producto(D.MADRE_PARTO_ROLLBACK, operacion_rb, [
+            {'client_ref': D.U(9202), 'folio': 'ENS-PRB-001', 'sexo': 'FEMALE', 'peso_nacimiento_kg': 3.2},
+            {'client_ref': D.U(9203), 'folio': 'ENS-PRB-002', 'sexo': 'MALE', 'peso_nacimiento_kg': 3.4,
+             'padre': {'tipo': 'INTERNAL', 'animal_id': D.U(9299), 'certeza': 'DECLARED'}},
+        ])
+        antes_rb = conteos(self.cliente)['totales']
+        rechazos = simultaneas([lambda: enviar(cuerpo_rb)] * 10)
+        despues_rb = conteos(self.cliente, operation_id=operacion_rb, madre=D.MADRE_PARTO_ROLLBACK)
+        self.registrar(E.evaluar_parto_producto_rollback(
+            rechazos, antes_rb, despues_rb['totales'],
+            {k: despues_rb[k] for k in ('operaciones_con_id', 'partos_madre', 'crias_madre', 'revisiones_madre')},
+            {'envios': '10 simultáneos', 'defecto_de_la_segunda_cria': 'padre interno inexistente (se detecta al '
+             'guardar su filiación, con la primera cría ya escrita)'},
+        ))
+
+        # (3) Ocho capturas distintas (otro operation_id) de la misma madre y fecha, a la vez.
+        capturas = [
+            (D.U(9300 + i), cuerpo_parto_producto(D.MADRE_PARTO_DUPLICADO, D.U(9300 + i), [
+                {'client_ref': D.U(9320 + i), 'folio': f'ENS-PD-{i:03d}', 'sexo': 'FEMALE', 'peso_nacimiento_kg': 3.1},
+            ]))
+            for i in range(8)
+        ]
+        antes_dup = conteos(self.cliente)['totales']
+        respuestas = simultaneas([(lambda c=c: enviar(c)) for _, c in capturas])
+        despues_dup = conteos(self.cliente, madre=D.MADRE_PARTO_DUPLICADO)
+        self.registrar(E.evaluar_parto_producto_duplicado(
+            [(operacion, r) for (operacion, _), r in zip(capturas, respuestas)],
+            {
+                'partos_madre': despues_dup['partos_madre'], 'crias_madre': despues_dup['crias_madre'],
+                'revisiones_madre': despues_dup['revisiones_madre'],
+                **{f'nuevas_{k}': despues_dup['totales'][k] - antes_dup[k] for k in ('animales', 'operaciones')},
+            },
+            {'capturas_simultaneas': len(capturas), 'misma_madre_y_fecha': True, 'folios': 'distintos'},
+        ))
+
     # --- API-005: registro y verificación por las rutas reales de auth/
     #
     # Cada comprobación usa sus propias cuentas, destinos y orígenes (documentación: 192.0.2.0/24,
@@ -1024,25 +1150,130 @@ class Ensayo:
 
     # --- pendientes
 
+    # --- API-013: afiliación por las rutas reales (autenticación de ensayo)
+
+    def operacion_api013(self):
+        return D.U(next(self.operaciones_api013))
+
+    def afiliaciones_en_base(self, rancho):
+        return conteos(self.cliente, afiliaciones_rancho=rancho)['afiliaciones']
+
+    def api013(self):
+        self.api013_aprobaciones()
+        self.api013_salida()
+
+    def api013_aprobaciones(self):
+        """(a) Cada rancho pide alta a las dos asociaciones y ambas aprueban a la vez."""
+        tareas, ranchos_de_tarea = [], []
+        for rancho in D.RANCHOS_APROBACION:
+            for asociacion, admin in ((D.ASOCIACION_1, D.ADMIN_1), (D.ASOCIACION_2, D.ADMIN_2)):
+                respuesta = self.cliente.pedir('POST', f'/api/v1/ranches/{rancho}/affiliations/', D.CUENTA_C, {
+                    'operation_id': self.operacion_api013(), 'association_id': asociacion,
+                    'shared_sections': ['IDENTIFICATION', 'INVENTORY', 'BIRTHS'],
+                    'terms_version': D.TERMINOS_AFILIACION, 'terms_accepted': True,
+                })
+                solicitud = E.datos_de(respuesta)
+                if respuesta['estado_http'] != 201 or not solicitud:
+                    raise FalloPreparacion(f'Preparación: alta de {rancho} en {asociacion}: {E.describir(respuesta)}')
+                url = f"/api/v1/associations/{asociacion}/affiliation-requests/{solicitud['id']}/resolve/"
+                cuerpo = {'operation_id': self.operacion_api013(), 'base_version': solicitud['version'],
+                          'decision': 'APPROVE', 'motivo': 'Aprobación simultánea del ensayo de concurrencia'}
+                tareas.append(lambda url=url, admin=admin, cuerpo=cuerpo: self.cliente.pedir('POST', url, admin, cuerpo))
+                ranchos_de_tarea.append(rancho)
+        respuestas = simultaneas(tareas)
+        self.latencias['api013_aprobaciones'] = [r['duracion_ms'] for r in respuestas]
+        por_rancho = [{
+            'rancho': rancho,
+            'respuestas': [r for r, de in zip(respuestas, ranchos_de_tarea) if de == rancho],
+            'afiliaciones': self.afiliaciones_en_base(rancho),
+        } for rancho in D.RANCHOS_APROBACION]
+        self.registrar(E.evaluar_aprobaciones_simultaneas(por_rancho, concurrencia={
+            'aprobaciones_simultaneas': len(tareas), 'ranchos': len(D.RANCHOS_APROBACION),
+            'asociaciones': 2, 'procesos_que_atendieron': sorted(E.procesos_de(respuestas)),
+        }))
+
+    def api013_salida(self):
+        """(b) Comandos de vencimiento en procesos propios mientras la API confirma bajas.
+
+        Las confirmaciones recorren las bajas vencidas en orden inverso al del comando, en
+        pasadas sucesivas mientras los comandos sigan corriendo, y la primera pasada incluye la
+        baja vigente.
+        """
+        comando = [sys.executable, 'manage.py', 'vencer_bajas_afiliacion']
+        procesos = [
+            subprocess.Popen(comando, cwd=RAIZ, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding='utf-8', errors='replace')
+            for _ in range(D.COMANDOS_SIMULTANEOS)
+        ]
+        # Cada comando avisa cuando ya consultó las bajas vencidas y empieza a terminarlas; las
+        # confirmaciones salen en ese momento para competir con él y no con su arranque.
+        inicios = [proceso.stdout.readline().strip() for proceso in procesos]
+
+        def confirmar(solicitud):
+            url = f'/api/v1/associations/{D.ASOCIACION_1}/affiliation-requests/{solicitud}/confirm-withdrawal/'
+            return self.cliente.pedir('POST', url, D.ADMIN_1, {
+                'operation_id': self.operacion_api013(), 'base_version': 1,
+                'motivo': 'Confirmación de baja del ensayo de concurrencia',
+            })
+
+        respuestas_vencidas, respuesta_vigente, pasadas = [], None, 0
+        while True:
+            tareas = [lambda s=s: confirmar(s) for s in reversed(D.SOLICITUDES_BAJA_VENCIDAS)]
+            mitad = len(tareas) // 2
+            if respuesta_vigente is None:
+                tareas.insert(mitad, lambda: confirmar(D.SOLICITUD_BAJA_VIGENTE))
+            resultados = en_paralelo(tareas, hilos=8)
+            if respuesta_vigente is None:
+                respuesta_vigente = resultados.pop(mitad)
+            respuestas_vencidas.extend(resultados)
+            pasadas += 1
+            if all(p.poll() is not None for p in procesos) or pasadas >= 30:
+                break
+        comandos = []
+        for proceso in procesos:
+            salida, _ = proceso.communicate(timeout=180)
+            encontrado = re.search(r'terminadas por esta ejecución: ([0-9]+)', salida or '')
+            comandos.append({'codigo': proceso.returncode, 'terminadas': int(encontrado.group(1)) if encontrado else None,
+                             'salida': [inicios[len(comandos)], *(salida or '').strip().splitlines()[-2:]]})
+        vencidas = [fila for rancho in D.RANCHOS_VENCIDOS for fila in self.afiliaciones_en_base(rancho)]
+        vigente = (self.afiliaciones_en_base(D.RANCHO_BAJA_VIGENTE) or [{}])[0]
+        self.latencias['api013_confirmaciones'] = [r['duracion_ms'] for r in respuestas_vencidas]
+        self.registrar(E.evaluar_salida_simultanea(vencidas, vigente, respuestas_vencidas, respuesta_vigente, comandos,
+                                                   concurrencia={
+            'bajas_vencidas': len(D.RANCHOS_VENCIDOS), 'comandos_simultaneos': len(procesos),
+            'pasadas_de_confirmacion': pasadas, 'confirmaciones_enviadas': len(respuestas_vencidas) + 1,
+            'terminadas_por_comando': [c['terminadas'] for c in comandos],
+        }))
+
     def pendientes(self):
         for args in PENDIENTES:
             self.registrar(E.pendiente(*args))
 
 
 PENDIENTES = [
+    ('api013_sesion_producto', 'API-013 con la sesión real del producto',
+     ['RF-02', 'RF-03', 'API-006'],
+     'Sin inicio de sesión (API-006): el ensayo autentica las rutas reales de afiliación con las cuentas de '
+     'ensayo (X-Ensayo-Cuenta). La autorización ya es la política de API-009, con los permisos concedidos en '
+     'los vínculos de la base sintética.'),
+    ('api013_tecnico_asignado', 'Revisión de afiliaciones por técnico asignado', ['RF-03', 'API-014'],
+     'Las asignaciones de técnicos a ranchos son de API-014; hoy el técnico recibe 403 en estas rutas.'),
+    ('api013_ranchos_por_ruta', 'Crear ranchos por POST ranches/ antes de afiliarlos', ['RF-02', 'API-011'],
+     'El ensayo de afiliación aún no usa las rutas de API-011: los ranchos y sus bajas vencidas se preparan por ORM.'),
     ('a03_completo', 'A-03 completo: elevación propia y consulta de B rechazadas por la API', ['A-03', 'RF-04', 'RNF-02'],
      'No existen endpoints de negocio con la autenticación del producto (ADR-004) ni permisos por ámbito/RBAC '
      '(Vinculo existe solo como modelo). El ensayo solo comprueba que identidad y rancho no se mezclan por petición.'),
-    ('a06_ruta_producto', 'A-06 por la ruta del producto con reserva vigente', ['A-06', '§11.4.7 D4-PARTO'],
-     'No existe endpoint de partos del producto ni la ruta de reservas que D4-PARTO exige en línea; el ensayo '
-     'usa la ruta de ensayo /api/ensayo/partos/ sobre create_birth_atomic con su propia traducción de errores.'),
     ('a06_offline', 'A-06 offline por POST /api/v1/sync/operations/ con autorización de ensayo', ['A-06', 'ADR-005'],
-     'No existe el endpoint sync/operations ni la autorización offline de ADR-005.'),
+     'No existe el endpoint sync/operations ni la autorización offline de ADR-005 (API-028, sin integrar). El parto en '
+     'línea sí se ensaya por su ruta real (comprobaciones api021_*).'),
     ('a06_acuse_rechazo', 'Acuse durable de rechazos y conflictos de negocio', ['ADR-005', 'RNF-07'],
-     'create_birth_atomic revierte también la Operacion cuando el parto se rechaza; no se conserva un acuse de '
-     'rechazo consultable como pide ADR-005 («resultados de negocio conocidos, incluyendo rechazo»).'),
+     'El parto rechazado revierte también su Operacion, en el servicio y en la ruta del producto (API-021): un '
+     'rechazo no deja acuse consultable ni consume la identidad, como pide ADR-005 («resultados de negocio '
+     'conocidos, incluyendo rechazo»). Corresponde al canal de entrega sync/operations/ (API-028/API-029).'),
     ('a06_permisos_repeticion', 'Revisión de cuenta, sesión y permisos antes de repetir un acuse', ['ADR-005'],
-     'No hay sesión ni permisos del producto que revisar; el reenvío solo depende de cuenta y operation_id.'),
+     'La ruta del producto sí revisa cuenta y permiso vigentes antes de repetir (API-021, probado en '
+     'apps/reproduction/test_parto_atomico.py con sesiones reales). El ensayo entra con su autenticación sintética, '
+     'sin sesión ni vínculo que retirar a media corrida, así que no lo ejercita bajo el servidor.'),
     ('a24_combinacion', 'A-24: combinación de campos independientes o conservación de la propuesta en cliente', ['A-24', 'RF-14'],
      'update_versioned no combina cambios (ADR-005 decide no combinar en la primera implementación); la '
      'conservación de la propuesta rechazada corresponde a móvil/web y no existe aún.'),
@@ -1128,7 +1359,7 @@ def armar_evidencia(modo, conf, comando, ensayo, inicio, fin, ruta_log, codigo, 
     reparto = E.reparto(ensayo.respuestas_reparto) if ensayo else {}
     servidores = [c.get('servidor', {}) for c in configs]
     return {
-        'ensayo': 'OviAPI API-004 — ensayo de concurrencia (incluye API-005 y API-055)',
+        'ensayo': 'OviAPI API-004 — ensayo de concurrencia (incluye API-005, API-055, API-013 y API-021)',
         'modo': modo,
         'acredita_gthread': modo == E.MODO_GTHREAD,
         'advertencia_modo': None if modo == E.MODO_GTHREAD else (
@@ -1291,6 +1522,7 @@ def ejecutar(args):
         esperar_servidor(cliente, proceso, ruta_log)
 
         ensayo = Ensayo(modo, cliente)
+        ensayo.env = env
         privilegios = ensayo.configuracion()['base_datos'].get('auditoria_privilegios')
         ensayo.api005_preparar()
         print('Comprobaciones:', flush=True)
@@ -1300,10 +1532,14 @@ def ejecutar(args):
         ensayo.a06()
         ensayo.a24()
         ensayo.unicidad()
+        print('Comprobaciones de API-021 (ruta real de partos):', flush=True)
+        ensayo.api021()
         ensayo.canario_candado()
         ensayo.reparto(concurrencia)
         print('Comprobaciones de API-005 (rutas reales de auth/):', flush=True)
         ensayo.api005()
+        print('Comprobaciones de API-013 (rutas reales de afiliación y comando de vencimiento):', flush=True)
+        ensayo.api013()
         for _ in range(4):  # Intenta registrar la configuración de cada proceso.
             ensayo.configuracion()
         ensayo.pendientes()

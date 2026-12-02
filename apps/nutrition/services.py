@@ -92,10 +92,11 @@ def create_formula(actor, ranch, values, identity=None):
     return row, formula_data(row)
 
 
-def formula_data(row):
+def formula_data(row, *, include_names=False):
     return {'id': str(row.identity), 'version': row.revision, 'nombre': row.name, 'base': row.base,
             'status': row.status, 'aprobacion_profesional': False,
-            'ingredientes': [{'ingrediente_id': str(c.ingredient.identity), 'version': c.ingredient.revision, 'fraccion': c.fraction}
+            'ingredientes': [{'ingrediente_id': str(c.ingredient.identity), 'version': c.ingredient.revision, 'fraccion': c.fraction,
+                              **({'nombre': c.ingredient.name} if include_names else {})}
                              for c in row.components.select_related('ingredient').order_by('id')]}
 
 

@@ -1,3 +1,4 @@
+from apps.associations.services import q_viva
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 from django.utils import timezone
@@ -21,7 +22,7 @@ def check_catalogs(values):
             raise ValidationError({field: 'El código no pertenece al catálogo central vigente.'})
 
 
-def register_purchase(actor, ranch, values):
+def register_purchase(actor, ranch, values, *, authority=None, resolve_responsible=require_responsible):
     _advisory_lock('parentage-graph', 'global')
     check_catalogs(values)
     if values['fecha_ingreso'] > ranch_today(ranch):
@@ -33,7 +34,7 @@ def register_purchase(actor, ranch, values):
     ).exists():
         raise ValidationError({'propietario_id': 'El custodio debe ser dueño del rancho.'})
     folio = normalize_folio(values['folio'])
-    if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exclude(status='ANNULLED').exists():
+    if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exists():
         raise AnimalFolioConflict()
     estimated = None
     if 'fecha_estimacion' in values:
@@ -58,7 +59,7 @@ def register_purchase(actor, ranch, values):
     if declared.keys() - missing:
         # Un faltante declarado para un dato aportado dejaría la ficha incoherente.
         raise ValidationError({'faltantes': 'Estos datos sí se aportaron; no los declares faltantes: ' + ', '.join(sorted(declared.keys() - missing))})
-    if values['motivo_ingreso'] == 'REGULARIZATION' and Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).exists():
+    if values['motivo_ingreso'] == 'REGULARIZATION' and Afiliacion.objects.filter(ranch=ranch).filter(q_viva(timezone.now())).exists():
         raise StateConflict()
     animal = Animal.objects.create(**metadata(actor), sex='UNKNOWN' if values['sexo'] == 'UNDETERMINED' else values['sexo'],
         breed_code=values['raza_codigo'], color_code=values['color_codigo'], registered_at=timezone.now(),
@@ -71,15 +72,15 @@ def register_purchase(actor, ranch, values):
         valid_from=datetime.combine(stay.entry_date, time.min, ZoneInfo(ranch.timezone)))
     for name, role in [('madre', 'MOTHER'), ('padre', 'FATHER')]:
         if name in values:
-            store_parentage(actor, ranch, animal, role, values[name], initial=True)
+            store_parentage(actor, ranch, animal, role, values[name], initial=True, authority=authority)
     for field in missing:
         item = declared[field]
         Faltante.objects.create(**metadata(actor), animal=animal, field=field, motivo=item['motivo'],
-            responsable=require_responsible(ranch.pk, item['responsable_id']))
+            responsable=resolve_responsible(ranch.pk, item['responsable_id']))
     if values.get('peso_actual_kg') is not None:
         if values['fecha_peso'] > ranch_today(ranch) or values['fecha_peso'] < stay.entry_date:
             raise ValidationError({'fecha_peso': 'La fecha del peso no corresponde a la estancia.'})
         Medicion.objects.create(**metadata(actor), animal=animal, stay=stay, type='WEIGHT', value=values['peso_actual_kg'],
             unit='kg', effective_date=values['fecha_peso'], responsible=actor)
     from .completion import ficha_detail
-    return animal, ficha_detail(actor, ranch.pk, stay)
+    return animal, ficha_detail(authority or actor, ranch.pk, stay)

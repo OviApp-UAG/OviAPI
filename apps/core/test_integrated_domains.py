@@ -108,8 +108,8 @@ class IntegratedContractTests(SimpleTestCase):
 _owner_numbers = count(100)
 
 
-def seed_owner():
-    user = get_user_model().objects.create_user(nombre='Dueño QA', phone=f'+1202555{next(_owner_numbers):04d}', phone_verified=True)
+def seed_owner(*, phone=None):
+    user = get_user_model().objects.create_user(nombre='Dueño QA', phone=phone or f'+1202555{next(_owner_numbers):04d}', phone_verified=True)
     ranch = Ranch.objects.create(name='Rancho QA', country='MX', state='Jalisco', municipality='QA', locality='QA',
         descriptive_location='Predio sintético de pruebas', official_owner=user)
     Vinculo.objects.create(user=user, ranch=ranch, scope_type='RANCH', profile='OWNER', status='ACTIVE',
@@ -221,7 +221,7 @@ class IntegratedDatabaseTests(TestCase):
         replay = self.post(f'{self.root}/births/', data)
         self.assertEqual(first, replay)
         self.assertEqual(BirthReservation.objects.get(pk=reservation['id']).status, 'CONSUMED')
-        child = first['crias'][0]['animal_id']
+        child = first['client_refs'][0]['animal_id']
         self.assertEqual(Parentage.objects.get(animal_id=child, role='MOTHER').parent_id, self.animal.pk)
 
     def test_failed_birth_returns_reservation_to_active(self):
@@ -294,6 +294,22 @@ class IntegratedDatabaseTests(TestCase):
         self.stay.refresh_from_db()
         self.assertEqual(self.stay.status, 'OPEN')
         self.assertEqual(WithdrawalAcknowledgement.objects.count(), 0)
+
+    def test_health_product_catalog_excludes_superseded_revisions(self):
+        _, client = self.vet()
+        url = '/api/v1/health-products/'
+        product = self.post(url, {'nombre': 'Producto QA', 'tipo': 'MEDICATION', 'unidad': 'mL', 'via': 'IM'}, client=client)
+        response = client.patch(f'{url}{product["id"]}/', {
+            'operation_id': str(uuid4()), 'base_version': product['version'], 'activo': False,
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+
+        active = self.client.get(url)
+        inactive = self.client.get(url, {'status': 'INACTIVE'})
+        self.assertEqual(active.status_code, 200, active.content)
+        self.assertEqual(inactive.status_code, 200, inactive.content)
+        self.assertEqual(active.json()['data'], [])
+        self.assertEqual([(row['id'], row['version']) for row in inactive.json()['data']], [(product['id'], 2)])
 
     def test_ingredient_status_filters_versions_within_authorized_ranch(self):
         other_owner, other_ranch = seed_owner()

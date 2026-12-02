@@ -1,11 +1,11 @@
-from django.db.models import Q
+from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework import serializers
 from apps.accounts.access_policy import PermissionCode
 from apps.accounts.credentials import ProfessionalAccreditation
-from apps.core.domain import DomainAPIView, actor_stay, write_operation, require_access, metadata, ranch_today, require_responsible, evidence_for
+from apps.core.domain import DomainAPIView, actor_stay, write_operation, require_access, metadata, ranch_today, require_responsible
 from apps.core.domain import effective_time
 from apps.core.responses import request_id_for
 from apps.animals.serializers import AssessmentInput
@@ -28,7 +28,9 @@ class TreatmentsView(DomainAPIView):
             rows = rows.filter(effective_date__lte=request.query_params['fecha_hasta'])
         if 'producto_id' in request.query_params:
             rows = rows.filter(product__identity=request.query_params['producto_id'])
-        response = self.list_page([services.treatment_data(row) for row in rows])
+        response = self.list_page([
+            {**services.treatment_data(row), 'producto_nombre': row.product.name} for row in rows
+        ])
         response.data['meta']['retiro'] = services.withdrawal(stay, ranch_today(stay.ranch))
         return response
 
@@ -62,6 +64,21 @@ class AlertsView(DomainAPIView):
                'fecha_corte': inputs.StrictDate().run_validation}
 
     def get(self, request, ranch_id):
+        if request.query_params.get('tipo') == 'WEANING':
+            from apps.animals.weaning_config import weaning_alerts
+            from apps.ranches.models import Ranch
+
+            require_access(request.user, ranch_id, PermissionCode.ANIMAL_CAPTURE, section='INVENTORY')
+            ranch = Ranch.objects.get(pk=ranch_id)
+            raw_cut = request.query_params.get('fecha_corte')
+            today = ranch_today(ranch)
+            cut = inputs.StrictDate().run_validation(raw_cut) if raw_cut else today
+            if cut > today:
+                raise ValidationError({'fecha_corte': 'El corte no puede ser futuro.'})
+            if request.query_params.get('status', 'ACTIVE') != 'ACTIVE':
+                return self.list_page([])
+            return self.list_page(list(weaning_alerts(ranch, cut, request.query_params.get('animal_id'))))
+
         require_access(request.user, ranch_id, PermissionCode.HEALTH_READ, section='HEALTH')
         from apps.animals.models import EstanciaAnimal
         rows = EstanciaAnimal.objects.filter(ranch_id=ranch_id).exclude(status='ANNULLED').select_related('ranch')
@@ -99,10 +116,11 @@ class ExternalExitView(DomainAPIView):
         values = self.input(inputs.ExternalExitInput)
         permission = PermissionCode.MORTALITY_CAPTURE if values['tipo'] in ('SLAUGHTER', 'SACRIFICIO') else PermissionCode.MOVEMENT_CONFIRM
         if 'importe_mxn' in values:
-            require_access(request.user, ranch_id, PermissionCode.FINANCE_CAPTURE)
+            require_access(request.user, ranch_id, PermissionCode.FINANCE_CAPTURE, section='FINANCE')
+        request_id = request_id_for(request)
         return Response(write_operation(request.user, ranch_id, permission, values,
-            'EXTERNAL_EXIT', str(ranch_id), request_id_for(request),
-            lambda ranch: services.external_exit(request.user, ranch, values)), status=201)
+            'EXTERNAL_EXIT', str(ranch_id), request_id,
+            lambda ranch: services.external_exit(request.user, ranch, values, request_id)), status=201)
 
 
 class HealthProductsView(DomainAPIView):
@@ -121,7 +139,10 @@ class HealthProductsView(DomainAPIView):
                 continue
         if not eligible:
             raise PermissionDenied()
-        rows = HealthProduct.objects.filter(active=request.query_params.get('status', 'ACTIVE') == 'ACTIVE').order_by('name', 'revision')
+        latest_revision = HealthProduct.objects.filter(identity=OuterRef('identity')).order_by('-revision').values('revision')[:1]
+        rows = HealthProduct.objects.filter(
+            revision=Subquery(latest_revision), active=request.query_params.get('status', 'ACTIVE') == 'ACTIVE',
+        ).order_by('name', 'identity')
         if 'tipo' in request.query_params:
             rows = rows.filter(kind=request.query_params['tipo'])
         if 'nombre' in request.query_params:
@@ -201,7 +222,10 @@ class AssessmentsView(DomainAPIView):
                 effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
                 result=values['resultado'], protocol=values['protocolo_ref'], observations=values['observaciones'],
                 next_review=values.get('proxima_revision'))
-            row.evidence.set(evidence_for(ranch_id, values.get('evidence_ids', []), ['REPRODUCTIVE_ASSESSMENT', 'CLINICAL']))
+            from apps.storage.services import evidence_by_animal
+            files = evidence_by_animal(ranch_id, values.get('evidence_ids', []),
+                                       ['REPRODUCTIVE_ASSESSMENT', 'CLINICAL'], [animal_id])
+            row.evidence.set(files.get(animal_id, []))
             from apps.animals.models import Medicion
             ids = values.get('mediciones', [])
             measurements = list(Medicion.objects.filter(pk__in=ids, animal_id=animal_id, stay__ranch_id=ranch_id))

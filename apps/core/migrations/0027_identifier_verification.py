@@ -8,7 +8,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('core', '0012_transferproposal_transferproposalmember'),
+        ('core', '0026_import_birth_evidence'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

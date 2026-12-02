@@ -5,17 +5,17 @@ La ficha de nacimiento o compra es completa solo con sus datos mínimos y su fot
 nunca se rellena con un valor inventado. Si lo único que falta es la foto, la ficha queda
 Pendiente de evidencia (MODELO_DE_DATOS, «Calidad y faltantes simultáneos»).
 
-`POST A/completions/` completa solo datos que de verdad faltan. Adjuntar la foto, o
-cualquier otro faltante, actualiza la misma identidad: nunca crea otra alta.
+`POST A/completions/` completa solo datos que de verdad faltan, sobre la misma identidad.
+La foto no se adjunta aquí: llega por `POST files/` (API-020, ADR-006), que la vincula a la
+misma ficha y resuelve su faltante sin otra alta.
 """
 
-from django.db.models import Q
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 from apps.accounts.access_policy import PermissionCode
 from apps.accounts.services import _advisory_lock
-from apps.core.domain import actor_stay, evidence_for, json_data, metadata, ranch_today, write_operation
+from apps.core.domain import actor_stay, json_data, metadata, ranch_today, write_operation
 from apps.core.exceptions import StateConflict, VersionConflict
 
 from .models import Medicion
@@ -25,7 +25,7 @@ EVIDENCE_FIELD = 'evidence_ids'
 BIRTH_REASONS = {'NACIMIENTO', 'BIRTH'}
 UNIDENTIFIED_BREEDS = {'', 'UNKNOWN', 'NO_IDENTIFICADA'}
 PARENT_ROLES = {'madre': 'MOTHER', 'padre': 'FATHER'}
-DATA_FIELDS = {'sexo', 'peso_actual_kg', 'edad', EVIDENCE_FIELD}
+DATA_FIELDS = {'sexo', 'peso_actual_kg', 'edad'}
 
 
 def registry_status(missing):
@@ -78,11 +78,10 @@ def ficha_detail(actor, ranch_id, stay):
     return result
 
 
-def _protected_birth(ranch, animal):
-    from apps.associations.models import Afiliacion
-    return animal.birth_date is not None and Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).filter(
-        Q(active_from__isnull=True) | Q(active_from__date__lte=animal.birth_date),
-    ).exists()
+def _transferred_out(stay):
+    """Una estancia ya entregada por transferencia no se consulta ni se completa desde el origen."""
+    from .movement_models import TransferProposalMember
+    return TransferProposalMember.objects.filter(origin_stay=stay, destination_folio__isnull=False).exists()
 
 
 def _check_birth_date_against_family(animal, birth_date):
@@ -126,9 +125,6 @@ def _apply_data(actor, ranch, stay, data, missing):
             raise ValidationError({'fecha_peso': 'La fecha del peso no corresponde a la estancia.'})
         Medicion.objects.create(**metadata(actor), animal=animal, stay=stay, type='WEIGHT', value=data['peso_actual_kg'],
                                 unit='kg', effective_date=data['fecha_peso'], responsible=actor)
-    if EVIDENCE_FIELD in data:
-        purposes = ['BIRTH', 'ANIMAL'] if stay.entry_reason in BIRTH_REASONS else ['PURCHASE', 'ANIMAL']
-        animal.evidence.add(*evidence_for(ranch.pk, data[EVIDENCE_FIELD], purposes))
 
 
 def _apply_parents(actor, ranch, animal, data):
@@ -149,15 +145,11 @@ def _apply_parents(actor, ranch, animal, data):
 def complete_record(actor, ranch_id, animal_id, values, request_id):
     data = values['values']
     preview = actor_stay(actor, ranch_id, animal_id, PermissionCode.ANIMAL_READ)
-    birth = preview.entry_reason in BIRTH_REASONS
+    if _transferred_out(preview):
+        raise NotFound()
     parents = bool(PARENT_ROLES.keys() & data.keys())
-    if set(data) == {EVIDENCE_FIELD}:
-        # Dueño o trabajador con permiso adjunta la foto faltante (REGLAS 3.5).
-        permission = PermissionCode.BIRTH_ATTACH_EVIDENCE if birth else PermissionCode.ANIMAL_CAPTURE
-        section = 'BIRTHS' if birth else 'IDENTIFICATION'
-    else:
-        permission = PermissionCode.ANIMAL_EDIT_DIRECT
-        section = 'FILIATION' if parents else 'IDENTIFICATION'
+    permission = PermissionCode.ANIMAL_EDIT_DIRECT
+    section = 'FILIATION' if parents else 'IDENTIFICATION'
 
     def create(ranch):
         from .domain_models import Parentage, ParentageChangeRequest
@@ -166,21 +158,22 @@ def complete_record(actor, ranch_id, animal_id, values, request_id):
             _advisory_lock('parentage-graph', 'global')
         stay = actor_stay(actor, ranch_id, animal_id, permission, lock=True, section=section)
         animal = stay.animal
+        if _transferred_out(stay):
+            raise NotFound()
         if animal.registry_status in ('ANNULLED', 'UNDER_REVIEW'):
             raise StateConflict()
         if animal.version != values['base_version']:
             raise VersionConflict()
-        if _protected_birth(ranch, animal) and set(data) != {EVIDENCE_FIELD}:
-            # Un nacimiento institucional protegido se completa por solicitud, salvo la evidencia adjunta.
-            if EVIDENCE_FIELD in data:
-                raise ValidationError({'values': 'Adjunta la evidencia en una operación distinta de la solicitud.'})
+        from apps.associations.services import requiere_correccion_animal
+        if requiere_correccion_animal(ranch.pk, animal):
+            # Un nacimiento institucional protegido se completa por solicitud.
             row = ParentageChangeRequest.objects.create(**metadata(actor), ranch=ranch, animal=animal,
                 resource_version=animal.version, proposed=json_data(data), reason=values['motivo'])
             return row, {'id': str(row.pk), 'version': row.version, 'status': row.status,
                          'kind': 'BIRTH_CORRECTION', 'resource_id': str(animal.pk), 'resource_version': animal.version}
         before = {
             'version': animal.version, 'estado_registro': animal.registry_status,
-            'parentage': list(Parentage.objects.filter(animal=animal, active=True).values(
+            'parentage': list(Parentage.objects.filter(animal=animal, ranch=ranch, active=True).values(
                 'role', 'kind', 'parent_id', 'external_parent_id', 'certainty', 'reason')),
         }
         missing = current_missing(stay)
@@ -202,7 +195,7 @@ def complete_record(actor, ranch_id, animal_id, values, request_id):
             from .parentage import genealogy
             result['genealogy'] = genealogy(actor, ranch_id, animal_id)
         return animal, result, {
-            'action': 'LINK_EVIDENCE' if set(data) == {EVIDENCE_FIELD} else 'CORRECT',
+            'action': 'CORRECT',
             'before': before,
             'after': {'version': animal.version, 'estado_registro': animal.registry_status, 'values': json_data(data)},
         }

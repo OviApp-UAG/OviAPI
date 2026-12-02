@@ -1385,6 +1385,8 @@ class SessionAPITests(APIAssertions, TransactionTestCase):
         self.auth(self.client, self.data(response)["access_token"])
         own = self.client.get("/api/v1/auth/me/")
         self.assertEqual(own.status_code, 200, own.content)
+        self.assertEqual(self.data(own)['device_id'],
+                         str(SesionDispositivo.objects.get(pk=self.data(response)['session_id']).device_id))
         self.assertEqual(self.data(own)["memberships"][0]["id"], str(link.pk))
         self.assertEqual(self.data(own)["memberships"][0]["scope_name"], "Rancho Uno")
 

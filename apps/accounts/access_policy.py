@@ -59,8 +59,10 @@ class PermissionCode(str, Enum):
     NUTRITION_MANAGE_DRAFT = "nutrition.manage_draft"
     NUTRITION_VALIDATE = "nutrition.validate"
     FINANCE_READ = "finance.read"
+    FINANCE_VIEW = "finance.view"
     FINANCE_CAPTURE = "finance.capture"
     FINANCE_AUTHORIZE = "finance.authorize"
+    FINANCE_CLOSE = "finance.close"
     MORTALITY_CAPTURE = "mortality.capture"
     MORTALITY_ANNUL_DIRECT = "mortality.annul_direct"
     MOVEMENT_READ = "movement.read"
@@ -76,6 +78,7 @@ class PermissionCode(str, Enum):
     CORRECTION_RESOLVE = "correction.resolve"
     EXPORT_READ_ALLOWED = "export.read_allowed"
     EXPORT_EXECUTE = "export.execute"
+    DATA_IMPORT = "data.import"
 
 
 @dataclass(frozen=True)
@@ -101,14 +104,18 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
             PermissionCode.ISOLATION_READ, PermissionCode.ISOLATION_CAPTURE,
             PermissionCode.REPRODUCTION_READ, PermissionCode.REPRODUCTION_CAPTURE_EVENT,
             PermissionCode.NUTRITION_READ, PermissionCode.NUTRITION_MANAGE_DRAFT,
-            PermissionCode.FINANCE_READ, PermissionCode.FINANCE_CAPTURE, PermissionCode.FINANCE_AUTHORIZE,
+            PermissionCode.FINANCE_READ, PermissionCode.FINANCE_VIEW, PermissionCode.FINANCE_CAPTURE,
+            PermissionCode.FINANCE_AUTHORIZE,
+            PermissionCode.FINANCE_CLOSE,
             PermissionCode.MORTALITY_CAPTURE, PermissionCode.MORTALITY_ANNUL_DIRECT,
             PermissionCode.MOVEMENT_READ, PermissionCode.MOVEMENT_DRAFT,
             PermissionCode.MOVEMENT_CONFIRM, PermissionCode.MOVEMENT_ACCEPT,
             PermissionCode.AFFILIATION_REQUEST, PermissionCode.AFFILIATION_REQUEST_WITHDRAWAL,
             PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
-            PermissionCode.CORRECTION_REQUEST, PermissionCode.EXPORT_READ_ALLOWED,
+            PermissionCode.CORRECTION_REQUEST, PermissionCode.CORRECTION_RESOLVE,
+            PermissionCode.EXPORT_READ_ALLOWED,
             PermissionCode.EXPORT_EXECUTE,
+            PermissionCode.DATA_IMPORT,
         }), False),
         "WORKER": ProfileVersion("1.0", frozenset({
             PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ,
@@ -121,6 +128,7 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
             PermissionCode.NUTRITION_READ, PermissionCode.NUTRITION_MANAGE_DRAFT,
             PermissionCode.MORTALITY_CAPTURE, PermissionCode.MOVEMENT_READ,
             PermissionCode.MOVEMENT_DRAFT,
+            PermissionCode.DATA_IMPORT,
         }), False),
         "PRIVATE_VET": ProfileVersion("1.0", frozenset({
             PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ,
@@ -158,6 +166,36 @@ PROFILE_CATALOG: Mapping[str, Mapping[str, ProfileVersion]] = {
         }), True),
     }
 }
+
+# Version 1.1 adds review authority only with an explicit individual grant.
+# Institutional technicians never acquire clinical validation by their profile.
+PROFILE_CATALOG['1.1'] = {
+    code: ProfileVersion('1.1', definition.max_permissions, definition.requires_professional_accreditation)
+    for code, definition in PROFILE_CATALOG['1.0'].items()
+}
+_technical_permissions = PROFILE_CATALOG['1.0']['EVALUATOR_TECH'].max_permissions - {
+    PermissionCode.REPRODUCTION_VALIDATE_APTITUDE,
+}
+PROFILE_CATALOG['1.1']['WORKER'] = ProfileVersion('1.1', PROFILE_CATALOG['1.0']['WORKER'].max_permissions | {
+    PermissionCode.ANIMAL_EDIT_DIRECT, PermissionCode.CORRECTION_REQUEST,
+}, False)
+PROFILE_CATALOG['1.0']['EVALUATOR_TECH'] = ProfileVersion('1.0', frozenset(_technical_permissions), True)
+PROFILE_CATALOG['1.1']['EVALUATOR_TECH'] = ProfileVersion('1.1', frozenset(_technical_permissions | {
+    PermissionCode.AFFILIATION_RESOLVE, PermissionCode.CORRECTION_RESOLVE,
+    PermissionCode.AFFILIATION_READ_FROZEN_ARCHIVE,
+}), True)
+_administrative_permissions = PROFILE_CATALOG['1.0']['ASSOCIATION_ADMIN'].max_permissions
+PROFILE_CATALOG['1.1']['ASSOCIATION_ADMIN'] = ProfileVersion('1.1', _administrative_permissions | {
+    PermissionCode.RANCH_READ, PermissionCode.ANIMAL_READ, PermissionCode.BIRTH_READ,
+    PermissionCode.HEALTH_READ, PermissionCode.FINANCE_READ, PermissionCode.FINANCE_VIEW,
+}, False)
+
+_OPTIONAL_SHARED_PERMISSIONS = {
+    PermissionCode.FINANCE_VIEW: 'FINANCE',
+    PermissionCode.FINANCE_READ: 'FINANCE',
+    PermissionCode.HEALTH_READ: 'HEALTH',
+}
+
 
 # Restricted/amplified examples demonstrate versioned ceilings; 1.1 never grants
 # by itself because vinculo.permissions remains a separate mandatory grant set.
@@ -268,7 +306,20 @@ def _catalog_profile(profile_code: str, profile_version: str, catalog):
     return _profile_for(profile_code, profile_version, catalog)
 
 
-def _vinculo_is_active(vinculo, now):
+def effective_vinculo_permissions(vinculo, catalog=None):
+    profile = _catalog_profile(vinculo.profile, getattr(vinculo, "profile_version", "1.0"), catalog)
+    return _effective_profile_permissions(profile, getattr(vinculo, "permissions", None))
+
+
+def _effective_profile_permissions(profile, permissions):
+    if profile is None or not isinstance(permissions, list):
+        return frozenset()
+    if any(not isinstance(value, str) for value in permissions):
+        return frozenset()
+    return frozenset(permission for permission in profile.max_permissions if permission.value in permissions)
+
+
+def vinculo_is_active(vinculo, now):
     if vinculo is None or getattr(vinculo, "status", None) != "ACTIVE":
         return False
     valid_from = getattr(vinculo, "valid_from", None)
@@ -303,10 +354,12 @@ def evaluate_access(
     requester_id=None,
     target_vinculo_id=None,
     delegated_ranch_ids=None,
+    required_profile: ProfileCode | None = None,
     offline_capture: OfflineCaptureContext | None = None,
     accreditation_reader: AccreditationReader | None = None,
     catalog=None,
     now=None,
+    institutional_association_id=None,
 ):
     now = _now(now)
     offline_interval = (
@@ -337,7 +390,9 @@ def evaluate_access(
         if association_id is not None:
             afiliaciones = afiliaciones.filter(association_id=association_id)
         activa = afiliaciones.filter(
-            status__in=("ACTIVE", "WITHDRAWAL_PENDING"),
+            status__in=("ACTIVE", "WITHDRAWAL_PENDING"), active_from__lte=now,
+        ).filter(
+            Q(withdrawal_due_at__isnull=True) | Q(withdrawal_due_at__gt=now),
         ).first()
         historica = afiliaciones.filter(
             status="ENDED",
@@ -355,6 +410,8 @@ def evaluate_access(
 
     if scope.kind is ScopeKind.RANCH:
         direct_vinculos = Vinculo.objects.filter(user=actor, scope_type="RANCH", ranch_id=scope.id)
+        if institutional_association_id is not None:
+            direct_vinculos = direct_vinculos.none()
         vinculo = None
         for candidate in direct_vinculos:
             if offline_interval is not None:
@@ -370,19 +427,20 @@ def evaluate_access(
                 if starts_after_valid_from and overlaps_validity_window:
                     vinculo = candidate
                     break
-            elif _vinculo_is_active(candidate, now):
+            elif vinculo_is_active(candidate, now):
                 vinculo = candidate
                 break
 
         afiliacion = None
         if vinculo is None:
+            institutional_links = Vinculo.objects.filter(
+                user=actor, scope_type="ASSOCIATION", status="ACTIVE", association__status="ACTIVE",
+            )
+            if institutional_association_id is not None:
+                institutional_links = institutional_links.filter(association_id=institutional_association_id)
             institutional = [
-                candidate for candidate in Vinculo.objects.filter(
-                    user=actor,
-                    scope_type="ASSOCIATION",
-                    status="ACTIVE",
-                ).order_by("pk")
-                if offline_capture is not None or _vinculo_is_active(candidate, now)
+                candidate for candidate in institutional_links.order_by("pk")
+                if offline_capture is not None or vinculo_is_active(candidate, now)
             ]
             if archive_requested and event_effective_at is not None:
                 for candidate in institutional:
@@ -416,8 +474,10 @@ def evaluate_access(
                 if has_ended_affiliation:
                     return _decision(False, 403, "PERMISSION_DENIED", "affiliation_ended")
     elif scope.kind is ScopeKind.ASSOCIATION:
-        vinculos = Vinculo.objects.filter(user=actor, scope_type="ASSOCIATION", association_id=scope.id)
-        vinculo = next((v for v in vinculos if _vinculo_is_active(v, now)), None)
+        association_statuses = ("ACTIVE", "SUSPENDED") if permission is PermissionCode.AFFILIATION_RESOLVE else ("ACTIVE",)
+        vinculos = Vinculo.objects.filter(user=actor, scope_type="ASSOCIATION", association_id=scope.id,
+                                          association__status__in=association_statuses)
+        vinculo = next((v for v in vinculos if vinculo_is_active(v, now)), None)
         afiliacion = None
     else:
         vinculo = None
@@ -430,18 +490,10 @@ def evaluate_access(
     if profile is None:
         return _decision(False, 403, "PERMISSION_DENIED", "unknown_profile", revision=vinculo.access_revision)
 
-    granted = set(getattr(vinculo, "permissions", []) or [])
-    normalized_granted = set()
-    for granted_permission in granted:
-        if isinstance(granted_permission, PermissionCode):
-            normalized_granted.add(granted_permission)
-        else:
-            try:
-                normalized_granted.add(PermissionCode(granted_permission))
-            except (ValueError, TypeError):
-                pass
-    granted = normalized_granted
-    effective = profile.max_permissions & granted
+    if required_profile is not None and vinculo.profile != required_profile.value:
+        return _decision(False, 403, "PERMISSION_DENIED", "profile_not_allowed", revision=vinculo.access_revision)
+
+    effective = _effective_profile_permissions(profile, getattr(vinculo, "permissions", None))
     if not isinstance(permission, PermissionCode):
         try:
             permission = PermissionCode(permission)
@@ -469,19 +521,24 @@ def evaluate_access(
                     ranch_id=ranch_id,
                     profile=ProfileCode.ASSOCIATION_VET.value,
                     status="ACTIVE",
-                ) if _vinculo_is_active(candidate, now)
+                ) if vinculo_is_active(candidate, now)
             ), None)
             if direct is None:
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_reachable", effective, vinculo.access_revision)
 
+            veterinary_links = Vinculo.objects.filter(
+                user=actor,
+                scope_type="ASSOCIATION",
+                profile=ProfileCode.ASSOCIATION_VET.value,
+                status="ACTIVE",
+                association__status="ACTIVE",
+            )
+            if institutional_association_id is not None:
+                veterinary_links = veterinary_links.filter(association_id=institutional_association_id)
             institutional_candidates = [
-                candidate for candidate in Vinculo.objects.filter(
-                    user=actor,
-                    scope_type="ASSOCIATION",
-                    profile=ProfileCode.ASSOCIATION_VET.value,
-                    status="ACTIVE",
-                ).order_by("pk")
-                if _vinculo_is_active(candidate, now)
+                candidate for candidate in veterinary_links.order_by("pk")
+                if vinculo_is_active(candidate, now)
+                and candidate.delegated_ranches.filter(pk=ranch_id).exists()
             ]
             for candidate in institutional_candidates:
                 active_affiliation, historical_affiliation = afiliaciones_para(
@@ -522,12 +579,16 @@ def evaluate_access(
             return _decision(False, 404, "NOT_FOUND", "affiliation_ended", effective, vinculo.access_revision)
 
         if vinculo.profile == ProfileCode.EVALUATOR_TECH.value:
-            delegated = set(delegated_ranch_ids or [])
+            delegated = set(vinculo.delegated_ranches.values_list('id', flat=True))
+            if delegated_ranch_ids is not None:
+                delegated &= set(delegated_ranch_ids)
             if ranch_id not in delegated:
                 return _decision(False, 404, "NOT_FOUND", "ranch_not_delegated", effective, vinculo.access_revision)
 
         base_sections = {"IDENTIFICATION", "INVENTORY", "BIRTHS", "FILIATION", "PROCEDURES"}
-        allowed_sections = base_sections | set((afiliacion.shared_sections or []) if afiliacion else [])
+        allowed_sections = base_sections
+        if afiliacion is not None and afiliacion.status != "WITHDRAWAL_PENDING":
+            allowed_sections |= set(afiliacion.shared_sections or [])
 
         if archive_requested:
             period_contains_event = (
@@ -542,11 +603,12 @@ def evaluate_access(
                 return _decision(False, 404, "NOT_FOUND", "affiliation_ended", effective, vinculo.access_revision)
             return _decision(True, 200, None, "frozen_archive_allowed", effective, vinculo.access_revision)
 
-        if vinculo.profile in (ProfileCode.ASSOCIATION_VET.value, ProfileCode.EVALUATOR_TECH.value):
+        if vinculo.scope_type == "ASSOCIATION" or vinculo.profile == ProfileCode.ASSOCIATION_VET.value:
             if afiliacion is None:
                 return _decision(False, 404, "NOT_FOUND", "affiliation_not_active", effective, vinculo.access_revision)
             if afiliacion.status in ("ACTIVE", "WITHDRAWAL_PENDING"):
-                if section is not None and section not in allowed_sections:
+                required_sections = {section, _OPTIONAL_SHARED_PERMISSIONS.get(permission)} - {None}
+                if not required_sections <= allowed_sections:
                     return _decision(False, 404, "NOT_FOUND", "section_not_shared", effective, vinculo.access_revision)
 
         if afiliacion is not None and afiliacion.status == "ENDED" and (
@@ -598,14 +660,14 @@ def evaluate_access(
             # deciding whether an offline capture is before or after revocation.
             if lower <= valid_until <= upper:
                 review = True
-                return _decision(True, 200, None, "offline_requires_review", effective, offline_capture.access_revision, review)
+                return _decision(True, 200, None, "offline_requires_review", effective, vinculo.access_revision, review)
             if lower > valid_until:
                 return _decision(False, 403, "PERMISSION_DENIED", "offline_revocation_elapsed", effective, vinculo.access_revision)
             reason = "offline_requires_review" if review else "offline_delivery_allowed"
-            return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
+            return _decision(True, 200, None, reason, effective, vinculo.access_revision, review)
 
         reason = "offline_requires_review" if review else "offline_delivery_allowed"
-        return _decision(True, 200, None, reason, effective, offline_capture.access_revision, review)
+        return _decision(True, 200, None, reason, effective, vinculo.access_revision, review)
 
     return _decision(True, 200, None, "allowed", effective, vinculo.access_revision)
 
@@ -694,7 +756,7 @@ def _grant_vinculo_permissions_atomic(
             and candidate.status == "ACTIVE"
             and actor.is_active
             and getattr(actor, "status", "ACTIVE") == "ACTIVE"
-            and _vinculo_is_active(candidate, now)
+            and vinculo_is_active(candidate, now)
         )
 
     scoped_delegators = [candidate for candidate in actor_vinculos if matches_target_scope(candidate)]
@@ -722,18 +784,14 @@ def _grant_vinculo_permissions_atomic(
     ranch_id = getattr(target_vinculo, "ranch_id", None)
     association_id = getattr(target_vinculo, "association_id", None)
     scope = Scope(ScopeKind.RANCH, ranch_id) if target_vinculo.scope_type == "RANCH" else Scope(ScopeKind.ASSOCIATION, association_id)
-    if delegator is None or not _vinculo_is_active(delegator, now):
+    if delegator is None or not vinculo_is_active(delegator, now):
         _raise_denied(403, "PERMISSION_DENIED")
 
     delegator_profile = _catalog_profile(delegator.profile, getattr(delegator, "profile_version", "1.0"), catalog)
     if delegator_profile is None:
         _raise_denied(403, "PERMISSION_DENIED")
 
-    effective_delegator_permissions = delegator_profile.max_permissions & set(
-        p if isinstance(p, PermissionCode) else PermissionCode(p)
-        for p in (delegator.permissions or [])
-        if str(p) in {x.value for x in PermissionCode} or isinstance(p, PermissionCode)
-    )
+    effective_delegator_permissions = effective_vinculo_permissions(delegator, catalog)
 
     target_profile = target_vinculo.profile
     if target_profile == ProfileCode.WORKER.value:
@@ -791,13 +849,8 @@ def _grant_vinculo_permissions_atomic(
 
 
 def get_permission_from_vinculo(vinculo, permission: PermissionCode, catalog=None):
-    profile = _catalog_profile(vinculo.profile, getattr(vinculo, "profile_version", "1.0"), catalog)
-    if profile is None:
-        return False
-    return permission in profile.max_permissions and permission in set(
-        p if isinstance(p, PermissionCode) else PermissionCode(p)
-        for p in (vinculo.permissions or [])
-    )
+    return permission in effective_vinculo_permissions(vinculo, catalog)
+
 
 
 def revoke_vinculo(
@@ -861,7 +914,7 @@ def _revoke_vinculo_atomic(
             and link.ranch_id == target_vinculo.ranch_id
             and link.profile == ProfileCode.OWNER.value
             and link.principal
-            and _vinculo_is_active(link, now)
+            and vinculo_is_active(link, now)
         ), None)
         if owner_link is None:
             _raise_denied(403, "PERMISSION_DENIED")

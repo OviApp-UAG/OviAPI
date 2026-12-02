@@ -55,7 +55,6 @@ class CompletionValues(StrictSerializer):
     peso_actual_kg = StrictNumber(max_digits=6, decimal_places=2, min_value=0.01, max_value=9999.99, required=False)
     fecha_peso = StrictDate(required=False)
     edad = AgeInput(required=False)
-    evidence_ids = serializers.ListField(child=UUID4Field(), min_length=1, max_length=20, required=False)
 
     def validate(self, values):
         if not values:
