@@ -274,6 +274,72 @@ orden entre foto y peso; `completions/` sin fotos; permisos; versión obsoleta; 
 anulada; completar peso y edad; padres desconocidos sin fusionar; autofiliación y
 ciclo. Los casos de foto de parto los cubre `apps.storage.test_evidencias`.
 
+## API-046 · Otras salidas, extravío y comprador sin cuenta
+
+API-046 (épica EP-11, «Mortalidad, otras bajas y transferencias») aplica RF-05, RF-16,
+RF-17 y RNF-08 del SRS 1.0 (REGLAS 7.2–7.4 y 8.1) y se comprueba con A-20 y A-27.
+Depende de API-045 y API-035. El identificador es local y se vinculará al issue de
+GitHub cuando exista el backlog. Los datos de venta y sacrificio de F-12 (tipo de venta,
+peso y precio por kg; REQUERIMIENTOS §1.2.1) siguen pendientes de validación y no
+forman parte de esta entrega.
+
+Las rutas ya existían; API-046 corrige lo que no cumplía:
+
+| Ruta bajo `/api/v1/` | Permiso | Cambio |
+|---|---|---|
+| POST `ranches/{ranch_id}/external-exits/` | `movement.confirm`; sacrificio: `mortality.capture` | La venta exige `destinatario_externo` y el sacrificio su destino; la donación lo admite opcional. El destino se guarda en cada animal del lote, no solo en el primero. Una fecha futura responde `400`. La respuesta y la auditoría incluyen `tipo`, `status`, `fecha_efectiva`, `responsable_id`, `origen_ranch_id`, `destino_ranch_id: null`, `destinatario_externo`, `evidence_ids`, `avisos_reconocidos`, `autorizacion_sanitaria: false` y `aviso`. |
+| POST `ranches/{ranch_id}/animals/{animal_id}/missing-reports/` | `mortality.capture` | Solo se reporta un animal en inventario vivo, sin otro extravío abierto ni muerte o salida posterior; si no, `409`. |
+| POST `…/missing-reports/{id}/resolve/` | `animal.edit_direct` | Sin cambios: `RECOVERED` o `CLOSED`, una sola vez, con fecha igual o posterior al reporte. |
+
+### Reglas aplicadas
+
+- **Datos de la salida.** Cada salida conserva tipo, fecha efectiva, responsable, motivo,
+  destino según el caso y la documentación vinculada a ese animal. El importe es del lote:
+  se guarda una vez y no se reparte entre animales.
+- **Comprador sin cuenta.** Solo se registra el destinatario mínimo (`nombre`,
+  `referencia?`, `contacto?`); otros campos se rechazan. No se crea cuenta, vínculo,
+  rancho destino ni aceptación: `destino_ranch_id` es nulo y la salida queda
+  `CONFIRMED` por el dueño del origen.
+- **Avisos sanitarios.** Una salida con retiro vigente exige reconocer cada aviso con
+  su versión y un motivo (API-035). Reconocerlos no autoriza nada:
+  `autorizacion_sanitaria` es siempre `false` y `aviso` aclara que no se expide
+  certificado ni permiso de movilización.
+- **Extravío.** Es distinto de muerte: el animal sale del inventario vivo desde la fecha
+  del reporte y aparece en `extraviados`, nunca en `muertos`. Al recuperarlo vuelve al
+  inventario desde la fecha de recuperación. El cierre no declara muerte: sigue en
+  `extraviados`. Se conservan las fechas de reporte, recuperación y cierre. Un animal
+  recuperado puede volver a extraviarse.
+- **Doble movimiento (A-27).** La versión del animal y la estancia cerrada impiden una
+  segunda salida. Después de una salida el animal ya no está en el rancho para hechos
+  posteriores (`404`). Un reintento con el mismo `operation_id` devuelve el mismo resultado.
+
+### Cambios en pruebas existentes
+
+`apps.commercial.test_ofertas` y `apps.finances.tests` registraban ventas y sacrificios
+sin destino. Ahora envían un `destinatario_externo` mínimo; sus aserciones no cambian.
+
+### Cómo se prueba
+
+```bash
+python manage.py test apps.core.test_salidas_api046 --noinput
+```
+
+Son 19 pruebas con vistas reales y PostgreSQL:
+
+- **Extravío.** Separado de muerte en el corte del inventario; recuperación y cierre con
+  sus fechas; resolución única y no anterior al reporte; sin doble reporte ni reporte
+  de un animal muerto; motivo obligatorio y sin fecha futura; nuevo extravío tras
+  recuperarlo; un extraviado no puede salir. Un trabajador puede reportar pero no
+  resolver.
+- **Salidas.** Venta de un lote con destino, responsable y documentos por animal;
+  destinatario obligatorio en la venta y opcional en la donación; destinatario
+  inválido; comprador sin cuenta sin crear cuentas ni vínculos; sacrificio con destino,
+  sin foto y terminal; doble salida y versión vieja (A-27); reintento idempotente; la
+  salida aparece en `A/history/` con tipo, destinatario y fecha; fecha futura; un
+  trabajador sin `movement.confirm` no confirma.
+- **Avisos sanitarios.** Venta con retiro vigente sin reconocer el aviso (`400`) y
+  reconociéndolo, sin autorización sanitaria.
+
 ## Ensayo de concurrencia
 
 ```powershell
@@ -466,6 +532,11 @@ No se pueden ejecutar todavía y **no cuentan como aprobados**. Cada corrida del
 | Foto pendiente por `sync/operations/` y canal restringido (A-12 sin conexión) | No existe esa ruta ni el «acuse propio» de `POST files/` |
 | Lista de pendientes, recordatorio y escalación de la evidencia faltante (REGLAS 3.5) | No existen esas rutas ni las notificaciones |
 | Completar `raza_codigo`, `color_codigo` o el peso de nacimiento por `completions/` (API-016) | DOC-002 los menciona. Raza y color siempre se capturan al alta. El peso de nacimiento pertenece a la corrección del parto (`R/births/{id}/corrections/`), que no existe |
+| `destinatario_externo` obligatorio en venta y sacrificio (API-046) | DOC-002 §1.6.9 lo marca opcional (`destinatario_externo?`); REGLAS 7.3 exige el destinatario mínimo de la venta y el destino del sacrificio. Falta actualizar el contrato en OviDocs |
+| Consulta propia de salidas externas y extravíos (API-046) | DOC-002 no define `GET` para `external-exits/` ni `missing-reports/`; se leen en `A/history/` y en el corte del inventario |
+| Corrección, rectificación y anulación de muerte y salidas (API-045, REGLAS 7.2 y 7.3) | API-045 no está en `testing`: solo existe `POST A/deaths/`. La rectificación de salidas corresponde a `movement-corrections/` |
+| A-20 con el conjunto D4 de 8.1 (API-046) | Las pruebas de API-046 comprueban que salidas, extravíos y muertes se separan en el corte; no recargan el conjunto numérico completo de 8.1 |
+| Extravío cerrado y hallado después (API-046) | REGLAS 7.3 solo define Reportado, Recuperado y Cierre; un cierre no se reabre |
 
 ## Defectos encontrados en otros componentes
 
@@ -522,6 +593,7 @@ Puntos encontrados durante API-055 en código que no es de esa tarea. No se corr
 | 2026-11-30 18:00 | `c56c211` (API-020, con las variables `EVIDENCE_*` fijadas en el conductor del ensayo), árbol limpio, sin `.env` y con el entorno mínimo del flujo de CI (`DB_*`, clave de Django y `DJANGO_DEBUG=false`) | Windows 11, Python 3.13.7, PostgreSQL 17.12 | `python tools/verificar.py --concurrencia hilos` | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero (con `core.0013_evidencias_privadas`) y revertidas a cero. Pruebas: 651 ejecutadas, 0 omitidas (52 de `apps.storage`). Ensayo en modo `hilos`: 24 pasan, 3 no ejecutadas en este modo, 17 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_hilos_20261130-181351.md) |
 | 2026-12-02 11:00 | Árbol de API-016 sin commit sobre `c811d8c` (rama de API-015); la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero. Pruebas: 640 encontradas, 637 ejecutadas, 3 omitidas, 0 fallos; incluyen las 19 de `apps.core.test_ficha_api016`. Concurrencia (gthread): pasó. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-110059.md) |
 | 2026-12-02 12:07 | Merge de `origin/testing` (`eaf7df9`) en `feature/juan_api016` (`50db27d`) con los conflictos resueltos, antes de su commit; la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero (8 apps). Pruebas: 1281 ejecutadas, 3 omitidas, 0 fallos; incluyen las 19 de `apps.core.test_ficha_api016` y `apps.storage`. Ensayo (gthread): 33 pasan, 19 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-120741.md) |
+| 2026-12-02 12:55 | Árbol de API-046 sin commit sobre `ab96f05` (`origin/testing`); la evidencia dice commit `None` porque el contenedor no tiene git | Docker Desktop sobre macOS: `python:3.12-slim` (Python 3.12.16) y `postgres:17-bookworm` | `python tools/verificar.py --concurrencia gthread`, con `PRIVACY_NOTICE_VERSION` vacío | Código 0. Configuración y despliegue: pasan, con las 4 advertencias conocidas. Migraciones: sin generar, desde cero y revertidas a cero (8 apps). Pruebas: 1300 ejecutadas, 3 omitidas, 0 fallos; incluyen las 19 de `apps.core.test_salidas_api046`. Ensayo (gthread): 33 pasan, 19 pendientes, 1 informativa. [Evidencia](evidencia/ensayo_concurrencia_gthread_20261202-125524.md) |
 
 Al agregar una fila, anota el commit exacto y si el árbol tenía cambios sin commit; la evidencia del ensayo ya lo incluye.
 

@@ -1140,6 +1140,9 @@ describe en [API-011](docs/VERIFICACIONES.md#api-011--ranchos-independientes-y-c
 La ficha completa con faltantes explícitos, la compra con edad aproximada y padres desconocidos, y la foto
 fallida que se sube después a la misma ficha se describen en [API-016](docs/VERIFICACIONES.md#api-016--ficha-completa-compra-y-foto-fallida).
 
+La venta, donación y sacrificio externos con su destino, el comprador sin cuenta y el extravío con recuperación o
+cierre se describen en [API-046](docs/VERIFICACIONES.md#api-046--otras-salidas-extravío-y-comprador-sin-cuenta).
+
 ### API-009: perfiles versionados y permisos por ámbito
 
 La política de dominio vive en `apps/accounts/access_policy.py` y reutiliza los
