@@ -298,8 +298,8 @@ def _verified_holders(channel, contact):
     return User.objects.filter(phone_verified=True, phone=contact)
 
 
-def _demo_email_verification_enabled():
-    demo_database = settings.DEMO_EMAIL_VERIFICATION_DB_NAME
+def _demo_contact_verification_enabled(channel):
+    demo_database = getattr(settings, f'DEMO_{channel}_VERIFICATION_DB_NAME')
     return (
         not settings.CONTACT_VERIFICATION_REQUIRED
         and bool(demo_database)
@@ -307,46 +307,60 @@ def _demo_email_verification_enabled():
     )
 
 
-def demo_email_verification_available(user):
-    return _demo_email_verification_enabled() and user.allows_protected_access and bool(user.email) and not user.email_verified
+def demo_contact_verification_available(user, channel):
+    contact_field, verified_field, _ = CHANNEL_FIELDS[channel]
+    return (
+        _demo_contact_verification_enabled(channel)
+        and user.allows_protected_access
+        and bool(getattr(user, contact_field))
+        and not getattr(user, verified_field)
+    )
 
 
 @transaction.atomic
-def verify_demo_email(*, user):
-    """Confirma únicamente el correo declarado por la cuenta de la sesión."""
-    if not _demo_email_verification_enabled() or not user.allows_protected_access or not user.email:
+def verify_demo_contact(*, user, channel):
+    """Confirma únicamente un contacto declarado por la cuenta WEB de la demo."""
+    contact_field, verified_field, verified_at_field = CHANNEL_FIELDS[channel]
+    declared = getattr(user, contact_field)
+    if not _demo_contact_verification_enabled(channel) or not user.allows_protected_access or not declared:
         raise NotFound()
 
-    _advisory_lock('destino', destination_fingerprint('EMAIL', user.email))
+    _advisory_lock('destino', destination_fingerprint(channel, declared))
     account = User.objects.select_for_update().get(pk=user.pk)
-    if not account.allows_protected_access or not same_contact('EMAIL', account.email, user.email):
+    contact = getattr(account, contact_field)
+    if not account.allows_protected_access or not same_contact(channel, contact, declared):
         raise NotFound()
-    if account.email_verified:
+    if getattr(account, verified_field):
         return
-    alternate_accounts = User.objects.annotate(email_canonical=Lower('email')).filter(
-        email_canonical=canonical_contact('EMAIL', account.email), is_active=True, status='ACTIVE',
-    ).exclude(pk=account.pk)
-    verified_holders = _verified_holders('EMAIL', account.email).exclude(pk=account.pk)
+    other_accounts = User.objects.filter(is_active=True, status='ACTIVE').exclude(pk=account.pk)
+    if channel == 'EMAIL':
+        alternate_accounts = other_accounts.annotate(email_canonical=Lower('email')).filter(
+            email_canonical=canonical_contact(channel, contact),
+        )
+    else:
+        alternate_accounts = other_accounts.filter(phone=contact)
+    verified_holders = _verified_holders(channel, contact).exclude(pk=account.pk)
     if alternate_accounts.exists() or verified_holders.exists():
         raise StateConflict()
 
     before = account.version
-    previous_verified_at = account.email_verified_at
-    account.email_verified = True
-    account.email_verified_at = now()
+    previous_verified_at = getattr(account, verified_at_field)
+    current = now()
+    setattr(account, verified_field, True)
+    setattr(account, verified_at_field, current)
     account.version += 1
     try:
-        account.save(update_fields=['email_verified', 'email_verified_at', 'version', 'updated_at'])
+        account.save(update_fields=[verified_field, verified_at_field, 'version', 'updated_at'])
     except IntegrityError as exc:
-        if getattr(getattr(exc.__cause__, 'diag', None), 'constraint_name', None) != 'uniq_verified_email':
+        if getattr(getattr(exc.__cause__, 'diag', None), 'constraint_name', None) != f'uniq_verified_{channel.lower()}':
             raise
         raise StateConflict() from None
-    DesafioVerificacion.objects.filter(user=account, channel='EMAIL', status='PENDING').update(status='SUPERSEDED')
+    DesafioVerificacion.objects.filter(user=account, channel=channel, status='PENDING').update(status='SUPERSEDED')
     _audit(
-        user=account, action='DEMO_EMAIL_VERIFIED', actor=account,
-        rule='demo_email_verification', before=before, after=account.version,
-        antes={'email_verified': False, 'email_verified_at': previous_verified_at},
-        despues={'email_verified': True, 'email_verified_at': account.email_verified_at},
+        user=account, action=f'DEMO_{channel}_VERIFIED', actor=account,
+        rule=f'demo_{channel.lower()}_verification', before=before, after=account.version,
+        antes={verified_field: False, verified_at_field: previous_verified_at},
+        despues={verified_field: True, verified_at_field: current},
     )
 
 

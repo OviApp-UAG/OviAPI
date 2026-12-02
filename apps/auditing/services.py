@@ -94,6 +94,7 @@ ACCIONES = frozenset({
     'BIRTH_CREATED',                                    # apps.reproduction.services.create_birth_atomic
     'PHONE_VERIFIED', 'EMAIL_VERIFIED',                 # apps.accounts.services (API-005)
     'DEMO_EMAIL_VERIFIED',                             # base exclusiva de demostración
+    'DEMO_PHONE_VERIFIED',                             # base exclusiva de demostración
     # Posesión probada sin marcar el contacto, porque otra cuenta lo conserva verificado.
     # No cambia la cuenta: el evento no lleva versiones.
     'PHONE_VERIFICATION_WITHHELD', 'EMAIL_VERIFICATION_WITHHELD',

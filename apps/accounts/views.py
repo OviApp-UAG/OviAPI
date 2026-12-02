@@ -402,7 +402,10 @@ class MeView(APIView):
             **own_user_data(user, memberships=self._memberships(user, current)),
             'contact_verification_required': settings.CONTACT_VERIFICATION_REQUIRED,
             'demo_email_verification_available': (
-                session.client_type == 'WEB' and services.demo_email_verification_available(user)
+                session.client_type == 'WEB' and services.demo_contact_verification_available(user, 'EMAIL')
+            ),
+            'demo_phone_verification_available': (
+                session.client_type == 'WEB' and services.demo_contact_verification_available(user, 'PHONE')
             ),
         }
 
@@ -432,7 +435,9 @@ class MeView(APIView):
         return Response(self._response_data(user, session), status=200)
 
 
-class DemoEmailVerificationView(JWTAuthAPIView):
+class DemoContactVerificationView(JWTAuthAPIView):
+    channel = None
+
     def post(self, request):
         session = _session_required(request)
         if session.client_type != 'WEB':
@@ -440,7 +445,7 @@ class DemoEmailVerificationView(JWTAuthAPIView):
         enforce_csrf(request)
         serializer = StrictSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        services.verify_demo_email(user=request.user)
+        services.verify_demo_contact(user=request.user, channel=self.channel)
         return Response(status=204)
 
 

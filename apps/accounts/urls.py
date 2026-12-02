@@ -5,7 +5,7 @@ from django.urls import path, register_converter
 from .views import (
     ActivityView,
     ConfirmVerificationView,
-    DemoEmailVerificationView,
+    DemoContactVerificationView,
     EmailVerificationView,
     LoginView,
     LogoutAllView,
@@ -48,7 +48,14 @@ urlpatterns = [
     path('auth/activity/', ActivityView.as_view(), name='auth-activity'),
     path('auth/phone-verifications/', PhoneVerificationView.as_view(), name='auth-phone-verifications'),
     path('auth/email-verifications/', EmailVerificationView.as_view(), name='auth-email-verifications'),
-    path('auth/demo-email-verification/', DemoEmailVerificationView.as_view(), name='auth-demo-email-verification'),
+    path(
+        'auth/demo-email-verification/', DemoContactVerificationView.as_view(channel='EMAIL'),
+        name='auth-demo-email-verification',
+    ),
+    path(
+        'auth/demo-phone-verification/', DemoContactVerificationView.as_view(channel='PHONE'),
+        name='auth-demo-phone-verification',
+    ),
     path(
         'auth/verifications/<any_uuid:challenge_id>/confirm/',
         ConfirmVerificationView.as_view(),

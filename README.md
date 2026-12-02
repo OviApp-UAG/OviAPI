@@ -554,6 +554,16 @@ cuenta activa declara ese correo, o cualquier otra cuenta ya lo tiene verificado
 responde `409` y conserva ambas cuentas. La operación no envía un código y es
 exclusiva del recorrido sintético.
 
+Para habilitar **Verifica tu teléfono** en la bandeja de invitaciones de
+OviWeb, configura por separado `DEMO_PHONE_VERIFICATION_DB_NAME` con el nombre
+exacto de esa misma base sintética. El perfil WEB indica
+`demo_phone_verification_available` y la sesión confirma con
+`POST /api/v1/auth/demo-phone-verification/`, `{}` y CSRF. Solo guarda el
+teléfono declarado en la cuenta de la sesión, con las mismas reglas de
+conflicto e idempotencia. Registra `DEMO_PHONE_VERIFIED` y responde `204`.
+La bandeja vuelve a aplicar sus reglas habituales y muestra las invitaciones
+pendientes de ese teléfono. La variable viene vacía.
+
 - El login normaliza teléfono o correo. Si la cuenta todavía no tiene ningún contacto verificado,
   permite iniciar sesión con cualquiera de sus contactos declarados (200), para que la persona pueda
   verificar el primero; el negocio permanece bloqueado hasta verificarlo (si varias cuentas activas
