@@ -15,7 +15,7 @@ from apps.core.domain import Command, UUID4Field, json_data, metadata, require_a
 from apps.core.exceptions import StateConflict, VersionConflict
 from apps.core.versioning import BaseVersionField
 from apps.ranches.services import audit_snapshot, base_data, confirm_operation, lock_ranch, operation_replay
-from .birth_changes import BirthChange, apply_changes, validate_fields
+from .birth_changes import BirthChange, apply_changes, date_review_versions, validate_fields
 from .birth_corrections import audit_changes, birth_summary, validate_evidence
 from .correction_models import BirthCorrectionRequest
 from .duplicates import authorize
@@ -125,8 +125,9 @@ def create(actor, ranch_id, values, request_id):
                 raise ValidationError({'proposed_changes': 'Selecciona exclusivamente crías de este parto.'})
             if actual != requested:
                 raise VersionConflict()
+    date_versions = date_review_versions(birth, values['proposed_changes'])
     row = BirthCorrectionRequest.objects.create(**metadata(actor), birth=birth, affiliation_id=rule.afiliacion_id,
-        resource_version=birth.version, proposed_changes=json_data(values['proposed_changes']),
+        resource_version=birth.version, reviewed_date_versions=date_versions, proposed_changes=json_data(values['proposed_changes']),
         evidence_ids=json_data(evidence), previous_request=previous, reason=values['motivo'],
         no_evidence_reason=values.get('sin_evidencia_motivo', ''))
     result = data(row)

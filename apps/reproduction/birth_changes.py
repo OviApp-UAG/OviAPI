@@ -92,9 +92,9 @@ def _amend(actor, record, changes, trail):
     record.save(update_fields=[*changes, 'version', 'updated_by', 'updated_at'])
 
 
-def _birth_stay(animal, ranch):
+def _birth_stay(animal, ranch, *, required=True):
     stay = animal.estancias.select_for_update().filter(ranch=ranch, entry_reason__in=('BIRTH', 'NACIMIENTO')).first()
-    if stay is None or stay.status == 'ANNULLED':
+    if required and (stay is None or stay.status == 'ANNULLED'):
         raise StateConflict()
     return stay
 
@@ -220,6 +220,32 @@ def _correct_child(actor, ranch, birth, child, animal, values, day, trail, revie
         trail[type(animal), animal.pk] = (animal, {'version': previous_version}, {'version': animal.version})
 
 
+def date_review_versions(birth, changes, *, animals=None):
+    fields = {change['field']: change['value'] for change in changes}
+    if fields.get('fecha_efectiva', birth.effective_date) == birth.effective_date:
+        return None
+    if animals is None:
+        animals = Animal.objects.select_for_update().filter(pk__in=birth.crias.values('animal_id')).order_by('pk')
+    annulled = {item['animal_id'] for item in fields.get('anular_crias', ())}
+    versions = {}
+    for animal in animals:
+        if animal.registry_status == 'ANNULLED' or animal.pk in annulled:
+            continue
+        stay = _birth_stay(animal, birth.ranch, required=False)
+        if stay is None:
+            versions[str(animal.pk)] = {'animal': animal.version, 'stay': None, 'weights': {}}
+            continue
+        weights = animal.mediciones.select_for_update().filter(
+            type='WEIGHT', stay=stay, effective_date=birth.effective_date, created_by_rule='create_birth_atomic',
+        ).order_by('pk')
+        versions[str(animal.pk)] = {
+            'animal': animal.version,
+            'stay': {str(stay.pk): stay.version},
+            'weights': {str(weight.pk): weight.version for weight in weights},
+        }
+    return versions
+
+
 def apply_changes(actor, ranch, birth, changes, *, reviewed=None):
     """Requires locked ranch and birth. Returns exact before/after values for the command's audit."""
     fields = {change['field']: change['value'] for change in changes}
@@ -233,6 +259,9 @@ def apply_changes(actor, ranch, birth, changes, *, reviewed=None):
         if animal is None:
             raise ValidationError({'crias': 'La ficha indicada no forma parte de este parto.'})
         if animal.version != item['base_version']:
+            raise VersionConflict()
+    if reviewed is not None and day != birth.effective_date:
+        if reviewed.reviewed_date_versions != date_review_versions(birth, changes, animals=animals.values()):
             raise VersionConflict()
     pregnancy_id = fields.get('gestacion_id', birth.pregnancy_id)
     if pregnancy_id and ('gestacion_id' in fields or day != birth.effective_date):

@@ -84,6 +84,7 @@ PROPOSITOS = {
                   PermissionCode.REPRODUCTION_READ, 'REPRODUCTION', profesional=True),
         Proposito('MOVEMENT', 'ANIMAL', PermissionCode.MOVEMENT_CONFIRM, PermissionCode.MOVEMENT_READ, 'INVENTORY'),
         Proposito('SALE', 'ANIMAL', PermissionCode.MOVEMENT_CONFIRM, PermissionCode.MOVEMENT_READ, 'INVENTORY'),
+        Proposito('COMMERCIAL', 'ANIMAL', PermissionCode.MOVEMENT_DRAFT, PermissionCode.MOVEMENT_READ, 'INVENTORY'),
     )
 }
 
@@ -291,6 +292,8 @@ def _vinculo_a_sustituir(actor, values, destino, proposito):
     anterior = values.get('replaces_file_id')
     if anterior is None:
         return None
+    if proposito.codigo == 'COMMERCIAL':
+        raise ValidationError({'replaces_file_id': 'Actualiza las fotos en la oferta.'})
     from apps.associations.services import regla_edicion_parto, requiere_correccion_animal
 
     require_access(actor, destino.ranch_id, PermissionCode.ANIMAL_EDIT_DIRECT, section=proposito.seccion)
@@ -593,7 +596,8 @@ def cargar_evidencia(actor, values, contenido, request_id, *, historical_destina
         rechazo = HASH_MISMATCH
     else:
         try:
-            procesar = procesar_imagen if historical_destination or import_destination else procesar_documento
+            image_only = historical_destination or import_destination or proposito.codigo == 'COMMERCIAL'
+            procesar = procesar_imagen if image_only else procesar_documento
             imagen = procesar(contenido)
         except ImagenRechazada as exc:
             rechazo = exc.motivo
@@ -626,6 +630,11 @@ def _archivo_autorizado(actor, file_id):
     vinculos = list(archivo.links.filter(unlinked_at__isnull=True)) if archivo.status == 'AVAILABLE' else []
     vinculado = bool(vinculos)
     if vinculado:
+        if proposito.codigo == 'COMMERCIAL':
+            from apps.commercial.services import visible_offers
+            offers, _ = visible_offers(actor)
+            if offers.filter(photos=archivo).exists():
+                return archivo, True
         # Permiso actual, no el que hubo al cargar, sobre el rancho donde el registro quedó
         # respaldado; y el registro debe seguir perteneciendo a ese rancho.
         require_access(actor, archivo.ranch_id, proposito.consultar, section=proposito.seccion)

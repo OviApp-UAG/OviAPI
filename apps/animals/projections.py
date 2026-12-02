@@ -3,6 +3,7 @@ from datetime import datetime, time, timedelta
 from collections import defaultdict
 from zoneinfo import ZoneInfo
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.exceptions import APIException
 from apps.accounts.access_policy import PermissionCode
@@ -19,10 +20,15 @@ from .movement_models import TransferProposalMember
 
 def pending_transfers(ranch_id, cut, zone):
     end = datetime.combine(cut + timedelta(days=1), time.min, ZoneInfo(zone))
-    return set(TransferProposalMember.objects.filter(
-        proposal__origin_id=ranch_id, proposal__proposed_at__lt=end,
-        proposal__expires_at__gte=end,
-    ).filter(Q(proposal__concluded_at__isnull=True) | Q(proposal__concluded_at__gte=end)).exclude(
+    now = timezone.now()
+    if now < end:
+        # Para el día en curso se usa el instante real, no el fin del día.
+        window = Q(proposal__proposed_at__lte=now, proposal__expires_at__gt=now)
+        open_at_cut = Q(proposal__concluded_at__isnull=True) | Q(proposal__concluded_at__gt=now)
+    else:
+        window = Q(proposal__proposed_at__lt=end, proposal__expires_at__gte=end)
+        open_at_cut = Q(proposal__concluded_at__isnull=True) | Q(proposal__concluded_at__gte=end)
+    return set(TransferProposalMember.objects.filter(window & open_at_cut, proposal__origin_id=ranch_id).exclude(
         proposal__status='DRAFT',
     ).values_list('animal_id', flat=True))
 
@@ -41,8 +47,12 @@ class ProjectionContext:
         self.pregnancies_with_birth = set()
         self.pending = set()
         self.identity_details = {}
+        self.transferred_identities = {}
         if not stays:
             return
+        self.transferred_identities = dict(TransferProposalMember.objects.filter(
+            origin_stay__in=stays, destination_folio__isnull=False, proposal__status='ACCEPTED',
+        ).values_list('origin_stay_id', 'origin_identity'))
         ranch = stays[0].ranch
         self.pending = pending_transfers(ranch.pk, cut, ranch.timezone)
         identities = [stay.animal_id for stay in stays]
@@ -95,8 +105,17 @@ class ProjectionContext:
             self.folios[folio.estancia_id] = folio
 
 
+def historic_identity(stay, context):
+    if context is not None:
+        return context.transferred_identities.get(stay.pk)
+    return TransferProposalMember.objects.filter(
+        origin_stay=stay, destination_folio__isnull=False, proposal__status='ACCEPTED',
+    ).values_list('origin_identity', flat=True).first()
+
+
 def state_input(stay, cut, context=None):
     animal = stay.animal
+    snapshot = historic_identity(stay, context)
     facts = context.facts[stay.pk] if context is not None else list(AnimalFact.objects.filter(stay=stay, annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'))
     if context is None:
         from .identities import family_ids
@@ -104,7 +123,8 @@ def state_input(stay, cut, context=None):
         if len(family) > 1:
             facts = list(AnimalFact.objects.filter(animal_id__in=family, stay__ranch=stay.ranch,
                 annulled=False, effective_date__lte=cut).order_by('effective_date', 'created_at'))
-    inventory = 'ANNULLED' if animal.registry_status == 'ANNULLED' else 'ACTIVE'
+    registry_status = animal.registry_status if snapshot is None else snapshot.get('estado_registro')
+    inventory = 'ANNULLED' if registry_status == 'ANNULLED' else 'ACTIVE'
     for fact in facts:
         if fact.kind == 'DEATH':
             inventory = 'DEAD'
@@ -164,9 +184,13 @@ def state_input(stay, cut, context=None):
     assessment = [{'id': str(e.pk), 'fecha': e.effective_date, 'resultado': e.result, 'version': e.version}
                   for e in (context.assessments[animal.pk] if context is not None else ReproductiveAssessment.objects.filter(animal=animal, stay__ranch=stay.ranch, annulled=False, effective_date__lte=cut))]
     estimated = None
-    if animal.estimation_date:
+    if snapshot is None and animal.estimation_date:
         estimated = {'edad_anios': animal.estimated_age_years, 'edad_meses': animal.estimated_age_months, 'fecha_estimacion': animal.estimation_date}
-    return {'sexo': animal.sex, 'estado_inventario': inventory, 'fecha_nacimiento': animal.birth_date,
+    sex = animal.sex if snapshot is None else snapshot.get('sexo', 'UNKNOWN')
+    birth_date = animal.birth_date if snapshot is None else snapshot.get('fecha_nacimiento')
+    if isinstance(birth_date, str):
+        birth_date = datetime.fromisoformat(birth_date).date()
+    return {'sexo': sex, 'estado_inventario': inventory, 'fecha_nacimiento': birth_date,
             'edad_estimada': estimated, 'destetado': any(f.kind == 'WEANING' for f in facts),
             'cria_conocida': birth is not None, 'evaluaciones': assessment, 'gestacion': gestation,
             'crias': children, 'ingreso': {'motivo': stay.entry_reason, 'situacion_lactancia': getattr(stay, 'entry_lactation', None)},
@@ -183,12 +207,18 @@ def animal_data(stay, cut, context=None):
         Q(valid_until__isnull=True) | Q(valid_until__gte=cutoff),
     ).order_by('-valid_from').first()
     dimensions = animal_dimensions(state_input(stay, cut, context), cut)
-    return json_data({'id': stay.animal_id, 'version': stay.animal.version, 'ranch_id': stay.ranch_id,
-                      'created_at': stay.animal.created_at,
-                      'folio': folio.folio if folio else None, 'sexo': 'UNDETERMINED' if stay.animal.sex == 'UNKNOWN' else stay.animal.sex,
-                      'raza_codigo': stay.animal.breed_code, 'color_codigo': stay.animal.color_code,
-                      'estado_registro': stay.animal.registry_status, 'fecha_nacimiento': stay.animal.birth_date,
-                      **dimensions, **identity})
+    snapshot = historic_identity(stay, context)
+    fields = {
+        'version': stay.animal.version, 'created_at': stay.animal.created_at,
+        'sexo': 'UNDETERMINED' if stay.animal.sex == 'UNKNOWN' else stay.animal.sex,
+        'raza_codigo': stay.animal.breed_code, 'color_codigo': stay.animal.color_code,
+        'estado_registro': stay.animal.registry_status, 'fecha_nacimiento': stay.animal.birth_date,
+    }
+    if snapshot is not None:
+        fields = {key: snapshot.get(key) for key in fields}
+        identity = {}
+    return json_data({'id': stay.animal_id, 'ranch_id': stay.ranch_id,
+                      'folio': folio.folio if folio else None, **dimensions, **fields, **identity})
 
 
 def detail_visibility(actor, ranch_id):
@@ -231,8 +261,8 @@ def inventory_rows(actor, ranch_id, cut, filters):
         detail = animal_data(stay, cut, context)
         details[str(stay.animal_id)] = detail
         row = {'estancia_id': str(stay.pk), 'animal_id': str(stay.animal_id), 'rancho_id': str(ranch.pk),
-               'entrada': stay.entry_date, 'motivo_entrada': stay.entry_reason, 'estado_registro': stay.animal.registry_status,
-               'posible_duplicado': stay.animal.registry_status == 'UNDER_REVIEW', 'folio': detail['folio'],
+               'entrada': stay.entry_date, 'motivo_entrada': stay.entry_reason, 'estado_registro': detail['estado_registro'],
+               'posible_duplicado': detail['estado_registro'] == 'UNDER_REVIEW', 'folio': detail['folio'],
                'sexo': detail['sexo'], 'raza_codigo': detail['raza_codigo'], 'etapa': detail['etapa']['etapa'],
                'condicion': detail['gestacion'], 'corral_id': detail['corral_id']}
         row['transferencia_pendiente'] = stay.animal_id in context.pending

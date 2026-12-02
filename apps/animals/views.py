@@ -1,7 +1,7 @@
 from datetime import date
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from apps.accounts.access_policy import PermissionCode
 from apps.core.domain import DomainAPIView, actor_stay, metadata, ranch_today, require_access, write_operation, evidence_for, json_data
@@ -11,6 +11,7 @@ from apps.ranches.models import Ranch
 from apps.ranches.services import audit_snapshot
 from . import serializers as inputs
 from .domain_models import ExternalAncestor, Parentage, ParentageChangeRequest
+from .movement_models import TransferProposalMember
 from .parentage import store_parentage, genealogy
 from .projections import inventory_rows, animal_data, permitted_detail, detail_visibility
 from .inventario import reconcile
@@ -56,11 +57,13 @@ class CompletionView(DomainAPIView):
             _advisory_lock('parentage-graph', 'global')
             stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_EDIT_DIRECT, lock=True, section='FILIATION')
             animal = stay.animal
+            if TransferProposalMember.objects.filter(origin_stay=stay, destination_folio__isnull=False).exists():
+                raise NotFound()
             if animal.registry_status in ('ANNULLED', 'UNDER_REVIEW'):
                 raise StateConflict()
             if animal.version != values['base_version']:
                 raise VersionConflict()
-            previous_parentage = list(Parentage.objects.filter(animal=animal, active=True).values(
+            previous_parentage = list(Parentage.objects.filter(animal=animal, ranch=ranch, active=True).values(
                 'role', 'kind', 'parent_id', 'external_parent_id', 'certainty', 'reason'))
             from apps.associations.models import Afiliacion
             from django.db.models import Q
@@ -155,4 +158,6 @@ class AnimalCollectionView(InventoryView):
 class AnimalDetailView(DomainAPIView):
     def get(self, request, ranch_id, animal_id):
         stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ)
+        if TransferProposalMember.objects.filter(origin_stay=stay, destination_folio__isnull=False).exists():
+            raise NotFound()
         return Response(permitted_detail(request.user, ranch_id, animal_data(stay, ranch_today(stay.ranch))))

@@ -1,4 +1,4 @@
-from django.db.models import Q
+from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, NotFound, ValidationError
 from rest_framework.response import Response
@@ -64,6 +64,21 @@ class AlertsView(DomainAPIView):
                'fecha_corte': inputs.StrictDate().run_validation}
 
     def get(self, request, ranch_id):
+        if request.query_params.get('tipo') == 'WEANING':
+            from apps.animals.weaning_config import weaning_alerts
+            from apps.ranches.models import Ranch
+
+            require_access(request.user, ranch_id, PermissionCode.ANIMAL_CAPTURE, section='INVENTORY')
+            ranch = Ranch.objects.get(pk=ranch_id)
+            raw_cut = request.query_params.get('fecha_corte')
+            today = ranch_today(ranch)
+            cut = inputs.StrictDate().run_validation(raw_cut) if raw_cut else today
+            if cut > today:
+                raise ValidationError({'fecha_corte': 'El corte no puede ser futuro.'})
+            if request.query_params.get('status', 'ACTIVE') != 'ACTIVE':
+                return self.list_page([])
+            return self.list_page(list(weaning_alerts(ranch, cut, request.query_params.get('animal_id'))))
+
         require_access(request.user, ranch_id, PermissionCode.HEALTH_READ, section='HEALTH')
         from apps.animals.models import EstanciaAnimal
         rows = EstanciaAnimal.objects.filter(ranch_id=ranch_id).exclude(status='ANNULLED').select_related('ranch')
@@ -124,7 +139,10 @@ class HealthProductsView(DomainAPIView):
                 continue
         if not eligible:
             raise PermissionDenied()
-        rows = HealthProduct.objects.filter(active=request.query_params.get('status', 'ACTIVE') == 'ACTIVE').order_by('name', 'revision')
+        latest_revision = HealthProduct.objects.filter(identity=OuterRef('identity')).order_by('-revision').values('revision')[:1]
+        rows = HealthProduct.objects.filter(
+            revision=Subquery(latest_revision), active=request.query_params.get('status', 'ACTIVE') == 'ACTIVE',
+        ).order_by('name', 'identity')
         if 'tipo' in request.query_params:
             rows = rows.filter(kind=request.query_params['tipo'])
         if 'nombre' in request.query_params:

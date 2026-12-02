@@ -33,7 +33,7 @@ def register_purchase(actor, ranch, values, *, authority=None, resolve_responsib
     ).exists():
         raise ValidationError({'propietario_id': 'El custodio debe ser dueño del rancho.'})
     folio = normalize_folio(values['folio'])
-    if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exclude(status='ANNULLED').exists():
+    if FolioEstancia.objects.filter(ranch=ranch, folio_normalizado=folio).exists():
         raise AnimalFolioConflict()
     estimated = None
     if 'fecha_estimacion' in values:

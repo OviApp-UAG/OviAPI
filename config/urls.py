@@ -16,6 +16,7 @@ from apps.reports.urls import urlpatterns as reports_urls
 from apps.auditing.urls import urlpatterns as auditing_urls
 from apps.storage.urls import urlpatterns as storage_urls
 from apps.privacy.urls import urlpatterns as privacy_urls
+from apps.commercial.urls import urlpatterns as commercial_urls
 
 v1_urlpatterns = [
     *core_urls,
@@ -33,5 +34,6 @@ v1_urlpatterns = [
     *auditing_urls,
     *storage_urls,
     *privacy_urls,
+    *commercial_urls,
 ]
 urlpatterns = [path('admin/', admin.site.urls), path('api/v1/', include((v1_urlpatterns, 'core'), namespace='v1')), path('api/', include((legacy_urlpatterns, 'core')))]

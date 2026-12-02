@@ -140,6 +140,9 @@ def resolve_missing(actor, ranch, animal_id, report_id, values):
         kind='RECOVERED' if values['decision'] == 'RECOVERED' else 'MISSING_CLOSED', resolves=report,
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
         effective_date=values['fecha_efectiva'], responsible=require_responsible(ranch.pk, values['responsable_id']), reason=values['motivo'])
+    if row.kind == 'MISSING_CLOSED':
+        from apps.commercial.availability import on_missing_closed
+        on_missing_closed(stay, actor)
     return row, {'id': str(row.pk), 'version': row.version, 'decision': values['decision'], 'fecha_efectiva': row.effective_date, 'report_id': str(report.pk)}
 
 
@@ -179,6 +182,9 @@ def create_fact(actor, ranch, animal_id, kind, values, *, authority=None, resolv
         effective_date=values['fecha_efectiva'], responsible=resolve_responsible(ranch.pk, values['responsable_id']),
         effective_time=effective_time(values['fecha_efectiva'], values.get('hora_efectiva')),
         reason=values.get('motivo') or values.get('causa') or '')
+    if kind == 'DEATH':
+        from apps.commercial.availability import on_animal_unavailable
+        on_animal_unavailable(stay, 'DEATH', actor)
     return row, {'id': str(row.pk), 'version': row.version, 'animal_id': str(animal_id), 'tipo': kind,
                  'fecha_efectiva': row.effective_date, 'motivo': row.reason}
 
@@ -194,15 +200,18 @@ def external_exit(actor, ranch, values, request_id):
     counterparty = values.get('destinatario_externo')
     if counterparty is not None and (not counterparty.get('nombre') or set(counterparty) - {'nombre', 'referencia', 'contacto'}):
         raise ValidationError({'destinatario_externo': 'Indica nombre y solo datos de contraparte admitidos.'})
+    from apps.commercial.availability import on_exit
     from apps.storage.services import evidence_by_animal
     purposes = ['MOVEMENT', 'SALE'] if kind == 'VENTA' else ['MOVEMENT']
     files_by_animal = evidence_by_animal(ranch.pk, values.get('evidence_ids', []), purposes, values['animal_ids'])
     needed, movements, group = set(), [], uuid4()
     versions = {str(item['animal_id']): item['version'] for item in values['versiones_origen']}
     permission = PermissionCode.MORTALITY_CAPTURE if kind == 'SACRIFICIO' else PermissionCode.MOVEMENT_CONFIRM
+    from apps.animals.transfers import reserved_animals
     for identity in sorted(values['animal_ids'], key=str):
         stay = actor_stay(actor, ranch.pk, identity, permission, on=values['fecha_efectiva'], lock=True)
-        if stay.status != 'OPEN' or values['fecha_efectiva'] > ranch_today(ranch):
+        if (stay.status != 'OPEN' or values['fecha_efectiva'] > ranch_today(ranch)
+                or reserved_animals([identity], timezone.now())):
             raise StateConflict()
         from apps.animals.projections import state_input
         if state_input(stay, values['fecha_efectiva'])['estado_inventario'] not in ('ACTIVE', 'TRANSFER_PENDING'):
@@ -222,6 +231,7 @@ def external_exit(actor, ranch, values, request_id):
         stay.save(update_fields=['status', 'exit_date', 'version', 'updated_at'])
         stay.animal.version += 1
         stay.animal.save(update_fields=['version', 'updated_at'])
+        on_exit(stay, kind, actor, row)
         movements.append(row)
     if set((str(x['alerta_id']), x['version']) for x in values.get('alertas_reconocidas', [])) != needed:
         raise ValidationError({'alertas_reconocidas': 'Hay avisos ajenos o versiones desactualizadas.'})

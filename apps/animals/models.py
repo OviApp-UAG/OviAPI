@@ -123,6 +123,17 @@ class EstanciaAnimal(BaseRegistro):
         ]
 
 
+class FolioReservation(models.Model):
+    ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT)
+    folio_normalizado = models.CharField(max_length=20)
+
+    class Meta:
+        app_label = 'core'
+        constraints = [
+            models.UniqueConstraint(fields=['ranch', 'folio_normalizado'], name='uniq_reserved_folio_per_ranch'),
+        ]
+
+
 class FolioEstancia(BaseRegistro):
     STATUS_CHOICES = (("EFFECTIVE", "Vigente"), ("RETIRED", "Retirado"), ("ANNULLED", "Anulado"))
 
@@ -195,6 +206,7 @@ class Faltante(BaseRegistro):
 
 class IdentificadorAnimal(BaseRegistro):
     STATUS_CHOICES = (("ACTIVE", "Activo"), ("RETIRED", "Retirado"), ("ANNULLED", "Anulado"))
+    VERIFICATION_CHOICES = (("DECLARED", "Declarada"), ("VERIFIED", "Verificada"))
 
     animal = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name="identificadores")
     ranch = models.ForeignKey(Ranch, on_delete=models.PROTECT, related_name="identificadores_animales")
@@ -204,14 +216,33 @@ class IdentificadorAnimal(BaseRegistro):
     valid_from = models.DateTimeField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="ACTIVE")
     retired_at = models.DateTimeField(null=True, blank=True)
+    # Declarada: capturada por el usuario. Verificada: confirmada por un revisor competente (5.1/5.2).
+    verification_status = models.CharField(max_length=20, choices=VERIFICATION_CHOICES, default="DECLARED")
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="identificadores_verificados",
+    )
 
     class Meta:
         app_label = 'core'
         constraints = [
+            # SINIIGA completo: único entre animales sin importar el emisor capturado (5.1).
+            models.UniqueConstraint(
+                fields=["valor"],
+                condition=Q(status="ACTIVE", tipo="SINIIGA"),
+                name="uniq_active_siniiga",
+            ),
             models.UniqueConstraint(
                 fields=["tipo", "valor", "emisor"],
-                condition=Q(status="ACTIVE", tipo__in=["SINIIGA", "OFFICIAL"]),
+                condition=Q(status="ACTIVE", tipo="OFFICIAL"),
                 name="uniq_active_official_identifier",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(verification_status="DECLARED", verified_at__isnull=True, verified_by__isnull=True)
+                    | Q(verification_status="VERIFIED", verified_at__isnull=False, verified_by__isnull=False)
+                ),
+                name="identifier_verification_consistent",
             ),
 
             models.UniqueConstraint(

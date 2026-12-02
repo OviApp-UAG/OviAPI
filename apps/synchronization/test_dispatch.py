@@ -12,6 +12,7 @@ from apps.core.models import (AnimalFact, AnimalCatalogValue, Parto, Medicion, C
     FinancialPeriod, Vinculo)
 from apps.core.test_integrated_domains import seed_animal
 from apps.health.models import HealthProduct, HealthApplication
+from apps.reproduction.models import CriaParto
 from .models import AutorizacionOffline, Operacion
 
 
@@ -243,6 +244,12 @@ class OfflineDispatchTests(APITestCase):
         self.assertFalse(HealthApplication.objects.exists())
 
     def test_weaning_and_factual_death_missing_are_dispatched(self):
+        mother, _ = seed_animal(self.user, self.ranch, folio='SYNC-MOTHER')
+        self.animal.birth_date = self.day - timedelta(days=80)
+        self.animal.save(update_fields=['birth_date'])
+        birth = Parto.objects.create(mother=mother, ranch=self.ranch, effective_date=self.animal.birth_date,
+            responsible=self.user)
+        CriaParto.objects.create(birth=birth, animal=self.animal, client_ref=uuid4(), birth_condition='LIVE')
         data = self.envelope('WEANING_CREATE', {
             'fecha_efectiva': self.day.isoformat(), 'responsable_id': str(self.user.public_id),
             'crias': [{'animal_id': str(self.animal.pk), 'version': 1, 'peso_kg': 24.5}]}, resource=False)
