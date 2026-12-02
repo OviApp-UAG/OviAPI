@@ -21,9 +21,10 @@ Reglas que se respetan:
 - Un cambio de referencia rige por defecto a nacimientos futuros (fecha de nacimiento desde el día
   de aplicación); a crías existentes solo por confirmación expresa de una vista previa.
 """
-from datetime import timedelta
+from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
@@ -49,8 +50,6 @@ from .weaning_config_models import WeaningDetail, WeaningExpectation, WeaningPre
 
 INITIAL_DAYS = 75
 INITIAL_NUMBER = 1
-# El contrato fija el mínimo (1) pero no un máximo. Límite conservador: un año.
-MAX_REFERENCE_DAYS = 365
 
 # DOC-002 nombra `weaning.configure` y `weaning.capture` como nombres técnicos de facultades
 # existentes. El catálogo de permisos no tiene códigos propios para destete; se usan los vigentes.
@@ -138,6 +137,8 @@ def nursing_offspring(ranch, cut):
         state = state_input(stay, cut)
         if state['estado_inventario'] not in INVENTARIO_ACTIVO or state['destetado']:
             continue
+        if AnimalFact.objects.filter(animal_id=stay.animal_id, kind='WEANING', annulled=False).exists():
+            continue  # Destetada en otra estancia (p. ej., antes de una transferencia).
         result.append(stay)
     return result
 
@@ -157,7 +158,7 @@ def _offspring_rows(ranch, stays, new_days, apply_existing):
 # --------------------------------------------------------------------------- vista previa y aplicación
 
 class WeaningPreviewInput(Command):
-    dias_referencia = PositiveInteger(min_value=1, max_value=MAX_REFERENCE_DAYS)
+    dias_referencia = PositiveInteger(min_value=1)
     aplicar_existentes = StrictBooleanField()
     motivo = NameField(min_length=10, max_length=1000)
 
@@ -178,9 +179,11 @@ def preview_data(preview):
 
 def create_preview(actor, ranch, values):
     current = current_reference(ranch)
-    if values['dias_referencia'] == current['dias_referencia']:
-        raise ValidationError({'dias_referencia': 'Es igual a la referencia vigente; no hay cambio que previsualizar.'})
-    rows = _offspring_rows(ranch, nursing_offspring(ranch, ranch_today(ranch)), values['dias_referencia'],
+    today = ranch_today(ranch)
+    # Sin tope de negocio (DOC-002: entero ≥ 1); solo se exige que la fecha prevista sea representable.
+    if values['dias_referencia'] > (date.max - today).days:
+        raise ValidationError({'dias_referencia': 'La fecha prevista resultante no es representable.'})
+    rows = _offspring_rows(ranch, nursing_offspring(ranch, today), values['dias_referencia'],
                            values['aplicar_existentes'])
     preview = WeaningPreview.objects.create(
         **metadata(actor), ranch=ranch, base_number=current['version'], base_days=current['dias_referencia'],
@@ -253,8 +256,13 @@ def confirm_weaning(actor, ranch, values, *, authority=None, resolve_responsible
     Antes de registrar comprueba, con el animal bloqueado y la autorización repetida en la transacción
     (ADR-004): cría conocida nacida viva, fecha efectiva no futura ni anterior al nacimiento, animal
     activo en esa fecha y sin otro destete en cualquier fecha. Después guarda el detalle y devuelve el
-    estado de lactancia de cada madre afectada.
+    estado de lactancia de cada madre del rancho. Todo o nada: si una cría falla no queda ninguna.
     """
+    with transaction.atomic():
+        return _confirm(actor, ranch, values, authority=authority, resolve_responsible=resolve_responsible)
+
+
+def _confirm(actor, ranch, values, *, authority, resolve_responsible):
     children = sorted(values['crias'], key=lambda item: str(item['animal_id']))
     ids = [child['animal_id'] for child in children]
     if len(ids) != len(set(ids)):
@@ -303,7 +311,9 @@ def confirm_weaning(actor, ranch, values, *, authority=None, resolve_responsible
     cut = ranch_today(ranch)
     effect = []
     for mother_id in sorted({str(m) for m in mothers.values() if m is not None}):
-        effect.append({'animal_id': mother_id, 'lactancia': mother_effect(ranch, mother_id, cut)})
+        lactation = mother_effect(ranch, mother_id, cut)
+        if lactation is not None:  # Una madre sin estancia en este rancho no se expone.
+            effect.append({'animal_id': mother_id, 'lactancia': lactation})
     return first, {**result, 'lote_id': str(first.group_id), 'crias_destetadas': weaned, 'madres': effect}
 
 
@@ -352,7 +362,11 @@ class WeaningRecordsView(WeaningsView):
     """`R/weanings/`: agrega la consulta (GET) y conserva sin cambios la captura de `WeaningsView`."""
     filters = {'animal_id': UUID4Field().run_validation, 'fecha_desde': StrictDate().run_validation,
                'fecha_hasta': StrictDate().run_validation}
-    ordering = {'created_at': 'created_at', 'fecha_efectiva': 'effective_date'}
+
+    def initial(self, request, *args, **kwargs):
+        if request.method != 'GET':
+            self.filters = {}  # El POST conserva su validación original: ningún parámetro de consulta.
+        super().initial(request, *args, **kwargs)
 
     def get(self, request, ranch_id):
         require_access(request.user, ranch_id, READ_WEANINGS_PERMISSION, section='INVENTORY')
@@ -360,7 +374,7 @@ class WeaningRecordsView(WeaningsView):
         params = request.query_params
         _validate_range(params)
         rows = (AnimalFact.objects.filter(kind='WEANING', stay__ranch_id=ranch_id, annulled=False)
-                .select_related('responsible', 'created_by', 'weaning_detail__measurement'))
+                .select_related('responsible', 'created_by', 'animal', 'stay__ranch', 'weaning_detail__measurement'))
         if 'animal_id' in params:
             rows = rows.filter(animal_id=params['animal_id'])
         if 'fecha_desde' in params:
@@ -370,8 +384,31 @@ class WeaningRecordsView(WeaningsView):
         return self.page(rows, lambda fact: weaning_event(fact, weights))
 
 
+def weaning_measurement(fact):
+    """Peso tomado con un destete sin detalle (ruta existente u offline), solo si se identifica sin duda.
+
+    `create_weaning` guarda el peso en la misma transacción, con la misma estancia, fecha, responsable y
+    autor, sin `WeightCapture` ni regla de sistema. Si no hay exactamente una medición así, no se deduce.
+    """
+    window = fact.created_at + timedelta(minutes=1)
+    candidates = list(Medicion.objects.filter(
+        stay=fact.stay, animal_id=fact.animal_id, type='WEIGHT', effective_date=fact.effective_date,
+        responsible_id=fact.responsible_id, created_by_id=fact.created_by_id, created_by_rule='',
+        weightcapture__isnull=True, created_at__gte=fact.created_at, created_at__lte=window)[:2])
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def weaning_event(fact, weights_visible):
+    """Evento de destete (DOC-002 Evento): sus campos tipados con los nombres de la entrada.
+
+    Lo que no se guardó no se inventa: sin detalle, el corral destino no se conoce y se omite; el peso se
+    muestra solo si se identifica su medición. El peso y su motivo de ausencia exigen `measurement.read`.
+    """
     detail = getattr(fact, 'weaning_detail', None)
+    expected = (detail.expected_date, detail.reference_number, detail.reference_days) if detail else None
+    if expected is None:
+        computed = expected_weaning(fact.stay.ranch, fact.animal)
+        expected = (computed['fecha_prevista'], computed['version'], computed['dias_referencia'])
     data = {
         'id': str(fact.pk), 'version': fact.version, 'tipo': 'WEANING', 'animal_id': str(fact.animal_id),
         'fecha_efectiva': fact.effective_date,
@@ -379,15 +416,21 @@ def weaning_event(fact, weights_visible):
         'responsable_id': str(fact.responsible.public_id),
         'actor_id': str(fact.created_by.public_id) if fact.created_by else None,
         'lote_id': str(fact.group_id) if fact.group_id else None,
-        'sin_peso_motivo': fact.reason or None,
         'detalle_registrado': detail is not None,
-        'corral_destino_id': str(detail.destination_corral_id) if detail and detail.destination_corral_id else None,
-        'fecha_prevista': detail.expected_date if detail else None,
-        'referencia': ({'version': detail.reference_number, 'dias_referencia': detail.reference_days}
-                       if detail and detail.reference_number else None),
+        'fecha_prevista': expected[0],
+        'referencia': {'version': expected[1], 'dias_referencia': expected[2]} if expected[1] else None,
         'created_at': fact.created_at, 'updated_at': fact.updated_at,
     }
+    if detail is not None and detail.corral_declared:
+        data['corral_id'] = str(detail.destination_corral_id) if detail.destination_corral_id else None
     if weights_visible:
-        data['peso_kg'] = detail.measurement.value if detail and detail.measurement else None
+        data['sin_peso_motivo'] = fact.reason or None
+        if detail is not None:
+            data['peso_kg'] = detail.measurement.value if detail.measurement else None
+        else:
+            measurement = weaning_measurement(fact)
+            if measurement is not None:
+                data['peso_kg'] = measurement.value
+            elif fact.reason:
+                data['peso_kg'] = None  # Se declaró la falta de medición.
     return json_data(data)
-

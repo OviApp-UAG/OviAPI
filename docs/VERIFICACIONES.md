@@ -200,6 +200,67 @@ terminaron con código 1:
 | Disparador de inmutabilidad (quitado de la migración) | Clave e identidad; archivo disponible (11) |
 | Estado `AVAILABLE` exigido en `evidence_ids` | Alta con archivo en carga (1) |
 
+## API-038 · Configurar y confirmar destetes parciales/totales
+
+[OviAPI #50](https://github.com/OviApp-UAG/OviAPI/issues/50) agrega `weaning-settings/`
+(consulta, vista previa y aplicación), `GET weanings/` y `confirm_weaning` (DOC-002 §1.6.7;
+RF-08, RF-11, RF-15; REGLAS 5.3 y 6.4). El detalle está en el README, «API-038: configurar y
+confirmar destetes parciales/totales». Migración nueva: `core.0027_weaning_reference_config`.
+
+```bash
+python manage.py makemigrations --check --dry-run
+python manage.py test apps.animals.test_destete_config --noinput
+```
+
+| Comprobación | Casos | Esperado |
+|---|---|---|
+| Referencia inicial | RF-11, REGLAS 6.4, ADR-008 | 75 días, versión 1, `inicial: true`; el `GET` no crea filas, operaciones ni auditoría; fecha prevista = nacimiento + 75 |
+| Vista previa | RF-11 | 201 con la cría lactante activa y sus fechas actual y nueva; no lista destetadas, muertas, mortinatas ni compradas; no crea versión ni cambia fechas |
+| Entrada de la vista previa | DOC-002 §1.6.2 | 0, 3,000,000 (fecha no representable), texto, booleano como texto o motivo corto: 400 sin vista previa |
+| Nacimientos futuros | REGLAS 6.4 | Sin confirmar, las existentes (también la nacida hoy) conservan 75; un nacimiento registrado después usa 60; historial `[2, 1]` |
+| Existentes por confirmación | REGLAS 6.4 | Con `aplicar_existentes` la lactante pasa a 90; el destete ya hecho conserva fecha, detalle y referencia; nadie queda destetado por aplicar |
+| Revalidación | DOC-002 apply, ADR-005 | `preview_version` distinta: `VERSION_CONFLICT`; una cría destetada tras la vista previa: `STATE_CONFLICT` sin versión nueva; configuración que avanzó: `VERSION_CONFLICT` |
+| Idempotencia | ADR-005 | Repetir con el mismo `operation_id`: mismo cuerpo, una versión; otra operación sobre la vista aplicada: `STATE_CONFLICT` (versión 2) o `VERSION_CONFLICT` (versión 1); mismo `operation_id` con otro contenido: `IDEMPOTENCY_CONFLICT` |
+| Vista previa idempotente | ADR-005 | Mismo `operation_id`: mismo cuerpo y una sola fila; otro contenido: `IDEMPOTENCY_CONFLICT`; los mismos días que la vigente se admiten |
+| Existentes fuera de alcance | REGLAS 6.4 | Una cría destetada en otro rancho antes de llegar y una de un parto anulado no se listan y confirmarlas da 409 |
+| Concesión y ámbito | ADR-004, REGLAS 2.3 | Trabajador lee la referencia y recibe 403 al previsualizar o aplicar; dueño de otro rancho: 404; vista previa ajena: 404 y sigue `PENDING` |
+| Destete parcial y luego total | A-16, RF-11 | Solo la cría elegida pasa a `REARING`; la madre sigue `NURSING` y pasa a `ENDED_BY_WEANING` con la segunda |
+| Crías que ya no están | REGLAS 5.3 | Con una muerta, destetar la otra finaliza el ciclo; destetar la muerta: 409 |
+| Todas muertas | REGLAS 5.3, MODELO lactancia | `NO_ACTIVE_OFFSPRING_REVIEW` sin ningún destete |
+| Fecha efectiva | FechaEvento, RF-11 | Futura: 400; anterior al nacimiento: 400; animal extraviado en esa fecha: 409; ninguna crea hecho ni medición |
+| Doble destete | ADR-005, RF-11 | Un segundo destete con fecha anterior al primero: 409 |
+| Lote con un miembro inválido | ADR-005 | Cría + animal comprado sin nacimiento: 409 y nada registrado; versión intacta |
+| Falla dentro del registro | ADR-005 | Segunda cría con corral inexistente cuando la primera ya se registró: 404 y nada queda, también llamando a `confirm_weaning` sin `write_operation` |
+| Salida y concesión | ADR-004 | Cría vendida antes de la fecha: 404; sin `animal.capture`: 403; nada registrado |
+| Versión y otro rancho | ADR-004 | Versión desactualizada: 409; cría de otro rancho: 404 |
+| Detalle y consulta | DOC-002 Evento, ADR-008 | Peso 21.40 enlazado, `corral_id` y referencia 75; `GET` filtra por animal y fechas, rango invertido o parámetro desconocido: 400; no escribe |
+| Destete por la ruta existente | DOC-002 Evento | `POST weanings/` con parámetro de consulta: 400 como antes; sin él, 201; el `GET` lo muestra sin detalle, con su peso identificado, fecha prevista calculada y sin corral inventado |
+| Peso solo con lectura de mediciones | REGLAS 2.3 | Sin `measurement.read` el evento no trae `peso_kg` ni `sin_peso_motivo`; otro rancho: 404 o lista vacía |
+| La captura existente no cambia | — | La ruta resuelve a `WeaningRecordsView` y su `post` es el de `WeaningsView` |
+
+**Cómo se sabe que estas pruebas detectan fallos.** Se rompió un control a la vez en
+`apps/animals/weaning_config.py` (el archivo se restauró enseguida) y se corrió
+`manage.py test apps.animals.test_destete_config`. Catorce de los quince casos terminaron con
+código 1; el restante quedó cubierto por otro control (se explica en su fila):
+
+| Control quitado | Pruebas que fallan |
+|---|---|
+| Otro destete solo se busca hasta la fecha | Doble destete (1) |
+| Fecha anterior al nacimiento aceptada | Fecha efectiva (1) |
+| Sin exigir nacimiento vivo registrado | Lote con un miembro inválido; existentes fuera de alcance (2) |
+| Sin comprobar que esté activo en la fecha | Fecha efectiva (1) |
+| Aplicar sin revalidar las crías | Revalidación (1) |
+| Aplicar sin comprobar la configuración base | Revalidación (1) |
+| Aplicar sin comprobar `preview_version` | Revalidación; idempotencia (2) |
+| Sin conservar la referencia de existentes | Nacimientos futuros (1) |
+| Configurar con `animal.capture` | Concesión y ámbito (1) |
+| Peso visible sin `measurement.read` | Peso solo con lectura (1) |
+| Vista previa con crías destetadas en la estancia actual | Ninguna, código 0: la búsqueda de destetes en cualquier estancia (fila siguiente) también las excluye |
+| Existentes con destete en otra estancia | Existentes fuera de alcance (1) |
+| `confirm_weaning` sin transacción propia | Confirmación directa todo o nada (1) |
+| `POST` de la ruta acepta parámetros de consulta | Destete por la ruta existente (1) |
+| Peso de un destete sin detalle no se enlaza | Destete por la ruta existente (1) |
+
 ## Ensayo de concurrencia
 
 ```powershell

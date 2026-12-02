@@ -73,6 +73,10 @@ def parto(dueno, ranch, madre, nacimiento, condiciones=('LIVE', 'LIVE')):
     return crias
 
 
+def codigo(response):
+    return response.status_code, (response.data.get('error') or {}).get('code')
+
+
 class DesteteBase(TestCase):
     def setUp(self):
         self.owner = usuario('Dueña QA destete')
@@ -151,9 +155,8 @@ class ReferenciaDeDesteteTests(DesteteBase):
         self.assertEqual(expected_weaning(self.ranch, self.cria_a)['dias_referencia'], 75)
 
     def test_validaciones_de_entrada(self):
-        for dias, aplicar, campo in ((0, True, 'dias_referencia'), (366, True, 'dias_referencia'),
-                                     ('60', True, 'dias_referencia'), (75, True, 'dias_referencia'),
-                                     (60, 'true', 'aplicar_existentes')):
+        for dias, aplicar, campo in ((0, True, 'dias_referencia'), (3_000_000, True, 'dias_referencia'),
+                                     ('60', True, 'dias_referencia'), (60, 'true', 'aplicar_existentes')):
             with self.subTest(dias=dias, aplicar=aplicar):
                 response = self.preview(dias, aplicar)
                 self.assertEqual(response.status_code, 400, response.data)
@@ -201,17 +204,17 @@ class ReferenciaDeDesteteTests(DesteteBase):
     def test_aplicar_revalida_crias_versiones_y_configuracion(self):
         preview = self.preview(60, True).data
         # Una versión de vista previa que no es la vigente no se aplica.
-        self.assertEqual(self.apply(preview, version=2).status_code, 409)
+        self.assertEqual(codigo(self.apply(preview, version=2)), (409, 'VERSION_CONFLICT'))
         self.assertFalse(WeaningReference.objects.exists())
         self.confirmar([self.cria(self.cria_a, sin_peso_motivo='Sin báscula disponible ese día')])
         cambio = self.apply(preview)
-        self.assertEqual(cambio.status_code, 409, cambio.data)
+        self.assertEqual(codigo(cambio), (409, 'STATE_CONFLICT'))
         self.assertFalse(WeaningReference.objects.exists())
         vieja = self.preview(50, False).data
         self.assertEqual(self.apply(self.preview(60, False).data).status_code, 200)
         # La configuración avanzó: la vista previa anterior ya no aplica.
-        self.assertEqual(self.apply(vieja).status_code, 409)
-        self.assertEqual(self.apply(vieja, version=7).status_code, 409)
+        self.assertEqual(codigo(self.apply(vieja)), (409, 'VERSION_CONFLICT'))
+        self.assertEqual(codigo(self.apply(vieja, version=7)), (409, 'VERSION_CONFLICT'))
         self.assertEqual(current_reference(self.ranch)['version'], 2)
 
     def test_aplicar_es_idempotente_y_no_repite_la_version(self):
@@ -223,11 +226,37 @@ class ReferenciaDeDesteteTests(DesteteBase):
         self.assertEqual(primera.data, repetida.data)
         self.assertEqual(WeaningReference.objects.count(), 1)
         self.assertEqual(WeaningExpectation.objects.count(), 2)
-        otra = self.apply(preview, operation_id=str(uuid4()))
-        self.assertEqual(otra.status_code, 409)
+        # Ya aplicada: con su versión nueva es conflicto de estado; con la original, de versión.
+        self.assertEqual(codigo(self.apply(preview, operation_id=str(uuid4()), version=2)), (409, 'STATE_CONFLICT'))
+        self.assertEqual(codigo(self.apply(preview, operation_id=str(uuid4()))), (409, 'VERSION_CONFLICT'))
         mismo_id_otro_contenido = self.apply(preview, operation_id=operation_id, version=2)
-        self.assertEqual(mismo_id_otro_contenido.status_code, 409)
-        self.assertEqual(mismo_id_otro_contenido.data['error']['code'], 'IDEMPOTENCY_CONFLICT')
+        self.assertEqual(codigo(mismo_id_otro_contenido), (409, 'IDEMPOTENCY_CONFLICT'))
+
+    def test_vista_previa_idempotente(self):
+        operation_id = str(uuid4())
+        primera = self.preview(60, True, operation_id=operation_id)
+        repetida = self.preview(60, True, operation_id=operation_id)
+        self.assertEqual((primera.status_code, repetida.status_code), (201, 201))
+        self.assertEqual(primera.data, repetida.data)
+        self.assertEqual(WeaningPreview.objects.count(), 1)
+        self.assertEqual(codigo(self.preview(61, True, operation_id=operation_id)), (409, 'IDEMPOTENCY_CONFLICT'))
+        # La referencia vigente también se puede confirmar para las existentes.
+        self.assertEqual(self.preview(75, True).status_code, 201)
+
+    def test_existentes_excluyen_destetadas_en_otro_rancho_y_partos_anulados(self):
+        ajeno = usuario('Dueño ajeno QA')
+        otro = rancho(ajeno, 'Rancho ajeno QA')
+        previa = EstanciaAnimal.objects.create(animal=self.cria_a, ranch=otro, custodian=ajeno,
+            entry_date=self.nacimiento, entry_reason='BIRTH', status='CLOSED', exit_date=self.nacimiento + timedelta(days=1))
+        AnimalFact.objects.create(animal=self.cria_a, stay=previa, kind='WEANING', responsible=ajeno,
+            effective_date=self.nacimiento + timedelta(days=1))
+        anulada, = parto(self.owner, self.ranch, self.madre, self.hoy - timedelta(days=10), ('LIVE',))
+        Parto.objects.filter(crias__animal=anulada).update(status='ANNULLED')
+        ids = [c['animal_id'] for c in self.preview(60, True).data['crias']]
+        self.assertEqual(ids, [str(self.cria_b.pk)])
+        for animal in (self.cria_a, anulada):
+            with self.assertRaises(StateConflict):
+                self.confirmar([self.cria(animal, sin_peso_motivo='Sin báscula disponible ese día')])
 
     def test_concesion_y_ambito(self):
         trabajador = usuario('Trabajador QA destete')
@@ -346,7 +375,7 @@ class ConfirmacionDeDesteteTests(DesteteBase):
         response = self.client.get(f'{self.root}/weanings/?animal_id={self.cria_a.pk}')
         self.assertEqual(response.status_code, 200, response.data)
         fila, = response.data['data']
-        self.assertEqual((fila['peso_kg'], fila['corral_destino_id'], fila['detalle_registrado']), (21.4, str(corral.pk), True))
+        self.assertEqual((fila['peso_kg'], fila['corral_id'], fila['detalle_registrado']), (21.4, str(corral.pk), True))
         self.assertEqual(fila['fecha_prevista'], (self.nacimiento + timedelta(days=75)).isoformat())
         self.assertEqual(Operacion.objects.count(), operaciones)
         rango = self.client.get(f'{self.root}/weanings/?fecha_desde={self.hoy.isoformat()}')
@@ -363,6 +392,7 @@ class ConfirmacionDeDesteteTests(DesteteBase):
         authenticate_client(cliente, lector)
         fila, = cliente.get(f'{self.root}/weanings/').data['data']
         self.assertNotIn('peso_kg', fila)
+        self.assertNotIn('sin_peso_motivo', fila)
         ajeno = usuario('Dueño ajeno QA')
         otro = rancho(ajeno, 'Rancho ajeno QA')
         cliente_ajeno = APIClient()
@@ -375,3 +405,52 @@ class ConfirmacionDeDesteteTests(DesteteBase):
         match = resolve(f'{self.root}/weanings/')
         self.assertIs(match.func.view_class, WeaningRecordsView)
         self.assertIs(WeaningRecordsView.post, WeaningsView.post)
+
+    def test_post_de_la_ruta_sin_parametros_de_consulta(self):
+        cuerpo = {'operation_id': str(uuid4()), 'fecha_efectiva': self.hoy.isoformat(),
+                  'responsable_id': str(self.owner.public_id), 'crias': [self.cria(self.cria_a, peso_kg=19.75)]}
+        self.assertEqual(self.client.post(f'{self.root}/weanings/?animal_id={self.cria_a.pk}', cuerpo,
+                                          format='json').status_code, 400)
+        self.assertEqual(self.client.post(f'{self.root}/weanings/', cuerpo, format='json').status_code, 201)
+        # Destete por la ruta existente: sin detalle; el peso se enlaza por su medición y no se inventa corral.
+        fila, = self.client.get(f'{self.root}/weanings/').data['data']
+        self.assertFalse(fila['detalle_registrado'])
+        self.assertEqual(fila['peso_kg'], 19.75)
+        self.assertNotIn('corral_id', fila)
+        self.assertEqual(fila['fecha_prevista'], (self.nacimiento + timedelta(days=75)).isoformat())
+
+    def test_reversion_si_falla_una_cria_dentro_del_registro(self):
+        primera, segunda = sorted((self.cria_a, self.cria_b), key=lambda a: str(a.pk))
+        from rest_framework.exceptions import NotFound
+        with self.assertRaises(NotFound):
+            self.confirmar([self.cria(primera, peso_kg=20.0),
+                            self.cria(segunda, peso_kg=20.0, corral_id=str(uuid4()))])
+        self.assertFalse(AnimalFact.objects.filter(kind='WEANING').exists())
+        self.assertFalse(Medicion.objects.exists())
+        self.assertFalse(WeaningDetail.objects.exists())
+        primera.refresh_from_db()
+        self.assertEqual(primera.version, 1)
+
+    def test_salida_antes_de_la_fecha_y_sin_concesion_de_captura(self):
+        EstanciaAnimal.objects.filter(animal=self.cria_a).update(exit_date=self.hoy - timedelta(days=10), status='CLOSED')
+        from rest_framework.exceptions import NotFound, PermissionDenied
+        with self.assertRaises(NotFound):
+            self.confirmar([self.cria(self.cria_a, peso_kg=20.0)], dia=self.hoy - timedelta(days=5))
+        lector = usuario('Lector QA destete')
+        vincular(lector, self.ranch, ['ranch.read', 'animal.read'], 'WORKER')
+        with self.assertRaises(PermissionDenied):
+            self.confirmar([self.cria(self.cria_b, peso_kg=20.0)], actor=lector)
+        self.assertFalse(AnimalFact.objects.filter(kind='WEANING').exists())
+
+    def test_confirmacion_directa_es_todo_o_nada(self):
+        """Sin `write_operation` alrededor (como la llamaría el despachador), tampoco deja registros a medias."""
+        primera, segunda = sorted((self.cria_a, self.cria_b), key=lambda a: str(a.pk))
+        parsed = WeaningInput(data={'operation_id': str(uuid4()), 'fecha_efectiva': self.hoy.isoformat(),
+            'responsable_id': str(self.owner.public_id), 'crias': [
+                self.cria(primera, peso_kg=20.0), self.cria(segunda, peso_kg=20.0, corral_id=str(uuid4()))]})
+        self.assertTrue(parsed.is_valid(), parsed.errors)
+        from rest_framework.exceptions import NotFound
+        with self.assertRaises(NotFound):
+            confirm_weaning(self.owner, self.ranch, parsed.validated_data)
+        self.assertFalse(AnimalFact.objects.filter(kind='WEANING').exists())
+        self.assertFalse(Medicion.objects.exists())
