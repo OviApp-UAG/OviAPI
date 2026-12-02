@@ -1,7 +1,7 @@
 from datetime import date
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from apps.accounts.access_policy import PermissionCode
 from apps.core.domain import DomainAPIView, actor_stay, metadata, ranch_today, require_access, write_operation, evidence_for, json_data
@@ -155,4 +155,7 @@ class AnimalCollectionView(InventoryView):
 class AnimalDetailView(DomainAPIView):
     def get(self, request, ranch_id, animal_id):
         stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ)
+        from .movement_models import TransferProposalMember
+        if TransferProposalMember.objects.filter(origin_stay=stay, destination_folio__isnull=False).exists():
+            raise NotFound()
         return Response(permitted_detail(request.user, ranch_id, animal_data(stay, ranch_today(stay.ranch))))

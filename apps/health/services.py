@@ -200,9 +200,11 @@ def external_exit(actor, ranch, values, request_id):
     needed, movements, group = set(), [], uuid4()
     versions = {str(item['animal_id']): item['version'] for item in values['versiones_origen']}
     permission = PermissionCode.MORTALITY_CAPTURE if kind == 'SACRIFICIO' else PermissionCode.MOVEMENT_CONFIRM
+    from apps.animals.transfers import reserved_animals
     for identity in sorted(values['animal_ids'], key=str):
         stay = actor_stay(actor, ranch.pk, identity, permission, on=values['fecha_efectiva'], lock=True)
-        if stay.status != 'OPEN' or values['fecha_efectiva'] > ranch_today(ranch):
+        if (stay.status != 'OPEN' or values['fecha_efectiva'] > ranch_today(ranch)
+                or reserved_animals([identity], timezone.now())):
             raise StateConflict()
         from apps.animals.projections import state_input
         if state_input(stay, values['fecha_efectiva'])['estado_inventario'] not in ('ACTIVE', 'TRANSFER_PENDING'):

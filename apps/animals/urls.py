@@ -5,7 +5,12 @@ from .views import AnimalCatalogView
 from apps.auditing.views import AnimalHistoryView
 from .captures import WeightsView, CorralAssignmentView
 
+from .transfer_views import TransferCollectionView, TransferDetailView, TransferActionView
+
 urlpatterns = [
+    path('ranches/<uuid:ranch_id>/transfers/', TransferCollectionView.as_view()),
+    path('ranches/<uuid:ranch_id>/transfers/<uuid:proposal_id>/', TransferDetailView.as_view()),
+    path('ranches/<uuid:ranch_id>/transfers/<uuid:proposal_id>/<str:action>/', TransferActionView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/weights/', WeightsView.as_view()),
     path('ranches/<uuid:ranch_id>/animals/<uuid:animal_id>/corral-assignments/', CorralAssignmentView.as_view()),
     path('catalogs/', AnimalCatalogView.as_view()),
