@@ -32,19 +32,42 @@ class ExternalInput(Command):
     evidence_ids = serializers.ListField(child=UUID4Field(), max_length=20, required=False)
 
 
-class ParentValues(StrictSerializer):
+class AgeInput(StrictSerializer):
+    """Nacimiento exacto o edad aproximada con su fecha de estimación; nunca ambos."""
+    fecha_nacimiento = StrictDate(required=False)
+    edad_anios = PositiveInteger(min_value=0, max_value=100, required=False)
+    edad_meses = PositiveInteger(min_value=0, max_value=11, required=False)
+    fecha_estimacion = StrictDate(required=False)
+
+    def validate(self, values):
+        estimated = {'edad_anios', 'edad_meses', 'fecha_estimacion'} & values.keys()
+        exact = 'fecha_nacimiento' in values
+        if exact == bool(estimated) or (estimated and len(estimated) != 3):
+            raise serializers.ValidationError('Usa nacimiento exacto o estimación completa, sin mezclarlos.')
+        return values
+
+
+class CompletionValues(StrictSerializer):
+    """Solo datos faltantes identificados de la ficha (DOC-002 §1.6.5, POST A/completions/)."""
     madre = ParentInput(required=False)
     padre = ParentInput(required=False)
+    sexo = serializers.ChoiceField(choices=['MALE', 'FEMALE'], required=False)
+    peso_actual_kg = StrictNumber(max_digits=6, decimal_places=2, min_value=0.01, max_value=9999.99, required=False)
+    fecha_peso = StrictDate(required=False)
+    edad = AgeInput(required=False)
+    evidence_ids = serializers.ListField(child=UUID4Field(), min_length=1, max_length=20, required=False)
 
     def validate(self, values):
         if not values:
-            raise serializers.ValidationError('Indica la filiación faltante.')
+            raise serializers.ValidationError('Indica el dato faltante que completas.')
+        if ('peso_actual_kg' in values) != ('fecha_peso' in values):
+            raise serializers.ValidationError('Aporta peso y fecha juntos.')
         return values
 
 
 class CompletionInput(Command):
     base_version = BaseVersionField()
-    values = ParentValues()
+    values = CompletionValues()
     motivo = NameField(min_length=10, max_length=1000)
 
 
@@ -83,6 +106,11 @@ class MissingInput(StrictSerializer):
     responsable_id = UUID4Field()
 
 
+class PurchaseMissingInput(MissingInput):
+    # Solo los datos que la ficha de compra admite dejar pendientes (REGLAS 5.1).
+    field = serializers.ChoiceField(choices=['sexo', 'peso_actual_kg', 'evidence_ids', 'edad'])
+
+
 class AnimalPurchaseInput(Command):
     folio = StrictCharField(max_length=20)
     sexo = serializers.ChoiceField(choices=['MALE', 'FEMALE', 'UNDETERMINED'])
@@ -101,9 +129,12 @@ class AnimalPurchaseInput(Command):
     padre = ParentInput(required=False)
     situacion_lactancia = serializers.ChoiceField(choices=['NURSING', 'ENDED_BY_WEANING', 'NO_ACTIVE_OFFSPRING_REVIEW', 'NO_CYCLE'], required=False, allow_null=True)
     evidence_ids = serializers.ListField(child=UUID4Field(), required=False, max_length=20)
-    faltantes = serializers.ListField(child=MissingInput(), required=False, max_length=20)
+    faltantes = serializers.ListField(child=PurchaseMissingInput(), required=False, max_length=4)
 
     def validate(self, values):
+        fields = [item['field'] for item in values.get('faltantes', [])]
+        if len(fields) != len(set(fields)):
+            raise serializers.ValidationError({'faltantes': 'Declara cada dato faltante una sola vez.'})
         estimated = {'edad_anios', 'edad_meses', 'fecha_estimacion'} & values.keys()
         if (estimated and len(estimated) != 3) or (estimated and values.get('fecha_nacimiento')):
             raise serializers.ValidationError('Usa nacimiento exacto o estimación completa, sin mezclarlos.')

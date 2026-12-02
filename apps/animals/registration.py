@@ -12,6 +12,7 @@ from .models import Animal, EstanciaAnimal, FolioEstancia, Medicion, Faltante, n
 from .parentage import store_parentage
 from .estado_animal import compute_age, AnimalStateValidationError
 from .domain_models import AnimalCatalogValue
+from .completion import registry_status
 
 
 def check_catalogs(values):
@@ -54,11 +55,14 @@ def register_purchase(actor, ranch, values):
     declared = {item['field']: item for item in values.get('faltantes', [])}
     if not missing <= declared.keys():
         raise ValidationError({'faltantes': 'Explica explícitamente los datos desconocidos: ' + ', '.join(sorted(missing - declared.keys()))})
+    if declared.keys() - missing:
+        # Un faltante declarado para un dato aportado dejaría la ficha incoherente.
+        raise ValidationError({'faltantes': 'Estos datos sí se aportaron; no los declares faltantes: ' + ', '.join(sorted(declared.keys() - missing))})
     if values['motivo_ingreso'] == 'REGULARIZATION' and Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).exists():
         raise StateConflict()
     animal = Animal.objects.create(**metadata(actor), sex='UNKNOWN' if values['sexo'] == 'UNDETERMINED' else values['sexo'],
         breed_code=values['raza_codigo'], color_code=values['color_codigo'], registered_at=timezone.now(),
-        registry_status='PROVISIONAL' if missing else 'COMPLETE', birth_date=values.get('fecha_nacimiento'),
+        registry_status=registry_status(missing), birth_date=values.get('fecha_nacimiento'),
         estimated_age_years=values.get('edad_anios'), estimated_age_months=values.get('edad_meses'), estimation_date=values.get('fecha_estimacion'))
     animal.evidence.set(files)
     stay = EstanciaAnimal.objects.create(**metadata(actor), animal=animal, ranch=ranch, custodian=owner,
@@ -77,5 +81,5 @@ def register_purchase(actor, ranch, values):
             raise ValidationError({'fecha_peso': 'La fecha del peso no corresponde a la estancia.'})
         Medicion.objects.create(**metadata(actor), animal=animal, stay=stay, type='WEIGHT', value=values['peso_actual_kg'],
             unit='kg', effective_date=values['fecha_peso'], responsible=actor)
-    from .projections import animal_data, permitted_detail
-    return animal, permitted_detail(actor, ranch.pk, animal_data(stay, ranch_today(ranch)))
+    from .completion import ficha_detail
+    return animal, ficha_detail(actor, ranch.pk, stay)

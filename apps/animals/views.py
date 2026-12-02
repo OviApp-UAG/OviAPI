@@ -1,18 +1,16 @@
 from datetime import date
 from django.db import transaction
-from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from apps.accounts.access_policy import PermissionCode
-from apps.core.domain import DomainAPIView, actor_stay, metadata, ranch_today, require_access, write_operation, evidence_for, json_data
-from apps.core.exceptions import VersionConflict, StateConflict
+from apps.core.domain import DomainAPIView, actor_stay, metadata, ranch_today, require_access, write_operation, evidence_for
 from apps.core.responses import request_id_for
 from apps.ranches.models import Ranch
 from apps.ranches.services import audit_snapshot
 from . import serializers as inputs
-from .domain_models import ExternalAncestor, Parentage, ParentageChangeRequest
-from .parentage import store_parentage, genealogy
-from .projections import inventory_rows, animal_data, permitted_detail, detail_visibility
+from .domain_models import ExternalAncestor
+from .parentage import genealogy
+from .projections import inventory_rows, permitted_detail, detail_visibility
 from .inventario import reconcile
 
 
@@ -50,50 +48,9 @@ class ExternalAncestorView(DomainAPIView):
 
 class CompletionView(DomainAPIView):
     def post(self, request, ranch_id, animal_id):
+        from .completion import complete_record
         values = self.input(inputs.CompletionInput)
-        def create(ranch):
-            from apps.accounts.services import _advisory_lock
-            _advisory_lock('parentage-graph', 'global')
-            stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_EDIT_DIRECT, lock=True, section='FILIATION')
-            animal = stay.animal
-            if animal.registry_status in ('ANNULLED', 'UNDER_REVIEW'):
-                raise StateConflict()
-            if animal.version != values['base_version']:
-                raise VersionConflict()
-            previous_parentage = list(Parentage.objects.filter(animal=animal, active=True).values(
-                'role', 'kind', 'parent_id', 'external_parent_id', 'certainty', 'reason'))
-            from apps.associations.models import Afiliacion
-            from django.db.models import Q
-            protected = animal.birth_date is not None and Afiliacion.objects.filter(ranch=ranch, status__in=['ACTIVE', 'WITHDRAWAL_PENDING']).filter(
-                Q(active_from__isnull=True) | Q(active_from__date__lte=animal.birth_date),
-            ).exists()
-            if protected:
-                row = ParentageChangeRequest.objects.create(**metadata(request.user), ranch=ranch, animal=animal,
-                    resource_version=animal.version, proposed=json_data(values['values']), reason=values['motivo'])
-                return row, {'id': str(row.pk), 'version': row.version, 'status': row.status,
-                             'kind': 'BIRTH_CORRECTION', 'resource_id': str(animal.pk), 'resource_version': animal.version}
-            for name, parent in values['values'].items():
-                if Parentage.objects.filter(animal=animal, role='MOTHER' if name == 'madre' else 'FATHER', active=True).exclude(kind='UNKNOWN').exists():
-                    raise StateConflict()
-                if name == 'madre':
-                    from apps.reproduction.models import CriaParto
-                    if CriaParto.objects.filter(animal=animal).exclude(birth__status='ANNULLED').exists():
-                        raise StateConflict()
-                row, decision = store_parentage(request.user, ranch, animal, 'MOTHER' if name == 'madre' else 'FATHER', parent)
-                if parent['tipo'] != 'UNKNOWN':
-                    animal.faltantes.filter(field=name, status='PENDING').update(
-                        status='RESOLVED', resolved_at=timezone.now(), resolution_reason=values['motivo'])
-            previous = animal.version
-            animal.version += 1
-            animal.updated_by = request.user
-            animal.save(update_fields=['version', 'registry_status', 'updated_by', 'updated_at'])
-            # La operación audita el recurso padre; cada rol conserva su fila histórica.
-            return animal, {'id': str(animal.pk), 'version': animal.version, 'genealogy': genealogy(request.user, ranch_id, animal_id)}, {
-                'action': 'CORRECT', 'before': {'version': previous, 'parentage': previous_parentage},
-                'after': {'version': animal.version, 'parentage': values['values']},
-            }
-        result = write_operation(request.user, ranch_id, PermissionCode.ANIMAL_EDIT_DIRECT, values,
-            'ANIMAL_PARENTAGE_COMPLETE', str(animal_id), request_id_for(request), create, section='FILIATION')
+        result = complete_record(request.user, ranch_id, animal_id, values, request_id_for(request))
         return Response(result, status=201 if result.get('status') == 'PENDING' else 200)
 
 
@@ -155,5 +112,6 @@ class AnimalCollectionView(InventoryView):
 
 class AnimalDetailView(DomainAPIView):
     def get(self, request, ranch_id, animal_id):
+        from .completion import ficha_detail
         stay = actor_stay(request.user, ranch_id, animal_id, PermissionCode.ANIMAL_READ)
-        return Response(permitted_detail(request.user, ranch_id, animal_data(stay, ranch_today(stay.ranch))))
+        return Response(ficha_detail(request.user, ranch_id, stay))
