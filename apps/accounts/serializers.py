@@ -118,6 +118,11 @@ class UUID4Field(serializers.UUIDField):
         return result
 
 
+class DemoAccessSerializer(StrictSerializer):
+    code = serializers.RegexField(r'\A[A-Za-z0-9_-]{43}\Z', trim_whitespace=False)
+    device_id = UUID4Field()
+
+
 class LoginSerializer(StrictSerializer):
     identifier = StrictCharField(trim_whitespace=False, min_length=1, max_length=254)
     password = StrictCharField(trim_whitespace=False, min_length=1, max_length=128, write_only=True)

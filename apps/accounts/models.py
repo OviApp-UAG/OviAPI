@@ -189,9 +189,11 @@ class SesionDispositivo(models.Model):
             ),
         ]
 
-    def save(self, *args, **kwargs):
+    def save(self, *args, expires_no_later_than=None, **kwargs):
         if self._state.adding:
             self.absolute_expires_at = self.started_at + self.ABSOLUTE_TTL
+            if expires_no_later_than is not None:
+                self.absolute_expires_at = min(self.absolute_expires_at, expires_no_later_than)
         else:
             original = type(self).objects.only("started_at", "absolute_expires_at").get(pk=self.pk)
             if (self.started_at, self.absolute_expires_at) != (original.started_at, original.absolute_expires_at):

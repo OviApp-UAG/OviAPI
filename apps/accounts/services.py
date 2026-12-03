@@ -616,7 +616,7 @@ def _issue_session_tokens(session, current):
     access = refresh.access_token
     access["session_id"] = str(session.pk)
     access["iat"] = int(current.timestamp())
-    access["exp"] = int((current + ACCESS_TTL).timestamp())
+    access["exp"] = int(min(current + ACCESS_TTL, session.absolute_expires_at).timestamp())
 
     TokenRenovacion.objects.create(
         session=session,

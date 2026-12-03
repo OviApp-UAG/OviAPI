@@ -21,6 +21,7 @@ from .origin import origin_key
 from .parsers import SafeJSONParser
 from .serializers import (
     ConfirmVerificationSerializer,
+    DemoAccessSerializer,
     EmailVerificationSerializer,
     LoginSerializer,
     LogoutSerializer,
@@ -107,7 +108,7 @@ def _login_response(session, access_token, refresh_token):
     data = {
         "access_token": access_token,
         "token_type": "Bearer",
-        "expires_in": 900,
+        "expires_in": max(0, min(900, int((session.absolute_expires_at - services.now()).total_seconds()))),
         "session_id": str(session.pk),
         "user": own_user_data(session.user),
     }
@@ -227,6 +228,22 @@ class LoginView(AuthAPIView):
             device_name=data["device_name"],
             origin_fingerprint_value=client_origin(request),
         )
+        if result is None:
+            return _authentication_failure_response()
+        return _login_response(*result)
+
+
+class DemoAccessView(AuthAPIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        from .demo_access import redeem_demo_access
+
+        enforce_csrf(request)
+        serializer = DemoAccessSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = redeem_demo_access(**serializer.validated_data, origin=client_origin(request))
         if result is None:
             return _authentication_failure_response()
         return _login_response(*result)

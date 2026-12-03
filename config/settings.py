@@ -199,6 +199,9 @@ CONTACT_VERIFICATION_REQUIRED = os.getenv(
 # Solo para una base exclusiva de la demostración.
 DEMO_EMAIL_VERIFICATION_DB_NAME = os.getenv('DEMO_EMAIL_VERIFICATION_DB_NAME', '').strip()
 DEMO_PHONE_VERIFICATION_DB_NAME = os.getenv('DEMO_PHONE_VERIFICATION_DB_NAME', '').strip()
+DEMO_QR_DATABASE = os.getenv('OVI_DEMO_QR_DATABASE', '').strip()
+DEMO_QR_SHA256 = os.getenv('OVI_DEMO_QR_SHA256', '').strip()
+DEMO_QR_EXPIRES_AT = os.getenv('OVI_DEMO_QR_EXPIRES_AT', '').strip()
 # Versión vigente del aviso de privacidad. Vacía = no se crean cuentas (503).
 # El prefijo de desarrollo "dev-" se rechaza al arrancar con DEBUG falso.
 PRIVACY_NOTICE_VERSION = check_privacy_notice_version(os.getenv('PRIVACY_NOTICE_VERSION', '').strip(), DEBUG)

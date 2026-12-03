@@ -557,6 +557,29 @@ salida en minúsculas); no acepta números, UUID nulos u otras versiones. El
 
 Antes del primer login WEB, el cliente debe hacer un GET a una página HTML servida por Django bajo el mismo origen que establece `csrftoken` (por ejemplo, una página Django que renderice `{% csrf_token %}` o use `ensure_csrf_cookie`). Después envía el valor de esa cookie en `X-CSRFToken` en el login y en cada escritura protegida por cookies. No se agrega una ruta de API para obtener CSRF.
 
+### QR temporal de la demostración
+
+`POST /api/v1/auth/demo-access/` acepta `code` y `device_id` en una petición WEB con CSRF. Solo se habilita en la base ficticia indicada explícitamente y para `mariana.salcedo@example.test`, con la identidad verificada y los vínculos de administración del seed integral. Cada navegador recibe una sesión independiente de la misma cuenta. Las escrituras se comparten entre asistentes y mantienen los permisos normales de Mariana. El canje por QR no acredita reautenticación reciente.
+
+Genera el código en una terminal privada y fija el plazo del evento. Cambia `oviapp` solamente si tu base exclusiva de demo tiene otro nombre y usa el origen del portal OviWeb `testing`.
+
+```bash
+python3 - <<'PY'
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from secrets import token_urlsafe
+
+code = token_urlsafe(32)
+expires = datetime.now(timezone.utc) + timedelta(hours=2)
+print('OVI_DEMO_QR_DATABASE=oviapp')
+print('OVI_DEMO_QR_SHA256=' + sha256(code.encode()).hexdigest())
+print('OVI_DEMO_QR_EXPIRES_AT=' + expires.isoformat(timespec='seconds'))
+print('Enlace para el QR: https://oviweb.onrender.com/#demo=' + code)
+PY
+```
+
+En EC2, guarda únicamente las tres variables `OVI_DEMO_QR_*` en `/opt/oviapp/.env.api` y recrea `api` con la configuración de la demo. Genera el QR a partir del enlace impreso y úsalo en el portal `testing` actualizado. El enlace permite entrar a quienes lo tengan hasta su vencimiento. Retirar la configuración impide nuevos canjes. Las sesiones emitidas conservan el vencimiento de la entrega; para terminar antes, usa la revocación de sesiones de Mariana. Cambia la huella al preparar otro evento.
+
 ### Reglas de sesión y credenciales
 
 **Excepción para la demo:** configurar `CONTACT_VERIFICATION_REQUIRED=false` en el entorno
