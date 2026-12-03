@@ -217,6 +217,52 @@ docker compose exec api python manage.py test
 
 Ejecuta la suite de 36 pruebas de modelos y restricciones de A-04, pertenencia de estancias, registro de faltantes, validación de horas, transacciones e idempotencia de A-06, carga sintética, concurrencia, rollback y clasificación de conflictos.
 
+### Seed integral de demostración
+
+`seed_demo` genera datos sintéticos en una base PostgreSQL exclusiva, migrada
+y sin operaciones previas. No reinicializa la base ni borra datos. La carga
+rechaza una conexión cuyo nombre no coincida con `--database-name` y
+`OVI_DEMO_SEED_DB_NAME`. Ante una base con datos de negocio, se detiene.
+
+Configura la conexión `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` y
+`DB_PASSWORD` del entorno de demostración. Define también
+`AFFILIATION_TERMS_VERSION` para las altas. Proporciona
+`OVI_DEMO_PRIMARY_EMAIL`, `OVI_DEMO_PRIMARY_PHONE` y
+`OVI_DEMO_PRIMARY_PASSWORD` mediante el mecanismo de secretos del proceso.
+El comando usa el hash de Django y no solicita el envío de códigos de
+verificación. Entrega las otras siete credenciales en un archivo nuevo dentro
+de un directorio privado fuera del workspace, con acceso restringido al
+operador.
+
+```bash
+export OVI_DEMO_SEED_DB_NAME="$DB_NAME"
+python manage.py migrate --noinput
+python manage.py seed_demo --confirm-demo --database-name "$DB_NAME" \
+  --seed 20261202 --as-of 2026-12-02 \
+  --credentials-file /ruta/privada/cuentas-demo.json
+```
+
+Repite el mismo valor de `--seed` y de `--as-of` para reproducir la
+distribución, los importes y las fechas del escenario. Los identificadores de
+operación y las contraseñas de las siete cuentas se generan de nuevo. Sin
+`--as-of`, el corte usa la fecha local de la Ciudad de México.
+
+El seed usa el catálogo oficial, las reglas de permisos existentes y las
+transiciones de dominio. Los perfiles y fórmulas nutricionales quedan en
+borrador. No se atribuyen dictámenes, acreditaciones ni recomendaciones
+profesionales a los registros de demostración.
+
+Por defecto la carga trabaja sin escritura de archivos. Las operaciones que
+admiten evidencia posterior conservan su estado pendiente. En un almacén
+privado, versionado y autorizado específicamente para la demostración,
+`--evidence-bucket <nombre-exacto>` habilita el uso del servicio existente de
+carga. El nombre debe coincidir con `EVIDENCE_S3_BUCKET` y el backend debe ser
+`apps.storage.backends.AlmacenS3`. Conserva las referencias y versiones de los
+objetos al respaldar o restaurar la base. Una reversión de PostgreSQL no
+revierte una carga a S3. El archivo privado `.evidencias.jsonl` registra el
+prefijo de cada intento y, al completarlo, la clave y versión exactas para
+revisar los objetos de esa ejecución sin afectar los de otras.
+
 ## API-005: registro y verificación
 
 Implementa RF-01 (registro y verificación de contactos), las reglas 2.1 y 2.5
